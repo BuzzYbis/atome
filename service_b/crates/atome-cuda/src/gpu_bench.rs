@@ -267,6 +267,39 @@ pub struct GpuCmfdStageProfile {
     pub resident: bool,
     /// Device coarse node eigensolves inside `host_cmfd_coarse_s` (resident path) `[s]`.
     pub device_coarse_s: f64,
+    /// Cumulative active within-group PCG iterations across all fine sweeps.
+    pub total_pcg_iters: usize,
+    /// Analytical device bytes moved across all fine-sweep PCG iterations.
+    pub device_bytes: usize,
+}
+
+/// Side-by-side comparison row for `f32` vs. `f64` block-Jacobi GPU preconditioner ablation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrecondAblationRow {
+    /// Preconditioner precision label (`"f32"` or `"f64"`).
+    pub precond: String,
+    /// Mean active PCG iterations on isolated group-0 `pcg_1g`.
+    pub pcg_1g_iters: f64,
+    /// Median wall time on isolated `pcg_1g` `[ms]`.
+    pub pcg_1g_median_ms: f64,
+    /// Analytical effective throughput on isolated `pcg_1g` `[GB/s]`.
+    pub pcg_1g_eff_bw_gbs: f64,
+    /// Outer `1G-odCMFD` cycles on the full `33G` Superphénix solve.
+    pub spx33g_cmfd_cycles: usize,
+    /// Total active within-group PCG iterations on the full `33G` solve.
+    pub spx33g_pcg_iters: usize,
+    /// End-to-end wall time of the full `33G` solve `[s]`.
+    pub spx33g_total_s: f64,
+    /// Fine-sweep GPU PCG wall time inside the full `33G` solve `[s]`.
+    pub spx33g_fine_pcg_s: f64,
+    /// Analytical effective throughput during fine sweeps (`device_bytes / fine_pcg_s`) `[GB/s]`.
+    pub spx33g_eff_bw_gbs: f64,
+    /// Peak resident VRAM sampled after the `33G` solve `[MiB]`.
+    pub spx33g_peak_vram_mib: f64,
+    /// Converged `33G` multiplication factor `k_eff`.
+    pub keff: f64,
+    /// Reactivity difference vs. the `f64` preconditioner run `[pcm]`.
+    pub dk_vs_f64_pcm: f64,
 }
 
 // - functions section                                                                - //
@@ -555,6 +588,91 @@ pub fn write_stage_breakdown_csv(
         })?;
     }
     Ok(())
+}
+
+/// Writes `precond_ablation.csv` comparing `f32` vs. `f64` GPU block-Jacobi preconditioners.
+///
+/// # Errors
+/// Returns [`CudaError::InvalidInput`] on filesystem write failure.
+pub fn write_precond_ablation_csv(
+    path: &Path,
+    rows: &[PrecondAblationRow],
+) -> Result<(), CudaError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            CudaError::InvalidInput(format!("mkdir {}: {e}", parent.display()))
+        })?;
+    }
+    let mut f = fs::File::create(path).map_err(|e| {
+        CudaError::InvalidInput(format!("create {}: {e}", path.display()))
+    })?;
+    writeln!(
+        f,
+        "precond,pcg_1g_iters,pcg_1g_median_ms,pcg_1g_eff_bw_gbs,spx33g_cmfd_cycles,spx33g_pcg_iters,spx33g_total_s,spx33g_fine_pcg_s,spx33g_eff_bw_gbs,spx33g_peak_vram_mib,keff,dk_vs_f64_pcm"
+    )
+    .map_err(|e| CudaError::InvalidInput(format!("write hdr {}: {e}", path.display())))?;
+    for r in rows {
+        writeln!(
+            f,
+            "{},{:.2},{:.6},{:.2},{},{},{:.6},{:.6},{:.2},{:.2},{:.10},{:.6}",
+            clean_csv_field(&r.precond),
+            r.pcg_1g_iters,
+            r.pcg_1g_median_ms,
+            r.pcg_1g_eff_bw_gbs,
+            r.spx33g_cmfd_cycles,
+            r.spx33g_pcg_iters,
+            r.spx33g_total_s,
+            r.spx33g_fine_pcg_s,
+            r.spx33g_eff_bw_gbs,
+            r.spx33g_peak_vram_mib,
+            r.keff,
+            r.dk_vs_f64_pcm,
+        )
+        .map_err(|e| {
+            CudaError::InvalidInput(format!("write row {}: {e}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Formats a compact side-by-side summary table for `f32` vs. `f64` preconditioner ablation.
+#[must_use]
+pub fn format_precond_ablation_summary(rows: &[PrecondAblationRow]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "\nPreconditioner Ablation (f32 vs. f64 block-Jacobi):");
+    let _ = writeln!(
+        out,
+        "{:<7} {:>8} {:>10} {:>10} {:>7} {:>9} {:>9} {:>9} {:>10} {:>11} {:>10}",
+        "Precond",
+        "1G_It",
+        "1G_Med(ms)",
+        "1G_BW",
+        "Cycles",
+        "33G_It",
+        "33G_Tot(s)",
+        "33G_BW",
+        "VRAM(MiB)",
+        "keff",
+        "dk(pcm)"
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{:<7} {:>8.2} {:>10.3} {:>10.1} {:>7} {:>9} {:>9.4} {:>9.1} {:>10.1} {:>11.7} {:>+10.4}",
+            r.precond,
+            r.pcg_1g_iters,
+            r.pcg_1g_median_ms,
+            r.pcg_1g_eff_bw_gbs,
+            r.spx33g_cmfd_cycles,
+            r.spx33g_pcg_iters,
+            r.spx33g_total_s,
+            r.spx33g_eff_bw_gbs,
+            r.spx33g_peak_vram_mib,
+            r.keff,
+            r.dk_vs_f64_pcm,
+        );
+    }
+    out
 }
 
 /// Formats a compact human-readable report (`gpu_bench_summary.txt`) for CLI stdout/file export.
@@ -854,6 +972,8 @@ mod tests {
             peak_vram_mib: 3053.94,
             resident: false,
             device_coarse_s: 0.0,
+            total_pcg_iters: 1200,
+            device_bytes: 500_000_000,
         });
         let sum_pct: f64 = stages
             .iter()

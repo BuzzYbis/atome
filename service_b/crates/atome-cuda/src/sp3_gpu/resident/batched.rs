@@ -501,15 +501,23 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             .ok_or_else(|| {
                 CudaError::InvalidInput("C36 batched inv_f32 extent overflow".to_owned())
             })?;
+            let inv = match bsr.inv {
+                super::super::cache::DevDiagInvRef::F32(s) => s,
+                super::super::cache::DevDiagInvRef::F64(_) => {
+                    return Err(CudaError::InvalidInput(
+                        "batched resident CMFD requires f32 preconditioner".to_owned(),
+                    ));
+                }
+            };
             if !atome_kernel::launch::extent_covers(bsr.vals.len(), need_vals)
-                || !atome_kernel::launch::extent_covers(bsr.inv_f32.len(), need_inv)
+                || !atome_kernel::launch::extent_covers(inv.len(), need_inv)
             {
                 return Err(CudaError::InvalidInput(format!(
                     "C36 batched lane {l} group {g} BSR slice too short"
                 )));
             }
             mat_ptrs[slot(table_slot(2, n, 0, l))?] = dptr(bsr.vals, &lane.stream);
-            mat_ptrs[slot(table_slot(2, n, 1, l))?] = dptr(bsr.inv_f32, &lane.stream);
+            mat_ptrs[slot(table_slot(2, n, 1, l))?] = dptr(inv, &lane.stream);
         }
         self.stream
             .memcpy_htod(base_on, &mut self.lane_on)

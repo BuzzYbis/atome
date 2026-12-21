@@ -84,6 +84,13 @@ __device__ __forceinline__ bool dev_cdiv_smith(
     return isfinite(qr) && isfinite(qi);
 }
 
+// Header-free IEEE-754 quiet NaN compatible with NVRTC (no <math.h> `NAN` macro) and C++20 host
+// emulation.
+__device__ __forceinline__ double dev_quiet_nan() {
+    volatile double z = 0.0;
+    return z / z;
+}
+
 // Overflow-safe complex magnitude (for partial pivot selection).
 __device__ __forceinline__ double dev_cmag_safe(double re, double im) {
     double a = fabs(re);
@@ -223,7 +230,7 @@ extern "C" __global__ __launch_bounds__(128) void cram16_batched_ipf_f64(
                 double di = work_im[kk];
                 if (!isfinite(dr) || !isfinite(di) || (dr == 0.0 && di == 0.0)) {
                     for (int idx = 0; idx < n_rows; ++idx) {
-                        state[idx] = NAN;
+                        state[idx] = dev_quiet_nan();
                     }
                     return;
                 }
@@ -242,7 +249,7 @@ extern "C" __global__ __launch_bounds__(128) void cram16_batched_ipf_f64(
                     double f_im = 0.0;
                     if (!dev_cdiv_smith(ar, ai, dr, di, f_re, f_im)) {
                         for (int idx = 0; idx < n_rows; ++idx) {
-                            state[idx] = NAN;
+                            state[idx] = dev_quiet_nan();
                         }
                         return;
                     }
@@ -284,7 +291,7 @@ extern "C" __global__ __launch_bounds__(128) void cram16_batched_ipf_f64(
                 double qi = 0.0;
                 if (!dev_cdiv_smith(sr, si, dr, di, qr, qi)) {
                     for (int idx = 0; idx < n_rows; ++idx) {
-                        state[idx] = NAN;
+                        state[idx] = dev_quiet_nan();
                     }
                     return;
                 }

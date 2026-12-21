@@ -9,8 +9,8 @@ use atome_data::Bsr2x2MatrixF64;
 use cudarc::driver::{CudaSlice, CudaStream, CudaView};
 
 use super::cache::{
-    CachedBsrOperator, DevGroupBsrRef, GpuCmfdBuffers, GpuGroupPcgWorkspace,
-    PCG_BATCH_ITERS, PCG_REDUCE_MAX_BLOCKS, WARM_PCG_BATCH_CAP,
+    CachedBsrOperator, DevDiagInvRef, DevGroupBsrRef, GpuCmfdBuffers,
+    GpuGroupPcgWorkspace, PCG_BATCH_ITERS, PCG_REDUCE_MAX_BLOCKS, WARM_PCG_BATCH_CAP,
     validate_reconstruct_pins_inputs, validate_sp3_csr_i32,
 };
 use super::gpu_pcg_fused_enabled;
@@ -240,24 +240,48 @@ impl<'a> GpuSp3Solver<'a> {
         let gx_u = atome_kernel::cast::u32_to_usize(grid_x);
         let nnz = bsr_dev.ci.len();
         let ndof = n_cells * 2;
-        crate::launch::CheckedLaunch::new(
-            stream,
-            &self.lib.sp3_pcg_init_res_precond_f32_f64,
-            "sp3_pcg_init_res_precond_f32_f64",
-        )?
-        .int(&nc_i)
-        .int(&cold_i)
-        .src_i32(bsr_dev.rp, n_cells + 1)
-        .src_i32(bsr_dev.ci, nnz)
-        .src_f64(bsr_dev.vals, nnz * 4)
-        .src_f32(bsr_dev.inv_f32, n_cells * 4)
-        .src_f64(&ws.b, ndof)
-        .dst_f64(&mut ws.x, ndof)
-        .dst_f64(&mut ws.r, ndof)
-        .dst_f64(&mut ws.z, ndof)
-        .dst_f64(&mut ws.p, ndof)
-        .dst_f64(&mut ws.part, 3 * gx_u)
-        .launch(grid_x, 256)?;
+        match bsr_dev.inv {
+            DevDiagInvRef::F32(inv) => {
+                crate::launch::CheckedLaunch::new(
+                    stream,
+                    &self.lib.sp3_pcg_init_res_precond_f32_f64,
+                    "sp3_pcg_init_res_precond_f32_f64",
+                )?
+                .int(&nc_i)
+                .int(&cold_i)
+                .src_i32(bsr_dev.rp, n_cells + 1)
+                .src_i32(bsr_dev.ci, nnz)
+                .src_f64(bsr_dev.vals, nnz * 4)
+                .src_f32(inv, n_cells * 4)
+                .src_f64(&ws.b, ndof)
+                .dst_f64(&mut ws.x, ndof)
+                .dst_f64(&mut ws.r, ndof)
+                .dst_f64(&mut ws.z, ndof)
+                .dst_f64(&mut ws.p, ndof)
+                .dst_f64(&mut ws.part, 3 * gx_u)
+                .launch(grid_x, 256)?;
+            }
+            DevDiagInvRef::F64(inv) => {
+                crate::launch::CheckedLaunch::new(
+                    stream,
+                    &self.lib.sp3_pcg_init_res_precond_f64_f64,
+                    "sp3_pcg_init_res_precond_f64_f64",
+                )?
+                .int(&nc_i)
+                .int(&cold_i)
+                .src_i32(bsr_dev.rp, n_cells + 1)
+                .src_i32(bsr_dev.ci, nnz)
+                .src_f64(bsr_dev.vals, nnz * 4)
+                .src_f64(inv, n_cells * 4)
+                .src_f64(&ws.b, ndof)
+                .dst_f64(&mut ws.x, ndof)
+                .dst_f64(&mut ws.r, ndof)
+                .dst_f64(&mut ws.z, ndof)
+                .dst_f64(&mut ws.p, ndof)
+                .dst_f64(&mut ws.part, 3 * gx_u)
+                .launch(grid_x, 256)?;
+            }
+        }
 
         crate::launch::CheckedLaunch::new(
             stream,
@@ -427,24 +451,48 @@ impl<'a> GpuSp3Solver<'a> {
         .dst_i32(&mut ws.ticket, 1)
         .launch(grid_red, 256)?;
 
-        crate::launch::CheckedLaunch::new(
-            stream,
-            &self.lib.sp3_pcg_xr_precond_dots_beta_f32_f64,
-            "sp3_pcg_xr_precond_dots_beta_f32_f64",
-        )?
-        .int(&nc_i)
-        .int(&devtol_i)
-        .real(&tsq)
-        .src_f32(bsr_dev.inv_f32, n_cells * 4)
-        .src_f64(&ws.p, ndof)
-        .src_f64(&ws.ap, ndof)
-        .dst_f64(&mut ws.d_scalars, 8)
-        .dst_f64(&mut ws.x, ndof)
-        .dst_f64(&mut ws.r, ndof)
-        .dst_f64(&mut ws.z, ndof)
-        .dst_f64(&mut ws.part, 2 * gx_u)
-        .dst_i32(&mut ws.ticket, 1)
-        .launch(grid_red, 256)?;
+        match bsr_dev.inv {
+            DevDiagInvRef::F32(inv) => {
+                crate::launch::CheckedLaunch::new(
+                    stream,
+                    &self.lib.sp3_pcg_xr_precond_dots_beta_f32_f64,
+                    "sp3_pcg_xr_precond_dots_beta_f32_f64",
+                )?
+                .int(&nc_i)
+                .int(&devtol_i)
+                .real(&tsq)
+                .src_f32(inv, n_cells * 4)
+                .src_f64(&ws.p, ndof)
+                .src_f64(&ws.ap, ndof)
+                .dst_f64(&mut ws.d_scalars, 8)
+                .dst_f64(&mut ws.x, ndof)
+                .dst_f64(&mut ws.r, ndof)
+                .dst_f64(&mut ws.z, ndof)
+                .dst_f64(&mut ws.part, 2 * gx_u)
+                .dst_i32(&mut ws.ticket, 1)
+                .launch(grid_red, 256)?;
+            }
+            DevDiagInvRef::F64(inv) => {
+                crate::launch::CheckedLaunch::new(
+                    stream,
+                    &self.lib.sp3_pcg_xr_precond_dots_beta_f64_f64,
+                    "sp3_pcg_xr_precond_dots_beta_f64_f64",
+                )?
+                .int(&nc_i)
+                .int(&devtol_i)
+                .real(&tsq)
+                .src_f64(inv, n_cells * 4)
+                .src_f64(&ws.p, ndof)
+                .src_f64(&ws.ap, ndof)
+                .dst_f64(&mut ws.d_scalars, 8)
+                .dst_f64(&mut ws.x, ndof)
+                .dst_f64(&mut ws.r, ndof)
+                .dst_f64(&mut ws.z, ndof)
+                .dst_f64(&mut ws.part, 2 * gx_u)
+                .dst_i32(&mut ws.ticket, 1)
+                .launch(grid_red, 256)?;
+            }
+        }
 
         crate::launch::CheckedLaunch::new(
             stream,
@@ -469,11 +517,16 @@ impl<'a> GpuSp3Solver<'a> {
         bsr_dev: &DevGroupBsrRef<'_>,
         ws: &mut GpuGroupPcgWorkspace,
     ) -> Result<(), CudaError> {
-        if gpu_pcg_fused_enabled() {
+        if gpu_pcg_fused_enabled() || matches!(bsr_dev.inv, DevDiagInvRef::F64(_)) {
             return self.launch_pcg_fused_step(
                 stream, n_cells, grid_red, thresh_sq, bsr_dev, ws,
             );
         }
+        let DevDiagInvRef::F32(inv_f32) = bsr_dev.inv else {
+            return Err(CudaError::InvalidInput(
+                "legacy 5-launch PCG requires f32 preconditioner".to_owned(),
+            ));
+        };
         let ndof = n_cells * 2;
         let nc_i = i32::try_from(n_cells)
             .map_err(|_| CudaError::InvalidInput("pcg step n_cells".to_owned()))?;
@@ -516,7 +569,7 @@ impl<'a> GpuSp3Solver<'a> {
             "sp3_pcg_xr_precond_dots_dev_f32_f64",
         )?
         .int(&nc_i)
-        .src_f32(bsr_dev.inv_f32, n_cells * 4)
+        .src_f32(inv_f32, n_cells * 4)
         .src_f64(&ws.p, ndof)
         .src_f64(&ws.ap, ndof)
         .src_f64(&ws.d_scalars, 8)
@@ -678,10 +731,15 @@ impl<'a> GpuSp3Solver<'a> {
             self.launch_axpy(stream, ndof, -1.0, &ws.ap, &mut ws.r)?;
         }
 
+        let DevDiagInvRef::F32(inv_f32) = bsr_dev.inv else {
+            return Err(CudaError::InvalidInput(
+                "host-RHS cached GPU PCG requires f32 preconditioner".to_owned(),
+            ));
+        };
         let grid_red = self.launch_precond_and_dots_async(
             stream,
             n_cells,
-            bsr_dev.inv_f32,
+            inv_f32,
             &ws.r,
             &mut ws.z,
             &mut ws.part,
@@ -794,7 +852,9 @@ impl<'a> GpuSp3Solver<'a> {
                 .map_err(|e| CudaError::Device(format!("dev_pcg zero x: {e:?}")))?;
         }
         self.launch_update_phi0_group(stream, params.group, &ws.x, bufs)?;
-        let iter_bytes = nnz_blocks * 36 + (n_cells + 1) * 4 + n_cells * 16 + ndof * 88;
+        let inv_cell_bytes = cached.precond.bytes_per_cell();
+        let iter_bytes =
+            nnz_blocks * 36 + (n_cells + 1) * 4 + n_cells * inv_cell_bytes + ndof * 88;
         let init_vec_bytes = if params.warm_init {
             ndof * 56 + nnz_blocks * 36
         } else {

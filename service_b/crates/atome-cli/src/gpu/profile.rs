@@ -11,11 +11,14 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use atome_cuda::gpu_bench::{
-    GpuKernelBenchRow, GpuPeakSpec, GpuStageBreakdownRow, compare_bench_rows,
-    format_gpu_bench_summary, query_device_peak_spec, read_micro_bench_csv,
-    stage_rows_from_spx33g, write_micro_bench_csv, write_stage_breakdown_csv,
+    GpuKernelBenchRow, GpuPeakSpec, GpuStageBreakdownRow, PrecondAblationRow,
+    compare_bench_rows, format_gpu_bench_summary, format_precond_ablation_summary,
+    query_device_peak_spec, read_micro_bench_csv, stage_rows_from_spx33g,
+    write_micro_bench_csv, write_precond_ablation_csv, write_stage_breakdown_csv,
 };
-use atome_cuda::{GpuCram16Engine, GpuSp3Solver, GpuSubchannelEngine};
+use atome_cuda::{
+    GpuCram16Engine, GpuSp3Solver, GpuSubchannelEngine, PrecondPrecision,
+};
 use atome_data::{AssemblyZone, EigenTol, GpuBufferLayout};
 use atome_kernel::axial::axial_zone_layers;
 use atome_kernel::cast::usize_to_f64;
@@ -54,11 +57,12 @@ struct KernelSelection {
     th: bool,
     pcie: bool,
     spx33g: bool,
+    precond_ablation: bool,
 }
 
 impl KernelSelection {
     // constructors
-    /// Enables every micro-benchmark and stage profile.
+    /// Enables every standard micro-benchmark and stage profile.
     const fn all() -> Self {
         Self {
             spmv: true,
@@ -70,6 +74,7 @@ impl KernelSelection {
             th: true,
             pcie: true,
             spx33g: true,
+            precond_ablation: false,
         }
     }
 
@@ -85,13 +90,19 @@ impl KernelSelection {
             th: false,
             pcie: false,
             spx33g: false,
+            precond_ablation: false,
         }
     }
 
     // functions
     /// Returns `true` if any selected benchmark requires the assembled `33G` Superphénix operator.
     const fn needs_spx_33g_op(&self) -> bool {
-        self.spmv || self.spmv_dot || self.pcg || self.scatter || self.spx33g
+        self.spmv
+            || self.spmv_dot
+            || self.pcg
+            || self.scatter
+            || self.spx33g
+            || self.precond_ablation
     }
 }
 
@@ -100,6 +111,7 @@ impl KernelSelection {
 struct ProfileGpuOpts {
     out_dir: PathBuf,
     kernels: KernelSelection,
+    precond: PrecondPrecision,
     iters: usize,
     warmup: usize,
     batch: usize,
@@ -132,9 +144,10 @@ fn parse_kernel_selection(spec: &str) -> Result<KernelSelection, String> {
             "th" | "th_split" | "th_fluid" | "th_tdma" => sel.th = true,
             "pcie" | "pcie_116mb" | "pcie_h2d" | "pcie_d2h" => sel.pcie = true,
             "spx33g" | "spx33g_stages" | "cmfd" => sel.spx33g = true,
+            "precond_ablation" | "precond" => sel.precond_ablation = true,
             other => {
                 return Err(format!(
-                    "profile-gpu: unknown kernel '{other}' (expected all | spmv | spmv_dot | pcg | scatter | pin_recon | cram | th | pcie | spx33g)"
+                    "profile-gpu: unknown kernel '{other}' (expected all | spmv | spmv_dot | pcg | scatter | pin_recon | cram | th | pcie | spx33g | precond_ablation)"
                 ));
             }
         }
@@ -175,13 +188,14 @@ fn parse_path_arg(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf,
 fn parse_profile_gpu_args(args: &[String]) -> Result<ProfileGpuOpts, String> {
     let Some(dir) = args.get(2) else {
         return Err(
-            "usage: atome-cli profile-gpu <out_dir> [--kernels all|spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g] [--iters N] [--warmup N] [--batch B] [--spx-nz N] [--th-nz N] [--cram-zones N] [--bundle DIR] [--device ID] [--ptx-cache DIR] [--compare BASELINE_DIR]"
+            "usage: atome-cli profile-gpu <out_dir> [--kernels all|spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g,precond_ablation] [--precond f32|f64] [--iters N] [--warmup N] [--batch B] [--spx-nz N] [--th-nz N] [--cram-zones N] [--bundle DIR] [--device ID] [--ptx-cache DIR] [--compare BASELINE_DIR]"
                 .to_owned(),
         );
     };
     let mut opts = ProfileGpuOpts {
         out_dir: PathBuf::from(dir),
         kernels: KernelSelection::all(),
+        precond: PrecondPrecision::F32,
         iters: 20,
         warmup: 3,
         batch: 1,
@@ -201,6 +215,21 @@ fn parse_profile_gpu_args(args: &[String]) -> Result<ProfileGpuOpts, String> {
                     return Err("--kernels requires a comma-separated list".to_owned());
                 };
                 opts.kernels = parse_kernel_selection(val)?;
+                i += 2;
+            }
+            "--precond" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--precond requires f32 or f64".to_owned());
+                };
+                opts.precond = match val.trim().to_ascii_lowercase().as_str() {
+                    "f32" => PrecondPrecision::F32,
+                    "f64" => PrecondPrecision::F64,
+                    other => {
+                        return Err(format!(
+                            "invalid --precond '{other}' (expected f32 or f64)"
+                        ));
+                    }
+                };
                 i += 2;
             }
             "--iters" => opts.iters = parse_usize_arg(args, &mut i, "--iters", 1)?,
@@ -310,6 +339,122 @@ fn build_ecco33_spx_operator(
     Ok((mesh, xs, op))
 }
 
+/// Runs back-to-back `f32` vs. `f64` block-Jacobi GPU preconditioner ablation on both
+/// isolated `pcg_1g` and full `33G` Superphénix `odCMFD` solves.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "runs paired f32/f64 preconditioner ablation on assembled 33G operator"
+)]
+fn run_precond_ablation(
+    ctx: &mut CudaBackendCtx,
+    opts: &ProfileGpuOpts,
+    spec: &GpuPeakSpec,
+    (mesh, xs, op): (
+        &atome_mesh::HexZMesh,
+        &atome_data::MacroXsField,
+        &MultiGroupOperator,
+    ),
+    rows: &mut Vec<GpuKernelBenchRow>,
+) -> Result<Vec<PrecondAblationRow>, String> {
+    let eigen_cfg = EigenConfig {
+        precond: PrecondKind::BlockJacobi,
+        ..EigenConfig::default()
+    };
+    let cmfd_cfg = CmfdConfig {
+        spatial_block: mesh.base_2d().cells_per_hex(),
+        ..CmfdConfig::default()
+    };
+    let tol = EigenTol {
+        k_tol: 1.0e-10,
+        flux_tol: 1.0e-9,
+        fiss_tol: 1.0e-9,
+        inner_floor: 1.0e-11,
+    };
+    let mut out = Vec::with_capacity(2);
+    for precond in [PrecondPrecision::F32, PrecondPrecision::F64] {
+        ctx.sp3_cache.clear();
+        ctx.sp3_cache.set_precond(precond);
+        let (pcg_row, mean_iters) = {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            sp3.bench_within_group_pcg_with_precond(
+                op,
+                0,
+                1.0e-8,
+                80,
+                precond,
+                spec,
+                opts.batch,
+                opts.warmup,
+                opts.iters,
+            )
+            .map_err(|e| format!("ablate pcg_1g {}: {e:?}", precond.as_str()))?
+        };
+        let profile = {
+            let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
+            sp3.solve_eigen_cmfd_gpu_profiled(
+                mesh,
+                xs,
+                op,
+                &eigen_cfg,
+                &cmfd_cfg,
+                &tol,
+                None,
+                &mut ctx.sp3_cache,
+            )
+            .map_err(|e| format!("ablate spx33g {}: {e:?}", precond.as_str()))?
+        };
+        ctx.record_bytes(pcg_row.bytes_per_iter.saturating_add(profile.bytes_moved));
+        let eff_bw = if profile.gpu_fine_pcg_s > 0.0 {
+            (usize_to_f64(profile.device_bytes) / 1.0e9) / profile.gpu_fine_pcg_s
+        } else {
+            0.0
+        };
+        let spx_row = GpuKernelBenchRow::from_samples(
+            format!("spx33g_{}", precond.as_str()),
+            format!("{}x33G", op.n_cells),
+            opts.batch,
+            &[profile.total_s * 1.0e3],
+            profile.device_bytes,
+            spec,
+            profile.peak_vram_mib,
+            format!("<= {:.2}s", spec.m10_sp3_33g_limit_s),
+            Some(
+                profile.total_s <= spec.m10_sp3_33g_limit_s
+                    && profile.peak_vram_mib <= spec.m10_vram_limit_mib,
+            ),
+        )
+        .map_err(|e| format!("ablate row {}: {e:?}", precond.as_str()))?;
+        out.push(PrecondAblationRow {
+            precond: precond.as_str().to_owned(),
+            pcg_1g_iters: mean_iters,
+            pcg_1g_median_ms: pcg_row.stats.median_ms,
+            pcg_1g_eff_bw_gbs: pcg_row.bw_gbps,
+            spx33g_cmfd_cycles: profile.cmfd_cycles,
+            spx33g_pcg_iters: profile.total_pcg_iters,
+            spx33g_total_s: profile.total_s,
+            spx33g_fine_pcg_s: profile.gpu_fine_pcg_s,
+            spx33g_eff_bw_gbs: eff_bw,
+            spx33g_peak_vram_mib: profile.peak_vram_mib,
+            keff: profile.keff,
+            dk_vs_f64_pcm: 0.0,
+        });
+        rows.push(pcg_row);
+        rows.push(spx_row);
+        ctx.sp3_cache.clear();
+    }
+    if let Some(k_ref) = out.iter().find(|r| r.precond == "f64").map(|r| r.keff) {
+        for r in &mut out {
+            r.dk_vs_f64_pcm = if k_ref > 0.0 && r.keff > 0.0 {
+                (1.0 / k_ref - 1.0 / r.keff) * 1.0e5
+            } else {
+                0.0
+            };
+        }
+    }
+    ctx.sp3_cache.set_precond(opts.precond);
+    Ok(out)
+}
+
 /// Runs selected `33G` neutronics kernel micro-benchmarks (`spmv`, `spmv_dot`, `pcg`, `scatter`)
 /// and the profiled 5-stage `odCMFD` solve, appending rows and stage breakdowns.
 fn run_neutronics_micro_benches(
@@ -318,6 +463,7 @@ fn run_neutronics_micro_benches(
     spec: &GpuPeakSpec,
     rows: &mut Vec<GpuKernelBenchRow>,
     stages: &mut Vec<GpuStageBreakdownRow>,
+    ablation: &mut Vec<PrecondAblationRow>,
 ) -> Result<(), String> {
     if !opts.kernels.needs_spx_33g_op() {
         return Ok(());
@@ -348,12 +494,13 @@ fn run_neutronics_micro_benches(
             }
         }
         if opts.kernels.pcg {
-            let r = sp3
-                .bench_within_group_pcg(
+            let (r, _) = sp3
+                .bench_within_group_pcg_with_precond(
                     &op,
                     0,
                     1.0e-8,
                     80,
+                    opts.precond,
                     spec,
                     opts.batch,
                     opts.warmup,
@@ -389,6 +536,7 @@ fn run_neutronics_micro_benches(
             inner_floor: 1.0e-11,
         };
         let profile = {
+            ctx.sp3_cache.set_precond(opts.precond);
             let sp3 = GpuSp3Solver::new(&ctx.rt, &ctx.lib);
             sp3.solve_eigen_cmfd_gpu_profiled(
                 &mesh,
@@ -421,6 +569,9 @@ fn run_neutronics_micro_benches(
         .map_err(|e| format!("spx33g row: {e:?}"))?;
         rows.push(stage_row);
         *stages = stage_rows_from_spx33g(&profile);
+    }
+    if opts.kernels.precond_ablation {
+        *ablation = run_precond_ablation(ctx, opts, spec, (&mesh, &xs, &op), rows)?;
     }
     Ok(())
 }
@@ -676,8 +827,16 @@ fn run_profile_gpu_impl(opts: &ProfileGpuOpts) -> Result<(), String> {
     let dev_label = format!("{} ({})", ctx.rt.info.name, ctx.rt.info.arch.sm_tag());
     let mut rows = Vec::new();
     let mut stages = Vec::new();
+    let mut ablation = Vec::new();
 
-    run_neutronics_micro_benches(&mut ctx, opts, &spec, &mut rows, &mut stages)?;
+    run_neutronics_micro_benches(
+        &mut ctx,
+        opts,
+        &spec,
+        &mut rows,
+        &mut stages,
+        &mut ablation,
+    )?;
     run_aux_kernel_benches(&mut ctx, opts, &spec, &mut rows)?;
     run_th_split_benches(&mut ctx, opts, &spec, &mut rows)?;
 
@@ -700,8 +859,13 @@ fn run_profile_gpu_impl(opts: &ProfileGpuOpts) -> Result<(), String> {
         .map_err(|e| format!("write micro CSV: {e:?}"))?;
     write_stage_breakdown_csv(&opts.out_dir.join("gpu_stage_breakdown.csv"), &stages)
         .map_err(|e| format!("write stages CSV: {e:?}"))?;
-    let summary_txt =
+    let mut summary_txt =
         format_gpu_bench_summary(&dev_label, &spec, &rows, &stages, compare.as_deref());
+    if !ablation.is_empty() {
+        write_precond_ablation_csv(&opts.out_dir.join("precond_ablation.csv"), &ablation)
+            .map_err(|e| format!("write precond ablation CSV: {e:?}"))?;
+        summary_txt.push_str(&format_precond_ablation_summary(&ablation));
+    }
     fs::write(opts.out_dir.join("gpu_bench_summary.txt"), &summary_txt)
         .map_err(|e| format!("write summary txt: {e}"))?;
 
@@ -814,5 +978,22 @@ mod tests {
         .map(str::to_owned)
         .collect();
         assert!(parse_profile_gpu_args(&bad_kern).is_err());
+
+        let abl_args: Vec<String> = [
+            "atome-cli",
+            "profile-gpu",
+            "out",
+            "--kernels",
+            "precond_ablation",
+            "--precond",
+            "f64",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let abl_opts = parse_profile_gpu_args(&abl_args).expect("parse precond_ablation");
+        assert!(abl_opts.kernels.precond_ablation);
+        assert!(abl_opts.kernels.needs_spx_33g_op());
+        assert_eq!(abl_opts.precond, PrecondPrecision::F64);
     }
 }

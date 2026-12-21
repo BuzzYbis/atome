@@ -70,6 +70,8 @@ pub struct ResidentGpuStats {
     /// Device memory traffic of the fine sweeps' PCG solves (analytical: matrix, vectors and
     /// preconditioner bytes per iteration), for the kernel-side bandwidth `device_bytes / sweep_ns`.
     pub device_bytes: usize,
+    /// Cumulative active within-group PCG iterations executed during fine sweeps.
+    pub pcg_iters: usize,
 }
 
 // - functions section                                                                - //
@@ -791,7 +793,7 @@ impl<'a> GpuResidentCmfd<'a> {
         for pass in 0..max_passes {
             for step in 0..ng {
                 let g = if self.adjoint { ng - 1 - step } else { step };
-                let _ = self.sp3.solve_within_group_device_pcg_f64(
+                let iters = self.sp3.solve_within_group_device_pcg_f64(
                     &self.stream,
                     cached,
                     &PcgSolveParams {
@@ -807,6 +809,7 @@ impl<'a> GpuResidentCmfd<'a> {
                         device_bytes: &mut dev_bytes,
                     },
                 )?;
+                self.stats.pcg_iters = self.stats.pcg_iters.saturating_add(iters);
             }
             if !upscat || b_norm == 0.0 {
                 break;

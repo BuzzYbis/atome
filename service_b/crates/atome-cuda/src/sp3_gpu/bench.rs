@@ -8,7 +8,7 @@ use atome_neutronics::MultiGroupOperator;
 
 use super::cache::{
     CachedBsrOperator, CachedBsrStorage, GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS,
-    validate_reconstruct_pins_inputs,
+    PrecondPrecision, validate_reconstruct_pins_inputs,
 };
 use super::pcg::{GpuSp3Solver, PcgByteCounters, PcgSolveParams, ScatterRhsInputs};
 use crate::CudaError;
@@ -114,7 +114,8 @@ impl GpuSp3Solver<'_> {
         Ok((row_spmv, row_dot))
     }
 
-    /// Benchmarks one-group device-resident `solve_within_group_device_pcg_f64` (`pcg_1g`).
+    /// Benchmarks one-group device-resident `solve_within_group_device_pcg_f64` (`pcg_1g`)
+    /// with the default `f32` block-Jacobi preconditioner.
     ///
     /// # Errors
     /// Returns [`CudaError`] if operator setup or CUDA timing fails.
@@ -133,8 +134,44 @@ impl GpuSp3Solver<'_> {
         warmup: usize,
         iters: usize,
     ) -> Result<crate::gpu_bench::GpuKernelBenchRow, CudaError> {
+        let (row, _) = self.bench_within_group_pcg_with_precond(
+            op,
+            group,
+            within_tol,
+            max_inner,
+            PrecondPrecision::F32,
+            spec,
+            batch_size,
+            warmup,
+            iters,
+        )?;
+        Ok(row)
+    }
+
+    /// Benchmarks one-group device-resident `solve_within_group_device_pcg_f64` using the
+    /// requested [`PrecondPrecision`] (`f32` or `f64`), returning `(row, mean_pcg_iters)`.
+    ///
+    /// # Errors
+    /// Returns [`CudaError`] if operator setup or CUDA timing fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public benchmark API runs isolated within-group device PCG with selectable preconditioner precision"
+    )]
+    pub fn bench_within_group_pcg_with_precond(
+        &self,
+        op: &MultiGroupOperator,
+        group: usize,
+        within_tol: f64,
+        max_inner: usize,
+        precond: PrecondPrecision,
+        spec: &crate::gpu_bench::GpuPeakSpec,
+        batch_size: usize,
+        warmup: usize,
+        iters: usize,
+    ) -> Result<(crate::gpu_bench::GpuKernelBenchRow, f64), CudaError> {
         let stream = self.rt.context().default_stream();
         let mut cache = GpuSp3SessionCache::new();
+        cache.set_precond(precond);
         let _ = cache.prepare_for_multigroup(self.lib, &stream, op, false)?;
         let GpuSp3SessionCache {
             cached,
@@ -160,10 +197,11 @@ impl GpuSp3Solver<'_> {
             .memcpy_htod(&rhs, &mut bufs.d_rhs_all)
             .map_err(|e| CudaError::Device(format!("bench pcg htod rhs: {e:?}")))?;
         let mut total_bytes = 0_usize;
+        let mut total_iters = 0_usize;
         let ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
             let mut dummy_pcie = 0_usize;
             let mut dev_bytes = 0_usize;
-            let _ = self.solve_within_group_device_pcg_f64(
+            let it = self.solve_within_group_device_pcg_f64(
                 &stream,
                 cached,
                 &PcgSolveParams {
@@ -180,12 +218,20 @@ impl GpuSp3Solver<'_> {
                 },
             )?;
             total_bytes = total_bytes.saturating_add(dev_bytes);
+            total_iters = total_iters.saturating_add(it);
             Ok(())
         })?;
-        let bytes_per_iter = total_bytes / (warmup + iters).max(1);
+        let runs = (warmup + iters).max(1);
+        let bytes_per_iter = total_bytes / runs;
+        let mean_iters = atome_kernel::cast::usize_to_f64(total_iters)
+            / atome_kernel::cast::usize_to_f64(runs);
         let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
-        crate::gpu_bench::GpuKernelBenchRow::from_samples(
-            "pcg_1g",
+        let label = match precond {
+            PrecondPrecision::F32 => "pcg_1g",
+            PrecondPrecision::F64 => "pcg_1g_f64",
+        };
+        let row = crate::gpu_bench::GpuKernelBenchRow::from_samples(
+            label,
             format!("{}cells_g{}", op.n_cells, group),
             batch_size,
             &ms,
@@ -194,7 +240,8 @@ impl GpuSp3Solver<'_> {
             vram,
             ">=50% peak",
             None,
-        )
+        )?;
+        Ok((row, mean_iters))
     }
 
     /// Benchmarks `launch_group_scatter_rhs` swept across all `op.n_groups` energy groups (`scatter_33g`).

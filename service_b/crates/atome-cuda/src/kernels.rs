@@ -41,8 +41,53 @@ pub fn checked_grid_1d(n_items: usize, block_size: u32) -> Result<u32, CudaError
     })
 }
 
-/// Validates that all embedded `.cu` kernel sources are header-free (NVRTC-safe) and carry
-/// documented Faial/VerCors race-freedom annotations.
+/// Strips `//` and `/* ... */` comments so static NVRTC macro checks ignore prose.
+fn strip_cu_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0_usize;
+    let n = bytes.len();
+    while i < n {
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(n);
+        } else {
+            out.push(char::from(bytes[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Returns `true` if comment-stripped `.cu` source is free of C/C++ standard-header macros
+/// (`NAN`, `INFINITY`, `std::`, etc.) that fail under header-free NVRTC compilation.
+#[must_use]
+pub fn is_nvrtc_header_free_clean(src: &str) -> bool {
+    const FORBIDDEN_TOKENS: &[&str] = &[
+        "NAN", "INFINITY", "HUGE_VAL", "M_PI", "DBL_MAX", "DBL_MIN", "FLT_MAX",
+        "INT_MAX", "INT_MIN", "UINT_MAX",
+    ];
+    let code = strip_cu_comments(src);
+    if code.contains("std::") {
+        return false;
+    }
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .all(|tok| !FORBIDDEN_TOKENS.contains(&tok))
+}
+
+/// Validates that all embedded `.cu` kernel sources are header-free (NVRTC-safe), free of
+/// undefined standard-header macros, and carry documented Faial/VerCors race-freedom annotations.
 #[must_use]
 pub fn validate_embedded_kernels_metadata() -> bool {
     let srcs = [
@@ -56,6 +101,7 @@ pub fn validate_embedded_kernels_metadata() -> bool {
             && s.contains("__global__")
             && s.contains("/*@")
             && s.contains("@*/")
+            && is_nvrtc_header_free_clean(s)
     })
 }
 
@@ -88,6 +134,8 @@ pub struct GpuKernelLibrary {
     pub sp3_pcg_update_p_dev_f64: cudarc::driver::CudaFunction,
     /// Extracts narrowed FP32 `2x2` diagonal-block inverse preconditioner directly on GPU.
     pub sp3_extract_diag_inv_f32: cudarc::driver::CudaFunction,
+    /// Extracts FP64 `2x2` diagonal-block inverse preconditioner directly on GPU.
+    pub sp3_extract_diag_inv_f64: cudarc::driver::CudaFunction,
     /// Populates device group-major scalar flux `phi0_cell[g * n_cells + i]` from `x_all`.
     pub sp3_init_phi0_cell_all_f64: cudarc::driver::CudaFunction,
     /// Fused device off-diagonal inter-group scatter accumulation into group RHS `b_g`.
@@ -96,6 +144,8 @@ pub struct GpuKernelLibrary {
     pub sp3_update_phi0_group_f64: cudarc::driver::CudaFunction,
     /// Fused PCG residual/preconditioner initialization with `(bb, rr, rz)` partial reductions.
     pub sp3_pcg_init_res_precond_f32_f64: cudarc::driver::CudaFunction,
+    /// Fused PCG residual/FP64 preconditioner initialization with `(bb, rr, rz)` reductions.
+    pub sp3_pcg_init_res_precond_f64_f64: cudarc::driver::CudaFunction,
     /// Device scalar & tolerance threshold initialization from `(bb, rr, rz)` block partials.
     pub sp3_pcg_init_scalars_tol_f64: cudarc::driver::CudaFunction,
     /// Reduces `<r,r>`/`<r,z>` against device-stored `scalars[2]` tolerance without host scalars.
@@ -106,6 +156,8 @@ pub struct GpuKernelLibrary {
     /// `sp3_pcg_xr_precond_dots_dev_f32_f64` and `sp3_pcg_finalize_beta(_devtol)_f64` in one
     /// launch: the last block to finish reduces the `<r,r>`/`<r,z>` partials (bit for bit).
     pub sp3_pcg_xr_precond_dots_beta_f32_f64: cudarc::driver::CudaFunction,
+    /// Fused `x`/`r` update, FP64 block-Jacobi preconditioner, `<r,r>`/`<r,z>`, and `beta`.
+    pub sp3_pcg_xr_precond_dots_beta_f64_f64: cudarc::driver::CudaFunction,
     /// Lane-batched `sp3_bsr2x2_spmv_dot_alpha_f64` (lane `blockIdx.y`, buffers from pointer
     /// tables; M8c Phase 2).
     pub sp3_bsr2x2_spmv_dot_alpha_lanes_f64: cudarc::driver::CudaFunction,
@@ -327,12 +379,17 @@ impl GpuKernelLibrary {
             sp3_pcg_finalize_beta_f64: load_fn(&m_sp3, "sp3_pcg_finalize_beta_f64")?,
             sp3_pcg_update_p_dev_f64: load_fn(&m_sp3, "sp3_pcg_update_p_dev_f64")?,
             sp3_extract_diag_inv_f32: load_fn(&m_sp3, "sp3_extract_diag_inv_f32")?,
+            sp3_extract_diag_inv_f64: load_fn(&m_sp3, "sp3_extract_diag_inv_f64")?,
             sp3_init_phi0_cell_all_f64: load_fn(&m_sp3, "sp3_init_phi0_cell_all_f64")?,
             sp3_group_scatter_rhs_f64: load_fn(&m_sp3, "sp3_group_scatter_rhs_f64")?,
             sp3_update_phi0_group_f64: load_fn(&m_sp3, "sp3_update_phi0_group_f64")?,
             sp3_pcg_init_res_precond_f32_f64: load_fn(
                 &m_sp3,
                 "sp3_pcg_init_res_precond_f32_f64",
+            )?,
+            sp3_pcg_init_res_precond_f64_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_init_res_precond_f64_f64",
             )?,
             sp3_pcg_init_scalars_tol_f64: load_fn(
                 &m_sp3,
@@ -349,6 +406,10 @@ impl GpuKernelLibrary {
             sp3_pcg_xr_precond_dots_beta_f32_f64: load_fn(
                 &m_sp3,
                 "sp3_pcg_xr_precond_dots_beta_f32_f64",
+            )?,
+            sp3_pcg_xr_precond_dots_beta_f64_f64: load_fn(
+                &m_sp3,
+                "sp3_pcg_xr_precond_dots_beta_f64_f64",
             )?,
             sp3_bsr2x2_spmv_dot_alpha_lanes_f64: load_fn(
                 &m_sp3,

@@ -127,7 +127,25 @@ __device__ __forceinline__ void bsr2x2_row_spmv(
     s1 = acc1;
 }
 
-// Shared FP32 2x2 block-diagonal inverse preconditioner application widened to FP64.
+// Shared 2x2 block-diagonal inverse preconditioner application widened to FP64.
+template <typename InvT>
+__device__ __forceinline__ void diag_precond2x2(
+    long long i,
+    const InvT* __restrict__ diag_inv,
+    double r0,
+    double r1,
+    double& z0,
+    double& z1) {
+    long long off = i * 4;
+    double a00 = static_cast<double>(diag_inv[off]);
+    double a01 = static_cast<double>(diag_inv[off + 1]);
+    double a10 = static_cast<double>(diag_inv[off + 2]);
+    double a11 = static_cast<double>(diag_inv[off + 3]);
+    z0 = a00 * r0 + a01 * r1;
+    z1 = a10 * r0 + a11 * r1;
+}
+
+// Shared FP32 2x2 block-diagonal inverse preconditioner wrapper widened to FP64.
 __device__ __forceinline__ void diag_precond2x2_f32(
     long long i,
     const float* __restrict__ diag_inv_f32,
@@ -135,13 +153,7 @@ __device__ __forceinline__ void diag_precond2x2_f32(
     double r1,
     double& z0,
     double& z1) {
-    long long off = i * 4;
-    double a00 = static_cast<double>(diag_inv_f32[off]);
-    double a01 = static_cast<double>(diag_inv_f32[off + 1]);
-    double a10 = static_cast<double>(diag_inv_f32[off + 2]);
-    double a11 = static_cast<double>(diag_inv_f32[off + 3]);
-    z0 = a00 * r0 + a01 * r1;
-    z1 = a10 * r0 + a11 * r1;
+    diag_precond2x2<float>(i, diag_inv_f32, r0, r1, z0, z1);
 }
 
 /*@
@@ -560,19 +572,13 @@ extern "C" __global__ __launch_bounds__(256) void sp3_pcg_update_p_dev_f64(
     p[i] = z[i] + scalars[SCALAR_BETA] * p[i];
 }
 
-/*@
-  context_everywhere n_cells >= 0;
-  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
-        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(diag_inv_f32, 4 * n_cells, write);
-  ensures (\forall int i; 0 <= i && i < n_cells;
-      diag_inv_f32[4*i..+4] contains the inverse of diagonal block i narrowed to FP32);
-@*/
-extern "C" __global__ __launch_bounds__(256) void sp3_extract_diag_inv_f32(
+template <typename OutT>
+__device__ __forceinline__ void sp3_extract_diag_inv_body(
     int n_cells,
     const int* __restrict__ row_ptr,
     const int* __restrict__ col_idx,
     const double* __restrict__ vals,
-    float* __restrict__ diag_inv_f32) {
+    OutT* __restrict__ diag_inv) {
     long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_cells) {
         return;
@@ -596,17 +602,49 @@ extern "C" __global__ __launch_bounds__(256) void sp3_extract_diag_inv_f32(
     double det = b0 * b3 - b1 * b2;
     long long dst = i * 4;
     if (!isfinite(det) || (det > -1.0e-30 && det < 1.0e-30)) {
-        diag_inv_f32[dst] = 1.0f;
-        diag_inv_f32[dst + 1] = 0.0f;
-        diag_inv_f32[dst + 2] = 0.0f;
-        diag_inv_f32[dst + 3] = 1.0f;
+        diag_inv[dst] = static_cast<OutT>(1.0);
+        diag_inv[dst + 1] = static_cast<OutT>(0.0);
+        diag_inv[dst + 2] = static_cast<OutT>(0.0);
+        diag_inv[dst + 3] = static_cast<OutT>(1.0);
         return;
     }
     double inv_det = 1.0 / det;
-    diag_inv_f32[dst] = static_cast<float>(b3 * inv_det);
-    diag_inv_f32[dst + 1] = static_cast<float>(-b1 * inv_det);
-    diag_inv_f32[dst + 2] = static_cast<float>(-b2 * inv_det);
-    diag_inv_f32[dst + 3] = static_cast<float>(b0 * inv_det);
+    diag_inv[dst] = static_cast<OutT>(b3 * inv_det);
+    diag_inv[dst + 1] = static_cast<OutT>(-b1 * inv_det);
+    diag_inv[dst + 2] = static_cast<OutT>(-b2 * inv_det);
+    diag_inv[dst + 3] = static_cast<OutT>(b0 * inv_det);
+}
+
+/*@
+  context_everywhere n_cells >= 0;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(diag_inv_f32, 4 * n_cells, write);
+  ensures (\forall int i; 0 <= i && i < n_cells;
+      diag_inv_f32[4*i..+4] contains the inverse of diagonal block i narrowed to FP32);
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_extract_diag_inv_f32(
+    int n_cells,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    float* __restrict__ diag_inv_f32) {
+    sp3_extract_diag_inv_body<float>(n_cells, row_ptr, col_idx, vals, diag_inv_f32);
+}
+
+/*@
+  context_everywhere n_cells >= 0;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(diag_inv_f64, 4 * n_cells, write);
+  ensures (\forall int i; 0 <= i && i < n_cells;
+      diag_inv_f64[4*i..+4] contains the inverse of diagonal block i stored in FP64);
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_extract_diag_inv_f64(
+    int n_cells,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    double* __restrict__ diag_inv_f64) {
+    sp3_extract_diag_inv_body<double>(n_cells, row_ptr, col_idx, vals, diag_inv_f64);
 }
 
 /*@
@@ -739,13 +777,14 @@ extern "C" __global__ __launch_bounds__(256) void sp3_update_phi0_group_f64(
     sp3_update_phi0_group_f64_body(n_cells, n_groups, g, x_g, phi0_cell, x_all);
 }
 
-__device__ __forceinline__ void sp3_pcg_init_res_precond_f32_f64_body(
+template <typename InvT>
+__device__ __forceinline__ void sp3_pcg_init_res_precond_body(
     int n_cells,
     int cold_start,
     const int* __restrict__ row_ptr,
     const int* __restrict__ col_idx,
     const double* __restrict__ vals,
-    const float* __restrict__ diag_inv_f32,
+    const InvT* __restrict__ diag_inv,
     const double* __restrict__ b,
     double* __restrict__ x,
     double* __restrict__ r,
@@ -783,7 +822,7 @@ __device__ __forceinline__ void sp3_pcg_init_res_precond_f32_f64_body(
 
         double z0 = 0.0;
         double z1 = 0.0;
-        diag_precond2x2_f32(i, diag_inv_f32, r0, r1, z0, z1);
+        diag_precond2x2<InvT>(i, diag_inv, r0, r1, z0, z1);
         z[i2] = z0;
         z[i2 + 1] = z1;
         p[i2] = z0;
@@ -801,6 +840,24 @@ __device__ __forceinline__ void sp3_pcg_init_res_precond_f32_f64_body(
         block_partials_bb_rr_rz[gdim + blockIdx.x] = r_rr;
         block_partials_bb_rr_rz[2 * gdim + blockIdx.x] = r_rz;
     }
+}
+
+__device__ __forceinline__ void sp3_pcg_init_res_precond_f32_f64_body(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    const float* __restrict__ diag_inv_f32,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    sp3_pcg_init_res_precond_body<float>(
+        n_cells, cold_start, row_ptr, col_idx, vals, diag_inv_f32, b, x, r, z, p,
+        block_partials_bb_rr_rz);
 }
 
 /*@
@@ -827,6 +884,33 @@ extern "C" __global__ __launch_bounds__(256) void sp3_pcg_init_res_precond_f32_f
     double* __restrict__ block_partials_bb_rr_rz) {
     sp3_pcg_init_res_precond_f32_f64_body(
         n_cells, cold_start, row_ptr, col_idx, vals, diag_inv_f32, b, x, r, z, p,
+        block_partials_bb_rr_rz);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(row_ptr, n_cells + 1, read) && \pointer(col_idx, row_ptr[n_cells], read)
+        && \pointer(vals, 4 * row_ptr[n_cells], read) && \pointer(diag_inv_f64, 4 * n_cells, read)
+        && \pointer(b, 2 * n_cells, read) && \pointer(x, 2 * n_cells, write)
+        && \pointer(r, 2 * n_cells, write) && \pointer(z, 2 * n_cells, write)
+        && \pointer(p, 2 * n_cells, write) && \pointer(block_partials_bb_rr_rz, 3 * gridDim.x, write);
+  ensures block_partials_bb_rr_rz holds per-block sums for <b,b>, <r,r>, and <r,z>;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_pcg_init_res_precond_f64_f64(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ row_ptr,
+    const int* __restrict__ col_idx,
+    const double* __restrict__ vals,
+    const double* __restrict__ diag_inv_f64,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    sp3_pcg_init_res_precond_body<double>(
+        n_cells, cold_start, row_ptr, col_idx, vals, diag_inv_f64, b, x, r, z, p,
         block_partials_bb_rr_rz);
 }
 
@@ -1000,11 +1084,12 @@ __device__ __forceinline__ void pcg_spmv_dot_alpha_body(
     }
 }
 
+template <typename InvT>
 __device__ __forceinline__ void pcg_xr_precond_dots_beta_body(
     int n_cells,
     int devtol,
     double thresh_sq,
-    const float* __restrict__ diag_inv_f32,
+    const InvT* __restrict__ diag_inv,
     const double* __restrict__ p,
     const double* __restrict__ ap,
     double* __restrict__ scalars,
@@ -1038,7 +1123,7 @@ __device__ __forceinline__ void pcg_xr_precond_dots_beta_body(
 
         double z0 = 0.0;
         double z1 = 0.0;
-        diag_precond2x2_f32(i, diag_inv_f32, r0, r1, z0, z1);
+        diag_precond2x2<InvT>(i, diag_inv, r0, r1, z0, z1);
         z[i2] = z0;
         z[i2 + 1] = z1;
         local_rr += r0 * r0 + r1 * r1;
@@ -1143,8 +1228,38 @@ extern "C" __global__ __launch_bounds__(256) void sp3_pcg_xr_precond_dots_beta_f
     double* __restrict__ z,
     double* __restrict__ block_partials_rr_rz,
     int* __restrict__ ticket) {
-    pcg_xr_precond_dots_beta_body(
+    pcg_xr_precond_dots_beta_body<float>(
         n_cells, devtol, thresh_sq, diag_inv_f32, p, ap, scalars, x, r, z, block_partials_rr_rz,
+        ticket);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(diag_inv_f64, 4 * n_cells, read)
+        && \pointer(p, 2 * n_cells, read) && \pointer(ap, 2 * n_cells, read)
+        && \pointer(scalars, 8, write)
+        && \pointer(x, 2 * n_cells, write) && \pointer(r, 2 * n_cells, write)
+        && \pointer(z, 2 * n_cells, write) && \pointer(block_partials_rr_rz, 2 * gridDim.x, write)
+        && \pointer(ticket, 1, write) && *ticket == 0;
+  ensures scalars[SCALAR_DONE_FLAG] != 0.0 on entry ==> no writes;
+  ensures fused x/r update, FP64 diagonal preconditioner, <r,r>/<r,z> reduction, and beta update
+      with the same block partial reduction order and ticket reset as the FP32 variant;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_pcg_xr_precond_dots_beta_f64_f64(
+    int n_cells,
+    int devtol,
+    double thresh_sq,
+    const double* __restrict__ diag_inv_f64,
+    const double* __restrict__ p,
+    const double* __restrict__ ap,
+    double* __restrict__ scalars,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ block_partials_rr_rz,
+    int* __restrict__ ticket) {
+    pcg_xr_precond_dots_beta_body<double>(
+        n_cells, devtol, thresh_sq, diag_inv_f64, p, ap, scalars, x, r, z, block_partials_rr_rz,
         ticket);
 }
 
@@ -1219,7 +1334,7 @@ extern "C" __global__ __launch_bounds__(256) void sp3_pcg_xr_precond_dots_beta_l
     if (lane_on[lane] == 0) {
         return;
     }
-    pcg_xr_precond_dots_beta_body(
+    pcg_xr_precond_dots_beta_body<float>(
         n_cells,
         1,
         0.0,

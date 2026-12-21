@@ -35,9 +35,10 @@ pub use cram_gpu::{
 };
 pub use gpu_bench::{
     GpuBenchCompareRow, GpuCmfdStageProfile, GpuKernelBenchRow, GpuPeakSpec,
-    GpuStageBreakdownRow, TimingStats, compare_bench_rows, compute_timing_stats,
-    format_gpu_bench_summary, lookup_known_peak_bw_gbps, read_micro_bench_csv,
-    stage_rows_from_spx33g, write_micro_bench_csv, write_stage_breakdown_csv,
+    GpuStageBreakdownRow, PrecondAblationRow, TimingStats, compare_bench_rows,
+    compute_timing_stats, format_gpu_bench_summary, format_precond_ablation_summary,
+    lookup_known_peak_bw_gbps, read_micro_bench_csv, stage_rows_from_spx33g,
+    write_micro_bench_csv, write_precond_ablation_csv, write_stage_breakdown_csv,
 };
 #[cfg(feature = "cuda")]
 pub use gpu_bench::{query_device_peak_spec, sample_used_vram_mib, time_cuda_events};
@@ -45,7 +46,8 @@ pub use gpu_bench::{query_device_peak_spec, sample_used_vram_mib, time_cuda_even
 pub use kernels::GpuKernelLibrary;
 pub use kernels::{
     CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC,
-    SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d, validate_embedded_kernels_metadata,
+    SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d, is_nvrtc_header_free_clean,
+    validate_embedded_kernels_metadata,
 };
 pub use launch::{
     BlockRule, GridRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig,
@@ -57,7 +59,8 @@ pub use oracle_verify::GpuOracleParityReport;
 #[cfg(feature = "cuda")]
 pub use oracle_verify::{OracleSpxCtx, verify_gpu_against_cpu_oracle};
 pub use sp3_gpu::{
-    DedupScatterTable, GpuEigenAndAdjointOut, MAX_DEDUP_SCATTER_BYTES,
+    DedupScatterTable, GpuEigenAndAdjointOut, MAX_DEDUP_SCATTER_BYTES, PrecondPrecision,
+    bsr_fits_all_groups_resident, bsr_fits_all_groups_resident_with_precond,
     build_diag_inv_f32, canonicalize_flux_sign, deduplicate_flat_scatter,
     uniform_positive_flux_seed,
 };
@@ -296,6 +299,10 @@ mod tests {
     #[test]
     fn embedded_cu_kernels_cram_chunks_and_20col_telemetry_work() {
         assert!(validate_embedded_kernels_metadata());
+        assert!(!is_nvrtc_header_free_clean("double x = NAN;"));
+        assert!(!is_nvrtc_header_free_clean("double x = std::sqrt(1.0);"));
+        assert!(is_nvrtc_header_free_clean("// NAN in comment\ndouble x = 0.0;"));
+        assert!(is_nvrtc_header_free_clean("double my_NAN_val = 0.0;"));
         assert_eq!(cram_chunk_zones(16, 64).unwrap(), 64);
         assert_eq!(
             cram_chunk_zones(16, 10_000).unwrap(),

@@ -21,7 +21,8 @@ Options:
                          fault injection, kernel emulation; log in <out>/gpu_tests.log)
   --label <name>         Output label under export/gpu_bench/<slot>/<label>/ (default: latest)
   --compare <dir>        Compare against baseline run directory containing gpu_micro_bench.csv
-  --kernels <list>       all | spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g (default: all)
+  --kernels <list>       all | spmv,spmv_dot,pcg,scatter,pin_recon,cram,th,pcie,spx33g,precond_ablation (default: all)
+  --precond <f32|f64>    Block-Jacobi GPU preconditioner precision (default: f32)
   --iters <N>            Timed iterations per kernel (default: 20)
   --warmup <N>           Warmup iterations per kernel (default: 3)
   --spx-nz <N>           Axial layers for 919-SA Tri(1) 33G SP3 operator (default: 40 -> 220,560 cells)
@@ -45,6 +46,7 @@ WARMUP="3"
 SPX_NZ="40"
 TH_NZ="40"
 CRAM_ZONES="2048"
+PRECOND=""
 BUNDLE_DIR=""
 BATCH="1"
 DEVICE="0"
@@ -100,6 +102,11 @@ while [[ $# -gt 0 ]]; do
     --cram-zones)
       [[ $# -ge 2 ]] || { echo "error: --cram-zones requires an integer" >&2; exit 2; }
       CRAM_ZONES="$2"
+      shift 2
+      ;;
+    --precond)
+      [[ $# -ge 2 ]] || { echo "error: --precond requires f32 or f64" >&2; exit 2; }
+      PRECOND="$2"
       shift 2
       ;;
     --bundle)
@@ -289,6 +296,9 @@ CLI_ARGS=(
   --device "${DEVICE}"
   --ptx-cache "${ATOME_PTX_CACHE_DIR}"
 )
+if [[ -n "${PRECOND}" ]]; then
+  CLI_ARGS+=(--precond "${PRECOND}")
+fi
 if [[ -n "${BUNDLE_DIR}" ]]; then
   CLI_ARGS+=(--bundle "${BUNDLE_DIR}")
 fi

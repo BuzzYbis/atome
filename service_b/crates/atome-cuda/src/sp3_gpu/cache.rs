@@ -35,16 +35,71 @@ pub(super) const WARM_PCG_BATCH_CAP: usize = 16;
 
 // - enumerations section                                                             - //
 
+/// Precision used to store and apply the `2x2` block-Jacobi PCG preconditioner.
+///
+/// The matrix, flux vectors, residuals, inner products, and stopping checks remain strictly
+/// in IEEE-754 `f64` in both modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrecondPrecision {
+    /// Narrowed `f32` diagonal-block inverses widened to `f64` on apply (production default).
+    #[default]
+    F32,
+    /// Full `f64` diagonal-block inverses (ablation baseline).
+    F64,
+}
+
+impl PrecondPrecision {
+    // functions
+    /// Short lowercase label (`"f32"` or `"f64"`) for CSV/CLI reporting.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    /// Bytes per cell occupied by one `2x2` diagonal-block inverse (`16` or `32`).
+    #[must_use]
+    pub const fn bytes_per_cell(self) -> usize {
+        match self {
+            Self::F32 => 16,
+            Self::F64 => 32,
+        }
+    }
+}
+
+/// Device-resident `2x2` block-diagonal inverse arrays for every energy group.
+#[cfg(feature = "cuda")]
+pub(super) enum DevDiagInvAll {
+    F32(Vec<cudarc::driver::CudaSlice<f32>>),
+    F64(Vec<cudarc::driver::CudaSlice<f64>>),
+}
+
+/// Single-group streaming device buffer for the `2x2` block-diagonal inverse.
+#[cfg(feature = "cuda")]
+pub(super) enum DevDiagInvSingle {
+    F32(cudarc::driver::CudaSlice<f32>),
+    F64(cudarc::driver::CudaSlice<f64>),
+}
+
+/// Borrowed device handle to one group's `2x2` block-diagonal inverse buffer.
+#[cfg(feature = "cuda")]
+pub(super) enum DevDiagInvRef<'s> {
+    F32(&'s cudarc::driver::CudaSlice<f32>),
+    F64(&'s cudarc::driver::CudaSlice<f64>),
+}
+
 /// Group BSR storage policy: all groups resident in VRAM or single-group streaming from host.
 #[cfg(feature = "cuda")]
 pub(super) enum CachedBsrStorage {
     AllGroupsResident {
         d_vals: Vec<cudarc::driver::CudaSlice<f64>>,
-        d_inv_f32: Vec<cudarc::driver::CudaSlice<f32>>,
+        d_inv: DevDiagInvAll,
     },
     StreamingSingleGroup {
         d_vals: cudarc::driver::CudaSlice<f64>,
-        d_inv_f32: cudarc::driver::CudaSlice<f32>,
+        d_inv: DevDiagInvSingle,
         host_vals: Vec<Vec<f64>>,
     },
 }
@@ -98,13 +153,13 @@ impl GpuGroupPcgWorkspace {
     }
 }
 
-/// Borrowed device handles to one group's BSR matrix and FP32 diagonal-inverse preconditioner.
+/// Borrowed device handles to one group's BSR matrix and `2x2` diagonal-inverse preconditioner.
 #[cfg(feature = "cuda")]
 pub(super) struct DevGroupBsrRef<'s> {
     pub(super) rp: &'s cudarc::driver::CudaSlice<i32>,
     pub(super) ci: &'s cudarc::driver::CudaSlice<i32>,
     pub(super) vals: &'s cudarc::driver::CudaSlice<f64>,
-    pub(super) inv_f32: &'s cudarc::driver::CudaSlice<f32>,
+    pub(super) inv: DevDiagInvRef<'s>,
 }
 
 /// Shared-sparsity device BSR operator cache with host pattern metadata for session reuse.
@@ -113,6 +168,7 @@ pub(super) struct CachedBsrOperator {
     pub(super) n_cells: usize,
     pub(super) n_groups: usize,
     pub(super) nnz_blocks: usize,
+    pub(super) precond: PrecondPrecision,
     pub(super) rp_hash: u64,
     pub(super) ci_hash: u64,
     pub(super) host_rp: Vec<u32>,
@@ -159,6 +215,7 @@ impl CachedBsrOperator {
             n_cells,
             n_groups: 1,
             nnz_blocks,
+            precond: PrecondPrecision::F32,
             rp_hash,
             ci_hash,
             host_rp: bsr.indptr.clone(),
@@ -167,7 +224,7 @@ impl CachedBsrOperator {
             d_ci,
             storage: CachedBsrStorage::AllGroupsResident {
                 d_vals: vec![d_vals],
-                d_inv_f32: vec![d_inv],
+                d_inv: DevDiagInvAll::F32(vec![d_inv]),
             },
             upload_bytes,
         })
@@ -180,6 +237,7 @@ impl CachedBsrOperator {
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         op: &MultiGroupOperator,
         adjoint: bool,
+        precond: PrecondPrecision,
     ) -> Result<Self, CudaError> {
         let ng = op.n_groups;
         let mut group_bsrs: Vec<&Bsr2x2MatrixF64> = Vec::with_capacity(ng);
@@ -232,62 +290,23 @@ impl CachedBsrOperator {
         let d_ci = stream
             .clone_htod(&ci_i32)
             .map_err(|e| CudaError::Device(format!("mg bsr htod ci: {e:?}")))?;
-        let resident_all =
-            bsr_fits_all_groups_resident(ng, n_cells, nnz_blocks, MAX_RESIDENT_BSR_BYTES);
-        let mut upload_bytes = (n_cells + 1 + nnz_blocks) * 4;
         let host_rp = group_bsrs[0].indptr.clone();
         let host_ci = group_bsrs[0].indices.clone();
-        let storage = if resident_all {
-            let mut d_vals = Vec::with_capacity(ng);
-            let mut d_inv_f32 = Vec::with_capacity(ng);
-            for bsr in &group_bsrs {
-                let flat_vals = bsr.blocks.as_flattened();
-                let dv = stream
-                    .clone_htod(flat_vals)
-                    .map_err(|e| CudaError::Device(format!("mg bsr vals: {e:?}")))?;
-                let mut dinv = stream
-                    .alloc_zeros::<f32>(n_cells * 4)
-                    .map_err(|e| CudaError::Device(format!("mg bsr inv: {e:?}")))?;
-                launch_extract_diag_inv_f32(
-                    lib, stream, n_cells, &d_rp, &d_ci, &dv, &mut dinv,
-                )?;
-                d_vals.push(dv);
-                d_inv_f32.push(dinv);
-                upload_bytes = upload_bytes.saturating_add(flat_vals.len() * 8);
-            }
-            CachedBsrStorage::AllGroupsResident { d_vals, d_inv_f32 }
-        } else {
-            let flat0 = group_bsrs[0].blocks.as_flattened();
-            let d_vals = stream
-                .clone_htod(flat0)
-                .map_err(|e| CudaError::Device(format!("stream bsr vals: {e:?}")))?;
-            let mut d_inv_f32 = stream
-                .alloc_zeros::<f32>(n_cells * 4)
-                .map_err(|e| CudaError::Device(format!("stream bsr inv: {e:?}")))?;
-            launch_extract_diag_inv_f32(
-                lib,
-                stream,
-                n_cells,
-                &d_rp,
-                &d_ci,
-                &d_vals,
-                &mut d_inv_f32,
-            )?;
-            upload_bytes = upload_bytes.saturating_add(flat0.len() * 8);
-            let host_vals = group_bsrs
-                .into_iter()
-                .map(|b| b.blocks.as_flattened().to_vec())
-                .collect();
-            CachedBsrStorage::StreamingSingleGroup {
-                d_vals,
-                d_inv_f32,
-                host_vals,
-            }
-        };
+        let (storage, storage_bytes) = upload_multigroup_bsr_storage(
+            lib,
+            stream,
+            &group_bsrs,
+            n_cells,
+            &d_rp,
+            &d_ci,
+            precond,
+        )?;
+        let upload_bytes = (n_cells + 1 + nnz_blocks) * 4 + storage_bytes;
         Ok(Self {
             n_cells,
             n_groups: ng,
             nnz_blocks,
+            precond,
             rp_hash,
             ci_hash,
             host_rp,
@@ -339,7 +358,7 @@ impl CachedBsrOperator {
         let n_cells = self.n_cells;
         let mut uploaded = 0_usize;
         match &mut self.storage {
-            CachedBsrStorage::AllGroupsResident { d_vals, d_inv_f32 } => {
+            CachedBsrStorage::AllGroupsResident { d_vals, d_inv } => {
                 for g in 0..ng {
                     let bsr = if adjoint {
                         op.within_group_sp3_bsr_transpose(g)?
@@ -360,15 +379,26 @@ impl CachedBsrOperator {
                     stream
                         .memcpy_htod(flat_vals, &mut d_vals[g])
                         .map_err(|e| CudaError::Device(format!("upd vals {g}: {e:?}")))?;
-                    launch_extract_diag_inv_f32(
-                        lib,
-                        stream,
-                        n_cells,
-                        &self.d_rp,
-                        &self.d_ci,
-                        &d_vals[g],
-                        &mut d_inv_f32[g],
-                    )?;
+                    match d_inv {
+                        DevDiagInvAll::F32(invs) => launch_extract_diag_inv_f32(
+                            lib,
+                            stream,
+                            n_cells,
+                            &self.d_rp,
+                            &self.d_ci,
+                            &d_vals[g],
+                            &mut invs[g],
+                        )?,
+                        DevDiagInvAll::F64(invs) => launch_extract_diag_inv_f64(
+                            lib,
+                            stream,
+                            n_cells,
+                            &self.d_rp,
+                            &self.d_ci,
+                            &d_vals[g],
+                            &mut invs[g],
+                        )?,
+                    }
                     uploaded = uploaded.saturating_add(flat_vals.len() * 8);
                 }
             }
@@ -407,37 +437,46 @@ impl CachedBsrOperator {
         bytes_moved: &mut usize,
     ) -> Result<DevGroupBsrRef<'s>, CudaError> {
         match &mut self.storage {
-            CachedBsrStorage::AllGroupsResident { d_vals, d_inv_f32 } => {
+            CachedBsrStorage::AllGroupsResident { d_vals, d_inv } => {
+                let inv = match d_inv {
+                    DevDiagInvAll::F32(invs) => DevDiagInvRef::F32(&invs[g]),
+                    DevDiagInvAll::F64(invs) => DevDiagInvRef::F64(&invs[g]),
+                };
                 Ok(DevGroupBsrRef {
                     rp: &self.d_rp,
                     ci: &self.d_ci,
                     vals: &d_vals[g],
-                    inv_f32: &d_inv_f32[g],
+                    inv,
                 })
             }
             CachedBsrStorage::StreamingSingleGroup {
                 d_vals,
-                d_inv_f32,
+                d_inv,
                 host_vals,
             } => {
                 stream
                     .memcpy_htod(&host_vals[g], d_vals)
                     .map_err(|e| CudaError::Device(format!("stream vals {g}: {e:?}")))?;
-                launch_extract_diag_inv_f32(
-                    lib,
-                    stream,
-                    self.n_cells,
-                    &self.d_rp,
-                    &self.d_ci,
-                    d_vals,
-                    d_inv_f32,
-                )?;
+                let inv = match d_inv {
+                    DevDiagInvSingle::F32(s) => {
+                        launch_extract_diag_inv_f32(
+                            lib, stream, self.n_cells, &self.d_rp, &self.d_ci, d_vals, s,
+                        )?;
+                        DevDiagInvRef::F32(s)
+                    }
+                    DevDiagInvSingle::F64(s) => {
+                        launch_extract_diag_inv_f64(
+                            lib, stream, self.n_cells, &self.d_rp, &self.d_ci, d_vals, s,
+                        )?;
+                        DevDiagInvRef::F64(s)
+                    }
+                };
                 *bytes_moved = bytes_moved.saturating_add(host_vals[g].len() * 8);
                 Ok(DevGroupBsrRef {
                     rp: &self.d_rp,
                     ci: &self.d_ci,
                     vals: d_vals,
-                    inv_f32: d_inv_f32,
+                    inv,
                 })
             }
         }
@@ -492,6 +531,7 @@ impl GpuCmfdBuffers {
 pub struct GpuSp3SessionCache {
     pub(super) cached: Option<CachedBsrOperator>,
     pub(super) adjoint: bool,
+    pub(super) precond: PrecondPrecision,
     pub(super) ws: Option<GpuGroupPcgWorkspace>,
     pub(super) dedup: Option<GpuDedupScatter>,
     pub(super) cmfd_bufs: Option<GpuCmfdBuffers>,
@@ -503,13 +543,29 @@ pub struct GpuSp3SessionCache {
 #[cfg(feature = "cuda")]
 impl GpuSp3SessionCache {
     // constructors
-    /// Creates an empty GPU `SP3` session cache.
+    /// Creates an empty GPU `SP3` session cache using the default `f32` preconditioner.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     // functions
+    /// Sets the `2x2` block-Jacobi preconditioner precision (`f32` default or `f64` ablation).
+    ///
+    /// Changing precision invalidates the cached BSR operator on the next solve so only the
+    /// active preconditioner buffer is allocated in VRAM.
+    pub fn set_precond(&mut self, precond: PrecondPrecision) {
+        if self.precond != precond {
+            self.precond = precond;
+            self.cached = None;
+        }
+    }
+
+    /// Returns the active preconditioner precision configured on this cache.
+    #[must_use]
+    pub fn precond(&self) -> PrecondPrecision {
+        self.precond
+    }
     /// Stage timings of the last CMFD solve through this cache when it ran on the resident path
     /// (`None` after a legacy-path solve or before any solve).
     #[must_use]
@@ -542,7 +598,7 @@ impl GpuSp3SessionCache {
             && self
                 .cached
                 .as_ref()
-                .is_some_and(|c| c.matches_multigroup(op, adjoint));
+                .is_some_and(|c| c.precond == self.precond && c.matches_multigroup(op, adjoint));
 
         if reuse_op {
             if let Some(c) = self.cached.as_mut() {
@@ -553,7 +609,8 @@ impl GpuSp3SessionCache {
         } else {
             self.cached = None;
             self.dedup = None;
-            let c = CachedBsrOperator::from_multigroup(lib, stream, op, adjoint)?;
+            let c =
+                CachedBsrOperator::from_multigroup(lib, stream, op, adjoint, self.precond)?;
             bytes_moved = bytes_moved.saturating_add(c.upload_bytes);
             self.cached = Some(c);
             self.adjoint = adjoint;
@@ -674,7 +731,7 @@ pub fn validate_sp3_csr_i32(
 }
 
 /// Decides whether all `n_groups` BSR matrices stay resident in VRAM or use single-group
-/// host-to-device streaming under a `max_bytes` budget.
+/// host-to-device streaming under a `max_bytes` budget (default `f32` preconditioner).
 #[must_use]
 pub fn bsr_fits_all_groups_resident(
     n_groups: usize,
@@ -682,9 +739,28 @@ pub fn bsr_fits_all_groups_resident(
     nnz_blocks: usize,
     max_bytes: usize,
 ) -> bool {
+    bsr_fits_all_groups_resident_with_precond(
+        n_groups,
+        n_cells,
+        nnz_blocks,
+        PrecondPrecision::F32,
+        max_bytes,
+    )
+}
+
+/// Precision-aware variant of [`bsr_fits_all_groups_resident`] accounting for `16 B/cell` (`f32`)
+/// or `32 B/cell` (`f64`) block-diagonal inverse storage.
+#[must_use]
+pub fn bsr_fits_all_groups_resident_with_precond(
+    n_groups: usize,
+    n_cells: usize,
+    nnz_blocks: usize,
+    precond: PrecondPrecision,
+    max_bytes: usize,
+) -> bool {
     let per_group = nnz_blocks
         .saturating_mul(4 * 8)
-        .saturating_add(n_cells.saturating_mul(4 * 4));
+        .saturating_add(n_cells.saturating_mul(precond.bytes_per_cell()));
     n_groups.saturating_mul(per_group) <= max_bytes
 }
 
@@ -739,6 +815,114 @@ pub fn validate_reconstruct_pins_inputs(
         })
 }
 
+/// Uploads multi-group BSR block values and extracts `f32`/`f64` diagonal inverses either
+/// fully resident or in single-group streaming mode.
+#[cfg(feature = "cuda")]
+fn upload_multigroup_bsr_storage(
+    lib: &crate::kernels::GpuKernelLibrary,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    group_bsrs: &[&Bsr2x2MatrixF64],
+    n_cells: usize,
+    d_rp: &cudarc::driver::CudaSlice<i32>,
+    d_ci: &cudarc::driver::CudaSlice<i32>,
+    precond: PrecondPrecision,
+) -> Result<(CachedBsrStorage, usize), CudaError> {
+    let ng = group_bsrs.len();
+    let nnz_blocks = group_bsrs[0].blocks.len();
+    let resident_all = bsr_fits_all_groups_resident_with_precond(
+        ng,
+        n_cells,
+        nnz_blocks,
+        precond,
+        MAX_RESIDENT_BSR_BYTES,
+    );
+    let mut upload_bytes = 0_usize;
+    if !resident_all {
+        let flat0 = group_bsrs[0].blocks.as_flattened();
+        let d_vals = stream
+            .clone_htod(flat0)
+            .map_err(|e| CudaError::Device(format!("stream bsr vals: {e:?}")))?;
+        let d_inv = match precond {
+            PrecondPrecision::F32 => {
+                let mut dinv = stream
+                    .alloc_zeros::<f32>(n_cells * 4)
+                    .map_err(|e| CudaError::Device(format!("stream inv f32: {e:?}")))?;
+                launch_extract_diag_inv_f32(
+                    lib, stream, n_cells, d_rp, d_ci, &d_vals, &mut dinv,
+                )?;
+                DevDiagInvSingle::F32(dinv)
+            }
+            PrecondPrecision::F64 => {
+                let mut dinv = stream
+                    .alloc_zeros::<f64>(n_cells * 4)
+                    .map_err(|e| CudaError::Device(format!("stream inv f64: {e:?}")))?;
+                launch_extract_diag_inv_f64(
+                    lib, stream, n_cells, d_rp, d_ci, &d_vals, &mut dinv,
+                )?;
+                DevDiagInvSingle::F64(dinv)
+            }
+        };
+        upload_bytes = upload_bytes.saturating_add(flat0.len() * 8);
+        let host_vals = group_bsrs
+            .iter()
+            .map(|b| b.blocks.as_flattened().to_vec())
+            .collect();
+        return Ok((
+            CachedBsrStorage::StreamingSingleGroup {
+                d_vals,
+                d_inv,
+                host_vals,
+            },
+            upload_bytes,
+        ));
+    }
+    let mut d_vals = Vec::with_capacity(ng);
+    let d_inv = match precond {
+        PrecondPrecision::F32 => {
+            let mut invs = Vec::with_capacity(ng);
+            for bsr in group_bsrs {
+                let flat_vals = bsr.blocks.as_flattened();
+                let dv = stream
+                    .clone_htod(flat_vals)
+                    .map_err(|e| CudaError::Device(format!("mg bsr vals: {e:?}")))?;
+                let mut dinv = stream
+                    .alloc_zeros::<f32>(n_cells * 4)
+                    .map_err(|e| CudaError::Device(format!("mg bsr inv f32: {e:?}")))?;
+                launch_extract_diag_inv_f32(
+                    lib, stream, n_cells, d_rp, d_ci, &dv, &mut dinv,
+                )?;
+                d_vals.push(dv);
+                invs.push(dinv);
+                upload_bytes = upload_bytes.saturating_add(flat_vals.len() * 8);
+            }
+            DevDiagInvAll::F32(invs)
+        }
+        PrecondPrecision::F64 => {
+            let mut invs = Vec::with_capacity(ng);
+            for bsr in group_bsrs {
+                let flat_vals = bsr.blocks.as_flattened();
+                let dv = stream
+                    .clone_htod(flat_vals)
+                    .map_err(|e| CudaError::Device(format!("mg bsr vals: {e:?}")))?;
+                let mut dinv = stream
+                    .alloc_zeros::<f64>(n_cells * 4)
+                    .map_err(|e| CudaError::Device(format!("mg bsr inv f64: {e:?}")))?;
+                launch_extract_diag_inv_f64(
+                    lib, stream, n_cells, d_rp, d_ci, &dv, &mut dinv,
+                )?;
+                d_vals.push(dv);
+                invs.push(dinv);
+                upload_bytes = upload_bytes.saturating_add(flat_vals.len() * 8);
+            }
+            DevDiagInvAll::F64(invs)
+        }
+    };
+    Ok((
+        CachedBsrStorage::AllGroupsResident { d_vals, d_inv },
+        upload_bytes,
+    ))
+}
+
 /// Launches the device kernel extracting narrowed FP32 `2x2` diagonal-block inverses from BSR
 /// values directly on the GPU.
 #[cfg(feature = "cuda")]
@@ -765,6 +949,35 @@ fn launch_extract_diag_inv_f32(
     .src_i32(d_ci, nnz)
     .src_f64(d_vals, nnz * 4)
     .dst_f32(d_inv_f32, n_cells * 4)
+    .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
+}
+
+/// Launches the device kernel extracting full FP64 `2x2` diagonal-block inverses from BSR
+/// values directly on the GPU.
+#[cfg(feature = "cuda")]
+fn launch_extract_diag_inv_f64(
+    lib: &crate::kernels::GpuKernelLibrary,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    n_cells: usize,
+    d_rp: &cudarc::driver::CudaSlice<i32>,
+    d_ci: &cudarc::driver::CudaSlice<i32>,
+    d_vals: &cudarc::driver::CudaSlice<f64>,
+    d_inv_f64: &mut cudarc::driver::CudaSlice<f64>,
+) -> Result<(), CudaError> {
+    let nc_i = i32::try_from(n_cells).map_err(|_| {
+        CudaError::InvalidInput("extract_diag_f64 n_cells overflow".to_owned())
+    })?;
+    let nnz = d_ci.len();
+    crate::launch::CheckedLaunch::new(
+        stream,
+        &lib.sp3_extract_diag_inv_f64,
+        "sp3_extract_diag_inv_f64",
+    )?
+    .int(&nc_i)
+    .src_i32(d_rp, n_cells + 1)
+    .src_i32(d_ci, nnz)
+    .src_f64(d_vals, nnz * 4)
+    .dst_f64(d_inv_f64, n_cells * 4)
     .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
 }
 

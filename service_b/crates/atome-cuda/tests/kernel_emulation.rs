@@ -3171,6 +3171,216 @@ fn emulated_sp3_pin_recon_and_extract_diag_inv_singular_fallback() {
     assert!((inv[7] - 1.0).abs() < 1.0e-7);
 }
 
+/// Emulates `sp3_extract_diag_inv_f64` (exact FP64 inverse + singular identity fallback) and
+/// the fused FP64-preconditioned PCG kernels against a pure-Rust FP64 block-Jacobi PCG oracle.
+#[test]
+fn emulated_extract_diag_inv_f64_and_fused_pcg_match_cpu_fp64() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let mut sc = Script::new("sp3_extract_diag_inv_f64");
+    let b_rp = sc.i32s(emu, &[0, 1, 2]);
+    let b_ci = sc.i32s(emu, &[0, 1]);
+    let b_vals = sc.f64s(emu, &[4.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+    let b_inv = sc.zeros(8);
+    sc.launch(
+        "sp3_extract_diag_inv_f64",
+        1,
+        256,
+        &[
+            Arg::I(2),
+            Arg::B(b_rp),
+            Arg::B(b_ci),
+            Arg::B(b_vals),
+            Arg::B(b_inv),
+        ],
+    );
+    sc.dump(emu, "inv", b_inv);
+    let out = sc.run(emu);
+    let inv = &out["inv"];
+    assert!((inv[0] - 2.0 / 7.0).abs() <= 1.0e-15);
+    assert!((inv[1] + 1.0 / 7.0).abs() <= 1.0e-15);
+    assert!((inv[2] + 1.0 / 7.0).abs() <= 1.0e-15);
+    assert!((inv[3] - 4.0 / 7.0).abs() <= 1.0e-15);
+    assert!((inv[4] - 1.0).abs() <= 1.0e-15);
+    assert!(inv[5].abs() <= 1.0e-15);
+    assert!(inv[6].abs() <= 1.0e-15);
+    assert!((inv[7] - 1.0).abs() <= 1.0e-15);
+
+    // Run fused FP64-preconditioned PCG on a small 3D hexagonal core and compare vs CPU FP64.
+    let (_, _, op, _) = core(false, 4, 1, 6, 2);
+    let bsr = op.within_group_sp3_bsr(1).unwrap();
+    let n = usize::try_from(bsr.n_cells).unwrap();
+    let ndof = 2 * n;
+    let b: Vec<f64> = (0..ndof).map(|i| 1.0 + 0.1 * usize_to_f64(i % 7)).collect();
+    let x0 = vec![0.0_f64; ndof];
+    let to_i32 = |v: &[u32]| -> Vec<i32> {
+        v.iter().map(|&u| i32::try_from(u).unwrap()).collect()
+    };
+    let vals: Vec<f64> = bsr.blocks.iter().flatten().copied().collect();
+    let rg = pcg_grid(n);
+    let nc = Arg::I(i32_of(n));
+    let nd = Arg::I(i32_of(ndof));
+    let nb = Arg::I(i32_of(rg));
+    let tol = 1.0e-10;
+    let iters = 80_usize;
+
+    let mut sp = Script::new("pcg_f64_precond");
+    let rp = sp.i32s(emu, &to_i32(&bsr.indptr));
+    let ci = sp.i32s(emu, &to_i32(&bsr.indices));
+    let bv = sp.f64s(emu, &vals);
+    let dinv = sp.zeros(4 * n);
+    let bb = sp.f64s(emu, &b);
+    let x = sp.f64s(emu, &x0);
+    let r = sp.zeros(ndof);
+    let z = sp.zeros(ndof);
+    let p = sp.zeros(ndof);
+    let ap = sp.zeros(ndof);
+    let part = sp.zeros(3 * 512);
+    let scalars = sp.zeros(8);
+    let ticket = sp.i32s(emu, &[0]);
+
+    sp.launch(
+        "sp3_extract_diag_inv_f64",
+        grid(n),
+        256,
+        &[nc, Arg::B(rp), Arg::B(ci), Arg::B(bv), Arg::B(dinv)],
+    );
+    sp.launch(
+        "sp3_pcg_init_res_precond_f64_f64",
+        rg,
+        256,
+        &[
+            nc,
+            Arg::I(1),
+            Arg::B(rp),
+            Arg::B(ci),
+            Arg::B(bv),
+            Arg::B(dinv),
+            Arg::B(bb),
+            Arg::B(x),
+            Arg::B(r),
+            Arg::B(z),
+            Arg::B(p),
+            Arg::B(part),
+        ],
+    );
+    sp.launch(
+        "sp3_pcg_init_scalars_tol_f64",
+        1,
+        256,
+        &[nb, Arg::D(tol), Arg::B(part), Arg::B(scalars)],
+    );
+    for _ in 0..iters {
+        sp.launch(
+            "sp3_bsr2x2_spmv_dot_alpha_f64",
+            rg,
+            256,
+            &[
+                nc,
+                Arg::B(rp),
+                Arg::B(ci),
+                Arg::B(bv),
+                Arg::B(p),
+                Arg::B(scalars),
+                Arg::B(ap),
+                Arg::B(part),
+                Arg::B(ticket),
+            ],
+        );
+        sp.launch(
+            "sp3_pcg_xr_precond_dots_beta_f64_f64",
+            rg,
+            256,
+            &[
+                nc,
+                Arg::I(1),
+                Arg::D(0.0),
+                Arg::B(dinv),
+                Arg::B(p),
+                Arg::B(ap),
+                Arg::B(scalars),
+                Arg::B(x),
+                Arg::B(r),
+                Arg::B(z),
+                Arg::B(part),
+                Arg::B(ticket),
+            ],
+        );
+        sp.launch(
+            "sp3_pcg_update_p_dev_f64",
+            grid(ndof),
+            256,
+            &[nd, Arg::B(scalars), Arg::B(z), Arg::B(p)],
+        );
+    }
+    sp.dump(emu, "x", x);
+    sp.dump(emu, "scalars", scalars);
+    let emu_out = sp.run(emu);
+
+    // Pure-Rust FP64 block-Jacobi PCG oracle.
+    let mut d_inv_cpu = vec![[0.0_f64; 4]; n];
+    for (i, d_slot) in d_inv_cpu.iter_mut().enumerate() {
+        let d = bsr.diag_block(i).unwrap();
+        let det = d[0] * d[3] - d[1] * d[2];
+        *d_slot = [d[3] / det, -d[1] / det, -d[2] / det, d[0] / det];
+    }
+    let apply_inv = |rv: &[f64]| -> Vec<f64> {
+        let mut zv = vec![0.0_f64; ndof];
+        for (i, d) in d_inv_cpu.iter().enumerate() {
+            let (r0, r1) = (rv[2 * i], rv[2 * i + 1]);
+            zv[2 * i] = d[0] * r0 + d[1] * r1;
+            zv[2 * i + 1] = d[2] * r0 + d[3] * r1;
+        }
+        zv
+    };
+    let mut xc = vec![0.0_f64; ndof];
+    let mut rc = b.clone();
+    let mut zc = apply_inv(&rc);
+    let mut pc = zc.clone();
+    let mut rz: f64 = rc.iter().zip(&zc).map(|(a, c)| a * c).sum();
+    let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let tsq = (tol * b_norm).max(1.0e-30).powi(2);
+    for _ in 0..iters {
+        let mut apc = vec![0.0_f64; ndof];
+        bsr.matvec(&pc, &mut apc);
+        let pap: f64 = pc.iter().zip(&apc).map(|(a, c)| a * c).sum();
+        let alpha = rz / pap;
+        for i in 0..ndof {
+            xc[i] += alpha * pc[i];
+            rc[i] -= alpha * apc[i];
+        }
+        let rr: f64 = rc.iter().map(|v| v * v).sum();
+        zc = apply_inv(&rc);
+        if rr <= tsq {
+            break;
+        }
+        let rz_new: f64 = rc.iter().zip(&zc).map(|(a, c)| a * c).sum();
+        let beta = rz_new / rz;
+        for i in 0..ndof {
+            pc[i] = zc[i] + beta * pc[i];
+        }
+        rz = rz_new;
+    }
+    let max_rel = emu_out["x"]
+        .iter()
+        .zip(&xc)
+        .map(|(a, c)| (a - c).abs() / c.abs().max(1.0))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_rel <= 1.0e-13,
+        "f64 precond PCG max rel diff={max_rel:.3e}"
+    );
+    assert!(
+        emu_out["scalars"][7] > 0.0,
+        "f64 precond PCG did not converge in {iters} iters"
+    );
+    eprintln!(
+        "[emu] sp3_pcg f64 precond vs CPU FP64 oracle: max_rel={max_rel:.3e}, iters={}",
+        emu_out["scalars"][6]
+    );
+}
+
 /// Verifies the group-major `[g * n_cells + i]` device scalar-flux cache across
 /// `sp3_init_phi0_cell_all_f64`, `sp3_group_scatter_rhs_f64`, and `sp3_update_phi0_group_f64`
 /// bit-for-bit against CPU `MultiGroupOperator::accumulate_offdiag_scatter_cached`.

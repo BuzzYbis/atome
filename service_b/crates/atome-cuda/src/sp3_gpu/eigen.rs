@@ -84,6 +84,7 @@ pub struct GpuCmfdSweeper<'a> {
     h2d_ns: u64,
     fine_pcg_ns: u64,
     d2h_ns: u64,
+    pcg_iters: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -113,6 +114,7 @@ impl<'a> GpuCmfdSweeper<'a> {
             h2d_ns: 0,
             fine_pcg_ns: 0,
             d2h_ns: 0,
+            pcg_iters: 0,
         })
     }
 
@@ -132,6 +134,18 @@ impl<'a> GpuCmfdSweeper<'a> {
     #[must_use]
     pub fn stage_wall_ns(&self) -> (u64, u64, u64) {
         (self.h2d_ns, self.fine_pcg_ns, self.d2h_ns)
+    }
+
+    /// Cumulative active within-group PCG iterations executed in device sweeps.
+    #[must_use]
+    pub fn pcg_iters(&self) -> usize {
+        self.pcg_iters
+    }
+
+    /// Analytical device bytes moved across within-group PCG iterations.
+    #[must_use]
+    pub fn device_bytes(&self) -> usize {
+        self.device_bytes
     }
 
     /// Executes a full multi-group sweep using device-side scatter assembly and `d_phi0_cell`.
@@ -208,7 +222,7 @@ impl<'a> GpuCmfdSweeper<'a> {
             let t_fine = std::time::Instant::now();
             for step in 0..ng {
                 let g = if call.adjoint { ng - 1 - step } else { step };
-                let _ = self.sp3.solve_within_group_device_pcg_f64(
+                let iters = self.sp3.solve_within_group_device_pcg_f64(
                     &self.stream,
                     cached,
                     &PcgSolveParams {
@@ -224,6 +238,7 @@ impl<'a> GpuCmfdSweeper<'a> {
                         device_bytes: &mut self.device_bytes,
                     },
                 )?;
+                self.pcg_iters = self.pcg_iters.saturating_add(iters);
             }
             if self.profile_syncs {
                 let _ = self.stream.synchronize();
@@ -429,6 +444,10 @@ impl GpuSp3Solver<'_> {
     ///
     /// # Errors
     /// Returns [`CudaError`] if any group matrix is non-`SP3`, GPU launches fail, or outer loop does not converge.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "legacy standalone power-iteration driver kept intact for oracle A/B tests"
+    )]
     pub fn solve_single_eigen_gpu(
         &self,
         op: &MultiGroupOperator,
@@ -440,8 +459,13 @@ impl GpuSp3Solver<'_> {
         let total = op.total_dof();
         let ng = op.n_groups;
         let stream = self.rt.context().default_stream();
-        let mut cached =
-            CachedBsrOperator::from_multigroup(self.lib, &stream, op, adjoint)?;
+        let mut cached = CachedBsrOperator::from_multigroup(
+            self.lib,
+            &stream,
+            op,
+            adjoint,
+            super::cache::PrecondPrecision::F32,
+        )?;
         let mut ws = GpuGroupPcgWorkspace::new(&stream, dof_g)?;
         let mut pcie_bytes = cached.upload_bytes;
         let mut device_bytes = 0_usize;
@@ -982,6 +1006,8 @@ impl GpuSp3Solver<'_> {
                         peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
                         resident: true,
                         device_coarse_s: s(stats.coarse_ns),
+                        total_pcg_iters: stats.pcg_iters,
+                        device_bytes: stats.device_bytes,
                     });
                 }
                 Err(e) => warn_resident_fallback("profiled forward", &e),
@@ -1017,6 +1043,8 @@ impl GpuSp3Solver<'_> {
             peak_vram_mib: crate::gpu_bench::sample_used_vram_mib(self.rt),
             resident: false,
             device_coarse_s: 0.0,
+            total_pcg_iters: sweeper.pcg_iters(),
+            device_bytes: sweeper.device_bytes(),
         })
     }
 }

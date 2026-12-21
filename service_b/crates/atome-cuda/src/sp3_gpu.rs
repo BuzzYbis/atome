@@ -31,8 +31,9 @@ use scatter::GpuDedupScatter;
 #[cfg(feature = "cuda")]
 pub use cache::GpuSp3SessionCache;
 pub use cache::{
-    bsr_fits_all_groups_resident, build_diag_inv_f32, validate_reconstruct_pins_inputs,
-    validate_sp3_csr_i32,
+    PrecondPrecision, bsr_fits_all_groups_resident,
+    bsr_fits_all_groups_resident_with_precond, build_diag_inv_f32,
+    validate_reconstruct_pins_inputs, validate_sp3_csr_i32,
 };
 #[cfg(feature = "cuda")]
 pub use coarse::{GpuCoarseEigen, GpuCoarseEigenStats};
