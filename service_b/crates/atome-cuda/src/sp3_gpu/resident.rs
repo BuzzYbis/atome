@@ -553,7 +553,6 @@ pub struct GpuResidentCmfd<'a> {
     t: DevTables,
     phi: CudaSlice<f64>,
     q: CudaSlice<f64>,
-    phi_w: CudaSlice<f64>,
     q_w: CudaSlice<f64>,
     best: CudaSlice<f64>,
     cell_out: CudaSlice<f64>,
@@ -631,6 +630,11 @@ impl<'a> GpuResidentCmfd<'a> {
                 "resident CMFD needs the deduplicated device scatter".to_owned(),
             ));
         }
+        if cache.cmfd_bufs.is_none() {
+            return Err(CudaError::InvalidInput(
+                "resident CMFD session buffers missing".to_owned(),
+            ));
+        }
         let t = DevTables::upload(&stream, tables)?;
         let alloc = |n: usize, what: &str| {
             stream
@@ -647,7 +651,6 @@ impl<'a> GpuResidentCmfd<'a> {
             lib,
             phi: alloc(c.total, "phi")?,
             q: alloc(c.total, "q")?,
-            phi_w: alloc(c.total, "phi_w")?,
             q_w: alloc(c.total, "q_w")?,
             best: alloc(c.total, "best")?,
             cell_out: alloc(6 * c.n_cells, "cell_out")?,
@@ -678,7 +681,8 @@ impl<'a> GpuResidentCmfd<'a> {
         self
     }
 
-    /// Overwrites one resident vector (`0` `phi`, `1` `q`, `2` `phi_w`, `3` `q_w`) from the host.
+    /// Overwrites one resident vector (`0` `phi`, `1` `q`, `2` `phi_w` aliased to `d_x_all`,
+    /// `3` `q_w`) from the host.
     #[cfg(test)]
     pub(crate) fn debug_upload(
         &mut self,
@@ -688,7 +692,18 @@ impl<'a> GpuResidentCmfd<'a> {
         let dst = match which {
             0 => &mut self.phi,
             1 => &mut self.q,
-            2 => &mut self.phi_w,
+            2 => {
+                &mut self
+                    .cache
+                    .cmfd_bufs
+                    .as_mut()
+                    .ok_or_else(|| {
+                        CudaError::InvalidInput(
+                            "resident CMFD session buffers".to_owned(),
+                        )
+                    })?
+                    .d_x_all
+            }
             _ => &mut self.q_w,
         };
         self.stream
@@ -696,7 +711,8 @@ impl<'a> GpuResidentCmfd<'a> {
             .map_err(|e| dev_err("debug upload", e))
     }
 
-    /// Copies one resident vector (`0` `phi`, `1` `q`, `2` `phi_w`, `3` `q_w`) to the host.
+    /// Copies one resident vector (`0` `phi`, `1` `q`, `2` `phi_w` aliased to `d_x_all`,
+    /// `3` `q_w`) to the host.
     #[cfg(test)]
     pub(crate) fn debug_download(
         &self,
@@ -706,7 +722,18 @@ impl<'a> GpuResidentCmfd<'a> {
         let src = match which {
             0 => &self.phi,
             1 => &self.q,
-            2 => &self.phi_w,
+            2 => {
+                &self
+                    .cache
+                    .cmfd_bufs
+                    .as_ref()
+                    .ok_or_else(|| {
+                        CudaError::InvalidInput(
+                            "resident CMFD session buffers".to_owned(),
+                        )
+                    })?
+                    .d_x_all
+            }
             _ => &self.q_w,
         };
         self.stream
@@ -770,15 +797,14 @@ impl<'a> GpuResidentCmfd<'a> {
         let dedup = dedup
             .as_ref()
             .ok_or_else(|| CudaError::InvalidInput("resident CMFD scatter".to_owned()))?;
-        let (src, start) = if work {
-            (&self.q_w, &self.phi_w)
-        } else {
-            (&self.q, &self.phi)
-        };
+        let src = if work { &self.q_w } else { &self.q };
         k.scale_copy(scale, src, &mut bufs.d_rhs_all)?;
-        self.stream
-            .memcpy_dtod(start, &mut bufs.d_x_all)
-            .map_err(|e| dev_err("sweep start copy", e))?;
+        if !work {
+            // In work mode `phi_w` aliases `bufs.d_x_all`, already holding the warm start.
+            self.stream
+                .memcpy_dtod(&self.phi, &mut bufs.d_x_all)
+                .map_err(|e| dev_err("sweep start copy", e))?;
+        }
         self.sp3.launch_init_phi0_cell_all(
             &self.stream,
             nc,
@@ -856,7 +882,7 @@ impl<'a> GpuResidentCmfd<'a> {
         Ok(dots)
     }
 
-    /// `(phi, q)` (or the work pair) `= (x, F x) * inv` from the session sweep buffers.
+    /// `(phi, q)` (or the work pair, with `phi_w` aliased to `d_x_all`) `= (x, F x) * inv`.
     fn take_sweep(&mut self, work: bool, inv: f64) -> Result<(), CudaError> {
         let k = Kern {
             lib: self.lib,
@@ -864,19 +890,19 @@ impl<'a> GpuResidentCmfd<'a> {
             c: &self.c,
             t: &self.t,
         };
-        let bufs = self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
+        let bufs = self.cache.cmfd_bufs.as_mut().ok_or_else(|| {
             CudaError::InvalidInput("resident CMFD session buffers".to_owned())
         })?;
-        let (phi, q) = if work {
-            (&mut self.phi_w, &mut self.q_w)
+        if work {
+            k.scale(inv, &mut bufs.d_x_all)?;
+            k.scale_copy(inv, &bufs.d_rhs_all, &mut self.q_w)
         } else {
-            (&mut self.phi, &mut self.q)
-        };
-        k.scale_copy(inv, &bufs.d_x_all, phi)?;
-        k.scale_copy(inv, &bufs.d_rhs_all, q)
+            k.scale_copy(inv, &bufs.d_x_all, &mut self.phi)?;
+            k.scale_copy(inv, &bufs.d_rhs_all, &mut self.q)
+        }
     }
 
-    /// `q = F phi` (or the work pair) and `||q||`.
+    /// `q = F phi` (or the work pair, with `phi_w` aliased to `d_x_all`) and `||q||`.
     fn fission_norm(&mut self, work: bool) -> Result<f64, CudaError> {
         let k = Kern {
             lib: self.lib,
@@ -885,7 +911,10 @@ impl<'a> GpuResidentCmfd<'a> {
             t: &self.t,
         };
         let (phi, q) = if work {
-            (&self.phi_w, &mut self.q_w)
+            let bufs = self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
+                CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+            })?;
+            (&bufs.d_x_all, &mut self.q_w)
         } else {
             (&self.phi, &mut self.q)
         };
@@ -894,7 +923,7 @@ impl<'a> GpuResidentCmfd<'a> {
         Ok(qq.sqrt())
     }
 
-    /// Scales the pair (`phi`, `q`) or the work pair by `inv`.
+    /// Scales the pair (`phi`, `q`) or the work pair (`d_x_all`, `q_w`) by `inv`.
     fn scale_pair(&mut self, work: bool, inv: f64) -> Result<(), CudaError> {
         let k = Kern {
             lib: self.lib,
@@ -903,7 +932,10 @@ impl<'a> GpuResidentCmfd<'a> {
             t: &self.t,
         };
         let (phi, q) = if work {
-            (&mut self.phi_w, &mut self.q_w)
+            let bufs = self.cache.cmfd_bufs.as_mut().ok_or_else(|| {
+                CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+            })?;
+            (&mut bufs.d_x_all, &mut self.q_w)
         } else {
             (&mut self.phi, &mut self.q)
         };
@@ -1054,6 +1086,9 @@ impl<'a> GpuResidentCmfd<'a> {
         self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(ratio.len() * 8);
         self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
         let n_pairs = self.c.n_cells * self.c.n_groups;
+        let bufs = self.cache.cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+        })?;
         if self.c.var_partition {
             CheckedLaunch::new(
                 &self.stream,
@@ -1065,7 +1100,7 @@ impl<'a> GpuResidentCmfd<'a> {
             .src_i32(&self.t.cell_to_node, self.c.n_cells)
             .src_f64(&self.ratio, self.c.n_nodes)
             .src_f64(&self.phi, self.c.total)
-            .dst_f64(&mut self.phi_w, self.c.total)
+            .dst_f64(&mut bufs.d_x_all, self.c.total)
             .launch(Kern::grid(n_pairs)?, BLOCK)?;
         } else {
             CheckedLaunch::new(
@@ -1078,7 +1113,7 @@ impl<'a> GpuResidentCmfd<'a> {
             .int(&self.c.block)
             .src_f64(&self.ratio, self.c.n_nodes)
             .src_f64(&self.phi, self.c.total)
-            .dst_f64(&mut self.phi_w, self.c.total)
+            .dst_f64(&mut bufs.d_x_all, self.c.total)
             .launch(Kern::grid(n_pairs)?, BLOCK)?;
         }
         let k = Kern {
@@ -1087,7 +1122,7 @@ impl<'a> GpuResidentCmfd<'a> {
             c: &self.c,
             t: &self.t,
         };
-        k.fission(&self.phi_w, &mut self.q_w)?;
+        k.fission(&bufs.d_x_all, &mut self.q_w)?;
         k.launch_dot3_partials(&self.q_w, &self.q_w, &mut self.part)
     }
 
@@ -1110,10 +1145,13 @@ impl<'a> GpuResidentCmfd<'a> {
         Ok(false)
     }
 
-    /// Copies `(phi, q)` into `(phi_w, q_w)` on device.
+    /// Copies `(phi, q)` into the work pair (`d_x_all`, `q_w`) on device.
     pub(super) fn copy_phi_to_work(&mut self) -> Result<(), CudaError> {
+        let bufs = self.cache.cmfd_bufs.as_mut().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+        })?;
         self.stream
-            .memcpy_dtod(&self.phi, &mut self.phi_w)
+            .memcpy_dtod(&self.phi, &mut bufs.d_x_all)
             .map_err(|e| dev_err("work copy", e))?;
         self.stream
             .memcpy_dtod(&self.q, &mut self.q_w)
@@ -1124,13 +1162,16 @@ impl<'a> GpuResidentCmfd<'a> {
     pub(super) fn launch_deltas_async(&mut self) -> Result<usize, CudaError> {
         let n = self.c.total;
         let (grid, g) = Kern::reduce_grid(n)?;
+        let bufs = self.cache.cmfd_bufs.as_ref().ok_or_else(|| {
+            CudaError::InvalidInput("resident CMFD session buffers".to_owned())
+        })?;
         CheckedLaunch::new(
             &self.stream,
             &self.lib.cmfd_delta_partials_f64,
             "cmfd_delta_partials_f64",
         )?
         .long(&self.c.total_l)
-        .src_f64(&self.phi_w, n)
+        .src_f64(&bufs.d_x_all, n)
         .src_f64(&self.phi, n)
         .src_f64(&self.q_w, n)
         .src_f64(&self.q, n)
@@ -1344,7 +1385,10 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
     }
 
     fn commit(&mut self) {
-        std::mem::swap(&mut self.phi, &mut self.phi_w);
+        // Keep `d_x_all`'s allocation address stable (cached in `GpuBatchedResidentCmfd::vec_table`).
+        if let Some(bufs) = self.cache.cmfd_bufs.as_ref() {
+            let _ = self.stream.memcpy_dtod(&bufs.d_x_all, &mut self.phi);
+        }
         std::mem::swap(&mut self.q, &mut self.q_w);
     }
 

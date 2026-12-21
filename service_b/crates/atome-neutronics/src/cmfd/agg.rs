@@ -417,10 +417,9 @@ impl AggPlan {
         let (vol, cen) = node_volumes_centroids(mesh, fine, &agg)?;
         let (acc, cif_ptr, cif_fine) = group_coarse_faces(mesh, fine, &agg, &cen)?;
         let (indptr, indices, diag_slots) = coarse_pattern(n_agg, &acc)?;
-        let mut interior_faces = Vec::with_capacity(acc.len());
-        for (cf, f) in acc.iter().enumerate() {
+        let build_face = |(cf, f): (usize, &CoarseFaceAcc)| -> Result<InteriorFaceSlot, NeutronicsError> {
             let (h_lo, h_hi) = coarse_face_distances(f, &cen)?;
-            interior_faces.push(InteriorFaceSlot {
+            Ok(InteriorFaceSlot {
                 f_idx: cf,
                 owner: f.lo,
                 neighbor: f.hi,
@@ -431,8 +430,19 @@ impl AggPlan {
                 area: f.area,
                 d_own: h_lo,
                 d_nei: h_hi,
-            });
-        }
+            })
+        };
+        let interior_faces: Vec<InteriorFaceSlot> = if acc.len() >= PAR_FACES {
+            acc.par_iter()
+                .enumerate()
+                .map(build_face)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            acc.iter()
+                .enumerate()
+                .map(build_face)
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let n_cif = interior_faces.len();
         let mut boundary_faces = Vec::with_capacity(fine.boundary_faces.len());
         for (b, bf) in fine.boundary_faces.iter().enumerate() {

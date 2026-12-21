@@ -492,15 +492,14 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             let bufs = lane.cache.cmfd_bufs.as_mut().ok_or_else(|| {
                 CudaError::InvalidInput("resident CMFD session buffers".to_owned())
             })?;
-            let (src, start) = if work {
-                (&lane.q_w, &lane.phi_w)
-            } else {
-                (&lane.q, &lane.phi)
-            };
+            let src = if work { &lane.q_w } else { &lane.q };
             k.scale_copy(scales[l], src, &mut bufs.d_rhs_all)?;
-            lane.stream
-                .memcpy_dtod(start, &mut bufs.d_x_all)
-                .map_err(|e| dev_err("sweep start copy", e))?;
+            if !work {
+                // In work mode `phi_w` aliases `bufs.d_x_all`, already holding the warm start.
+                lane.stream
+                    .memcpy_dtod(&lane.phi, &mut bufs.d_x_all)
+                    .map_err(|e| dev_err("sweep start copy", e))?;
+            }
             lane.sp3.launch_init_phi0_cell_all(
                 &lane.stream,
                 nc,

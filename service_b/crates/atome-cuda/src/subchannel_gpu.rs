@@ -67,14 +67,31 @@ pub fn transpose_sa_item_axial_to_device(
 ) -> Vec<f64> {
     let mut dst = vec![0.0_f64; src.len()];
     let stride = n_items * n_axial;
-    for sa in 0..n_sa {
-        let base = sa * stride;
-        for item in 0..n_items {
-            let src_row = base + item * n_axial;
-            for iz in 0..n_axial {
-                dst[base + iz * n_items + item] = src[src_row + iz];
+    let transpose_chunk = |sa_start: usize, dst_chunk: &mut [f64]| {
+        let count = dst_chunk.len() / stride.max(1);
+        for loc in 0..count {
+            let base = (sa_start + loc) * stride;
+            let dst_base = loc * stride;
+            for item in 0..n_items {
+                let src_row = base + item * n_axial;
+                for iz in 0..n_axial {
+                    dst_chunk[dst_base + iz * n_items + item] = src[src_row + iz];
+                }
             }
         }
+    };
+    let threads =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if n_sa >= 16 && threads >= 2 && stride > 0 {
+        let chunk_sa = n_sa.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (ci, dst_chunk) in dst.chunks_mut(chunk_sa * stride).enumerate() {
+                let sa_start = ci * chunk_sa;
+                scope.spawn(move || transpose_chunk(sa_start, dst_chunk));
+            }
+        });
+    } else {
+        transpose_chunk(0, &mut dst);
     }
     dst
 }
@@ -89,14 +106,31 @@ pub fn transpose_sa_device_to_item_axial(
 ) -> Vec<f64> {
     let mut dst = vec![0.0_f64; src.len()];
     let stride = n_items * n_axial;
-    for sa in 0..n_sa {
-        let base = sa * stride;
-        for iz in 0..n_axial {
-            let src_row = base + iz * n_items;
-            for item in 0..n_items {
-                dst[base + item * n_axial + iz] = src[src_row + item];
+    let transpose_chunk = |sa_start: usize, dst_chunk: &mut [f64]| {
+        let count = dst_chunk.len() / stride.max(1);
+        for loc in 0..count {
+            let base = (sa_start + loc) * stride;
+            let dst_base = loc * stride;
+            for iz in 0..n_axial {
+                let src_row = base + iz * n_items;
+                for item in 0..n_items {
+                    dst_chunk[dst_base + item * n_axial + iz] = src[src_row + item];
+                }
             }
         }
+    };
+    let threads =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if n_sa >= 16 && threads >= 2 && stride > 0 {
+        let chunk_sa = n_sa.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (ci, dst_chunk) in dst.chunks_mut(chunk_sa * stride).enumerate() {
+                let sa_start = ci * chunk_sa;
+                scope.spawn(move || transpose_chunk(sa_start, dst_chunk));
+            }
+        });
+    } else {
+        transpose_chunk(0, &mut dst);
     }
     dst
 }
@@ -370,41 +404,81 @@ fn prepare_subchannel_batch_inputs(
         .map(|(&gw, &d)| gw / d)
         .collect();
     let eos = SodiumFinkLeibowitz;
-    let mut mdot_sub_flat = Vec::with_capacity(n_sa * g.n_sub);
-    let mut mix_params_flat = Vec::with_capacity(n_sa * 5);
+    let mut mdot_sub_flat = vec![0.0_f64; n_sa * g.n_sub];
+    let mut mix_params_flat = vec![0.0_f64; n_sa * 5];
     let p_ref = Pascal::new(p_out_pa);
 
-    let mut last_inlet: Option<(u64, f64, f64)> = None;
-    for (sa, &m_sa) in mdot_sa.iter().enumerate() {
-        let t_bits = t_in_sa_k[sa].to_bits();
-        let (rho_in, mu_in) = match last_inlet {
-            Some((prev_bits, r, m)) if prev_bits == t_bits => (r, m),
-            _ => {
-                let tk = Kelvin::new(t_in_sa_k[sa]);
-                let r = eos.density(tk, p_ref)?;
-                let m = eos.viscosity(tk, p_ref)?;
-                last_inlet = Some((t_bits, r, m));
-                (r, m)
-            }
-        };
-        let (x_split, m_sub) = compute_subchannel_flow_split(g, m_sa, rho_in, mu_in)?;
-        let u_b = m_sa / (rho_in * g.bundle.a_flow_m2);
-        let re_b = rho_in * u_b * g.bundle.d_h_m / mu_in;
-        let (eps1, c1l, kap) = ct_wire_mixing_f64(
-            re_b,
-            g.bundle.p_over_d,
-            g.bundle.hw_over_d,
-            g.bundle.d_wire_m / g.bundle.d_pin_m,
-            g.pin_wall_dist_m / g.bundle.d_pin_m,
-        )?;
-        mdot_sub_flat.extend_from_slice(&m_sub);
-        mix_params_flat.extend_from_slice(&[
-            eps1,
-            c1l,
-            kap,
-            u_b * x_split[0],
-            u_b * x_split[1],
-        ]);
+    let fill_chunk = |sa_start: usize,
+                      mdot_chunk: &mut [f64],
+                      mix_chunk: &mut [f64]|
+     -> Result<(), CudaError> {
+        let count = mix_chunk.len() / 5;
+        let mut last_inlet: Option<(u64, f64, f64)> = None;
+        for loc in 0..count {
+            let sa = sa_start + loc;
+            let m_sa = mdot_sa[sa];
+            let t_bits = t_in_sa_k[sa].to_bits();
+            let (rho_in, mu_in) = match last_inlet {
+                Some((prev_bits, r, m)) if prev_bits == t_bits => (r, m),
+                _ => {
+                    let tk = Kelvin::new(t_in_sa_k[sa]);
+                    let r = eos.density(tk, p_ref)?;
+                    let m = eos.viscosity(tk, p_ref)?;
+                    last_inlet = Some((t_bits, r, m));
+                    (r, m)
+                }
+            };
+            let (x_split, m_sub) = compute_subchannel_flow_split(g, m_sa, rho_in, mu_in)?;
+            let u_b = m_sa / (rho_in * g.bundle.a_flow_m2);
+            let re_b = rho_in * u_b * g.bundle.d_h_m / mu_in;
+            let (eps1, c1l, kap) = ct_wire_mixing_f64(
+                re_b,
+                g.bundle.p_over_d,
+                g.bundle.hw_over_d,
+                g.bundle.d_wire_m / g.bundle.d_pin_m,
+                g.pin_wall_dist_m / g.bundle.d_pin_m,
+            )?;
+            let mo = loc * g.n_sub;
+            mdot_chunk[mo..mo + g.n_sub].copy_from_slice(&m_sub);
+            let xo = loc * 5;
+            mix_chunk[xo..xo + 5].copy_from_slice(&[
+                eps1,
+                c1l,
+                kap,
+                u_b * x_split[0],
+                u_b * x_split[1],
+            ]);
+        }
+        Ok(())
+    };
+    let threads =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if n_sa >= 64 && threads >= 2 {
+        let chunk_sa = n_sa.div_ceil(threads);
+        let results: Vec<Result<(), CudaError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = mdot_sub_flat
+                .chunks_mut(chunk_sa * g.n_sub)
+                .zip(mix_params_flat.chunks_mut(chunk_sa * 5))
+                .enumerate()
+                .map(|(ci, (mc, xc))| {
+                    let sa_start = ci * chunk_sa;
+                    scope.spawn(move || fill_chunk(sa_start, mc, xc))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CudaError::Device(
+                            "subchannel prep thread panicked".to_owned(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        results.into_iter().collect::<Result<(), CudaError>>()?;
+    } else {
+        fill_chunk(0, &mut mdot_sub_flat, &mut mix_params_flat)?;
     }
 
     let delta_gap_m = match spec.gap {
@@ -538,6 +612,52 @@ impl<'a> GpuSubchannelEngine<'a> {
                 "GpuSubchannelEngine batch slice lengths mismatch".to_owned(),
             ));
         }
+        let pwr_dev =
+            transpose_sa_item_axial_to_device(n_sa, g.n_pins, nz, pin_power_flat_w);
+        self.solve_homogeneous_batch_steady_scaled_summary_dev_layout(
+            spec,
+            &pwr_dev,
+            mdot_sa,
+            t_in_sa_k,
+            p_out_pa,
+            cfg,
+            closures_sa,
+            hold_above_3100,
+        )
+    }
+
+    /// Executes scaled wire-wrapped subchannel enthalpy + pin `TDMA` and device feedback
+    /// reduction with `pin_power_dev_w` already in coalesced `[sa][iz][pin]` device layout,
+    /// avoiding a host transpose copy.
+    ///
+    /// # Errors
+    /// Returns [`CudaError::InvalidInput`] on validation failure or CUDA launch error.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batched GPU subchannel solver launches fluid march, pin TDMA, and device feedback reduction"
+    )]
+    pub fn solve_homogeneous_batch_steady_scaled_summary_dev_layout(
+        &self,
+        spec: &SubchannelAssemblySpec,
+        pin_power_dev_w: &[f64],
+        mdot_sa: &[f64],
+        t_in_sa_k: &[f64],
+        p_out_pa: f64,
+        cfg: &SubchannelConfig,
+        closures_sa: &[ClosureScales],
+        hold_above_3100: bool,
+    ) -> Result<GpuSubchannelBatchSummaryOut, CudaError> {
+        let n_sa = mdot_sa.len();
+        let g = &spec.graph;
+        let nz = spec.dz_m.len();
+        if n_sa == 0
+            || t_in_sa_k.len() != n_sa
+            || pin_power_dev_w.len() != n_sa * g.n_pins * nz
+        {
+            return Err(CudaError::InvalidInput(
+                "GpuSubchannelEngine batch slice lengths mismatch".to_owned(),
+            ));
+        }
         validate_subchannel_gpu_spec(spec, cfg)?;
         validate_sa_closures(closures_sa, n_sa)?;
         let hc: Vec<f64> = closures_sa.iter().map(|c| c.h_conv).collect();
@@ -546,9 +666,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         let prep = prepare_subchannel_batch_inputs(spec, mdot_sa, t_in_sa_k, p_out_pa)?;
         let stream = self.rt.context().default_stream();
         let d_dz = htod_slice(&stream, &spec.dz_m, "dz")?;
-        let pwr_dev =
-            transpose_sa_item_axial_to_device(n_sa, g.n_pins, nz, pin_power_flat_w);
-        let d_pwr = htod_slice(&stream, &pwr_dev, "pwr")?;
+        let d_pwr = htod_slice(&stream, pin_power_dev_w, "pwr")?;
         let (d_h_sub, d_t_sub, d_hconv) = self.launch_fluid_batch(
             &stream,
             (spec, cfg),
@@ -747,7 +865,7 @@ impl<'a> GpuSubchannelEngine<'a> {
     }
 
     /// Uploads adjacency/pin CSR topology and launches the nominal or UQ-scaled wire-wrapped
-    /// axial fluid march kernel (`1` block per assembly, `128` threads per block).
+    /// axial fluid march kernel (`1` block per assembly, `256` threads per block).
     fn launch_fluid_batch(
         &self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
@@ -854,7 +972,7 @@ impl<'a> GpuSubchannelEngine<'a> {
         if let Some(ref d_hc) = d_hc_scale {
             launch = launch.src_f64(d_hc, n_sa);
         }
-        launch.launch(grid_sa, 128)?;
+        launch.launch(grid_sa, 256)?;
         Ok((d_h_sub, d_t_sub, d_hconv))
     }
 
@@ -1100,7 +1218,7 @@ impl<'a> GpuSubchannelEngine<'a> {
                 .dst_f64(&mut d_h_sub, sub_nodes)
                 .dst_f64(&mut d_t_sub, sub_nodes)
                 .dst_f64(&mut d_hconv, n_sa * nz)
-                .launch(grid_sa, 128)
+                .launch(grid_sa, 256)
             })?;
 
         let nr = spec.pin_mesh.geom.n_radial();

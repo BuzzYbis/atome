@@ -1047,7 +1047,15 @@ pub(crate) fn spx_driver_normalized_sph(
     )
 }
 
-/// Evaluates the homogenized macroscopic cross sections of one column state.
+/// Precomputed per-region SPH normalization and optional scaled escape vectors reused across
+/// all deduplicated column evaluations in a single [`pack_spx_macro_xs_with_provider`] call.
+struct RegionEvalPrecomp {
+    norm_sph: Option<Vec<f64>>,
+    scaled_esc_by_xs_reg: Vec<Option<Vec<f64>>>,
+}
+
+/// Evaluates the homogenized macroscopic cross-section state of one column state into caller-owned
+/// scratch buffers `(dens, temps)`.
 ///
 /// When `hom_ce` is `true`, zeroes escape cross sections (`sigma_e = 0`) and forces unit
 /// `SPH = 1.0` so results match an idealized assembly-homogenized `OpenMC` model without
@@ -1056,14 +1064,22 @@ pub(crate) fn spx_driver_normalized_sph(
 /// `reg` sets the composition, escape volume fraction and SPH normalization; `xs_reg` is the
 /// bundle region whose nuclide data and escape cross sections are used (`reg` itself, or one
 /// of its core-state branches, see [`spx_state_branches`]).
-fn eval_spx_region_xs(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses precomputed per-region SPH/escape tables and caller scratch vectors"
+)]
+fn eval_spx_region_state(
     ctx: &SpxSolveCtx<'_>,
     provider: &BondarenkoXsProvider<'_>,
+    reg_precomp: &[RegionEvalPrecomp],
+    hom_ones_zeros: (&[f64], &[f64]),
     reg: usize,
     xs_reg: usize,
     (t_eff, t_na, rho_na): (f64, f64, f64),
     hom_ce: bool,
-) -> Result<MacroXsField, String> {
+    dens: &mut Vec<f64>,
+    temps: &mut Vec<f64>,
+) -> Result<atome_data::MacroXsState, String> {
     let zais = &ctx.bundle.manifest().nuclide_zais;
     let n_na_pure = if rho_na <= 0.0 {
         0.0
@@ -1071,8 +1087,10 @@ fn eval_spx_region_xs(
         SodiumFinkLeibowitz::atom_density_b_cm(rho_na)
             .map_err(|e| format!("na density: {e:?}"))?
     };
-    let mut dens = Vec::with_capacity(zais.len());
-    let mut temps = Vec::with_capacity(zais.len());
+    dens.clear();
+    temps.clear();
+    dens.reserve(zais.len());
+    temps.reserve(zais.len());
     for &z in zais {
         dens.push(density_for_spx_region_in_bundle(
             reg, ctx.lut, z, zais, n_na_pure, 1.0,
@@ -1084,43 +1102,40 @@ fn eval_spx_region_xs(
         };
         temps.push(t);
     }
-    let ng = ctx.bundle.manifest().num_groups;
     if hom_ce {
-        let ones = vec![1.0_f64; ng];
-        let zeros = vec![0.0_f64; ng];
+        let (ones, zeros) = hom_ones_zeros;
         provider
-            .evaluate_cell_macro_xs_with_escape(
+            .evaluate_state_macro_xs_with_escape(
                 xs_reg,
                 zais,
-                &dens,
-                &temps,
-                Some(&ones),
-                Some(&zeros),
+                dens,
+                temps,
+                Some(ones),
+                Some(zeros),
             )
             .map_err(|e| format!("eval macro xs (hom_ce): {e:?}"))
     } else {
-        let norm_sph = spx_driver_normalized_sph(ctx.bundle, reg, ctx.lut);
-        let f_vol = spx_region_escape_vol_frac(reg, ctx.lut);
-        if (f_vol - 1.0).abs() > 1.0e-12 {
-            let esc = ctx.bundle.escape_xs();
-            let scaled_esc: Vec<f64> = (0..ng)
-                .map(|g| esc.sigma_e_cm_inv[xs_reg * ng + g] * f_vol)
-                .collect();
-            provider
-                .evaluate_cell_macro_xs_with_escape(
-                    xs_reg,
-                    zais,
-                    &dens,
-                    &temps,
-                    norm_sph.as_deref(),
-                    Some(&scaled_esc),
-                )
-                .map_err(|e| format!("eval macro xs (scaled escape): {e:?}"))
-        } else {
-            provider
-                .evaluate_cell_macro_xs(xs_reg, zais, &dens, &temps, norm_sph.as_deref())
-                .map_err(|e| format!("eval macro xs: {e:?}"))
-        }
+        let pre = &reg_precomp[reg];
+        let esc_ov = pre
+            .scaled_esc_by_xs_reg
+            .get(xs_reg)
+            .and_then(Option::as_deref);
+        provider
+            .evaluate_state_macro_xs_with_escape(
+                xs_reg,
+                zais,
+                dens,
+                temps,
+                pre.norm_sph.as_deref(),
+                esc_ov,
+            )
+            .map_err(|e| {
+                if esc_ov.is_some() {
+                    format!("eval macro xs (scaled escape): {e:?}")
+                } else {
+                    format!("eval macro xs: {e:?}")
+                }
+            })
     }
 }
 
@@ -1224,17 +1239,19 @@ fn spx_branch_terms(
     terms
 }
 
-/// `sum_i c_i xs_i` over one-cell fields (`sum c_i = 1`). Cross sections, spectra, delayed
-/// fractions and `1 / v` blend linearly; `D0 = 1 / (3 Sigma_tr)` follows the blended
-/// `Sigma_tr` and `1 / D2` blends linearly, as [`BondarenkoXsProvider`] builds them; the `P0`
-/// scattering matrices blend on the union of their patterns (diagonal always kept).
+/// `sum_i c_i state_i` over single-state cross-section structs (`sum c_i = 1`). Cross sections,
+/// spectra, delayed fractions and `1 / v` blend linearly; `D0 = 1 / (3 Sigma_tr)` follows the
+/// blended `Sigma_tr` and `1 / D2` blends linearly, as [`BondarenkoXsProvider`] builds them; the
+/// `P0` scattering matrices blend on the union of their patterns (diagonal always kept).
 ///
 /// # Errors
 /// Returns `Err` if a scattering index does not fit `u32`.
-fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String> {
+fn combine_cell_states(
+    parts: &[(f64, atome_data::MacroXsState)],
+    ng: usize,
+) -> Result<atome_data::MacroXsState, String> {
     let first = &parts[0].1;
-    let ng = first.n_groups;
-    let lin = |f: fn(&MacroXsField) -> &[f64]| -> Vec<f64> {
+    let lin = |f: fn(&atome_data::MacroXsState) -> &[f64]| -> Vec<f64> {
         let mut out = vec![0.0_f64; f(first).len()];
         for (c, x) in parts {
             for (o, v) in out.iter_mut().zip(f(x)) {
@@ -1243,21 +1260,21 @@ fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String
         }
         out
     };
-    let sig_tr = lin(MacroXsField::state_sig_tr);
+    let sig_tr = lin(|s| &s.sig_tr);
     let d0 = sig_tr
         .iter()
         .map(|&s| 1.0 / (3.0 * s.max(1.0e-12)))
         .collect();
     let mut inv_d2 = vec![0.0_f64; ng];
     for (c, x) in parts {
-        for (o, d) in inv_d2.iter_mut().zip(x.state_d2()) {
+        for (o, d) in inv_d2.iter_mut().zip(&x.d2) {
             *o += c / d.max(1.0e-300);
         }
     }
     let d2 = inv_d2.iter().map(|&v| 1.0 / v.max(1.0e-12)).collect();
     let mut dense = vec![0.0_f64; ng * ng];
     for (c, x) in parts {
-        let m = x.sig_s0_cell(0);
+        let m = &*x.sig_s0;
         for row in 0..ng.min(m.indptr.len().saturating_sub(1)) {
             let (s, e) = (u32_to_usize(m.indptr[row]), u32_to_usize(m.indptr[row + 1]));
             for (&col, &v) in m.indices[s..e].iter().zip(&m.values[s..e]) {
@@ -1285,54 +1302,66 @@ fn combine_cell_xs(parts: &[(f64, MacroXsField)]) -> Result<MacroXsField, String
             usize_to_u32(indices.len()).map_err(|e| format!("scatter nnz: {e:?}"))?,
         );
     }
-    let first_s0 = first.sig_s0_cell(0);
-    MacroXsField::from_single_state(
-        1,
-        ng,
-        first.delayed_groups,
-        atome_data::MacroXsState {
-            sig_t: lin(MacroXsField::state_sig_t),
-            sig_tr,
-            sig_t2: lin(MacroXsField::state_sig_t2),
-            d0,
-            d2,
-            sig_a: lin(MacroXsField::state_sig_a),
-            nu_sig_f: lin(MacroXsField::state_nu_sig_f),
-            kappa_prompt_sig_f: lin(MacroXsField::state_kappa_prompt_sig_f),
-            kappa_decay_sig_f: lin(MacroXsField::state_kappa_decay_sig_f),
-            chi: lin(MacroXsField::state_chi),
-            chi_p: lin(MacroXsField::state_chi_p),
-            chi_d: lin(MacroXsField::state_chi_d),
-            beta_i: lin(MacroXsField::state_beta_i),
-            inv_vel: lin(MacroXsField::state_inv_vel),
-            sig_s0: std::sync::Arc::new(CsrMatrixF64 {
-                n_rows: first_s0.n_rows,
-                n_cols: first_s0.n_cols,
-                indptr,
-                indices,
-                values,
-            }),
-        },
-    )
-    .map_err(|e| format!("blend_spx_branch_xs: {e}"))
+    Ok(atome_data::MacroXsState {
+        sig_t: lin(|s| &s.sig_t),
+        sig_tr,
+        sig_t2: lin(|s| &s.sig_t2),
+        d0,
+        d2,
+        sig_a: lin(|s| &s.sig_a),
+        nu_sig_f: lin(|s| &s.nu_sig_f),
+        kappa_prompt_sig_f: lin(|s| &s.kappa_prompt_sig_f),
+        kappa_decay_sig_f: lin(|s| &s.kappa_decay_sig_f),
+        chi: lin(|s| &s.chi),
+        chi_p: lin(|s| &s.chi_p),
+        chi_d: lin(|s| &s.chi_d),
+        beta_i: lin(|s| &s.beta_i),
+        inv_vel: lin(|s| &s.inv_vel),
+        sig_s0: std::sync::Arc::new(CsrMatrixF64 {
+            n_rows: first.sig_s0.n_rows,
+            n_cols: first.sig_s0.n_cols,
+            indptr,
+            indices,
+            values,
+        }),
+    })
 }
 
 /// Cross sections of one column state: the region's own data at the nominal state, else the
 /// blend of its core-state branches ([`spx_branch_terms`]).
-fn eval_spx_column_xs_opts(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "evaluates one deduplicated column state reusing precomputed tables and scratch vectors"
+)]
+fn eval_spx_column_state_opts(
     ctx: &SpxSolveCtx<'_>,
     provider: &BondarenkoXsProvider<'_>,
+    reg_precomp: &[RegionEvalPrecomp],
+    hom_ones_zeros: (&[f64], &[f64]),
     branches: &[SpxBranchSet],
     n_na_nominal: f64,
     reg: usize,
     state: (f64, f64, f64),
     hom_ce: bool,
-) -> Result<MacroXsField, String> {
+    dens: &mut Vec<f64>,
+    temps: &mut Vec<f64>,
+) -> Result<atome_data::MacroXsState, String> {
     let Some(set) = branches
         .get(reg)
         .filter(|b| b.void.is_some() || !b.temps.is_empty())
     else {
-        return eval_spx_region_xs(ctx, provider, reg, reg, state, hom_ce);
+        return eval_spx_region_state(
+            ctx,
+            provider,
+            reg_precomp,
+            hom_ones_zeros,
+            reg,
+            reg,
+            state,
+            hom_ce,
+            dens,
+            temps,
+        );
     };
     let n_na = if state.2 <= 0.0 {
         0.0
@@ -1348,30 +1377,106 @@ fn eval_spx_column_xs_opts(
     let terms = spx_branch_terms(set, reg, state.0, w_void);
     // One term carries the whole weight (the coefficients sum to one): no blend.
     if let [(_, r)] = terms.as_slice() {
-        return eval_spx_region_xs(ctx, provider, reg, *r, state, hom_ce);
+        return eval_spx_region_state(
+            ctx,
+            provider,
+            reg_precomp,
+            hom_ones_zeros,
+            reg,
+            *r,
+            state,
+            hom_ce,
+            dens,
+            temps,
+        );
     }
     let parts = terms
         .iter()
-        .map(|&(c, r)| Ok((c, eval_spx_region_xs(ctx, provider, reg, r, state, hom_ce)?)))
+        .map(|&(c, r)| {
+            Ok((
+                c,
+                eval_spx_region_state(
+                    ctx,
+                    provider,
+                    reg_precomp,
+                    hom_ones_zeros,
+                    reg,
+                    r,
+                    state,
+                    hom_ce,
+                    dens,
+                    temps,
+                )?,
+            ))
+        })
         .collect::<Result<Vec<_>, String>>()?;
-    combine_cell_xs(&parts)
+    combine_cell_states(&parts, ctx.bundle.manifest().num_groups)
 }
 
-/// Packs the per-cell macroscopic cross sections of one core state, optionally forcing pure
-/// homogeneous dilution (`hom_ce = true`: `sigma_e = 0`, `SPH = 1.0`).
-pub(crate) fn pack_spx_macro_xs_opts(
+/// Precomputes normalized SPH factors and scaled escape-XS vectors for every region/branch pair.
+fn build_region_eval_precomp(
+    bundle: &NuclearDataBundle,
+    lut: SpxRegionIndices,
+    branches: &[SpxBranchSet],
+    hom_ce: bool,
+) -> Vec<RegionEvalPrecomp> {
+    let m = bundle.manifest();
+    let n_reg = m.region_ids.len();
+    let ng = m.num_groups;
+    let esc = bundle.escape_xs();
+    (0..n_reg)
+        .map(|reg| {
+            if hom_ce {
+                return RegionEvalPrecomp {
+                    norm_sph: None,
+                    scaled_esc_by_xs_reg: Vec::new(),
+                };
+            }
+            let norm_sph = spx_driver_normalized_sph(bundle, reg, lut);
+            let f_vol = spx_region_escape_vol_frac(reg, lut);
+            let mut scaled_esc_by_xs_reg = vec![None; n_reg];
+            if (f_vol - 1.0).abs() > 1.0e-12 {
+                let mut fill_xs = |xs_reg: usize| {
+                    if xs_reg < n_reg && scaled_esc_by_xs_reg[xs_reg].is_none() {
+                        scaled_esc_by_xs_reg[xs_reg] = Some(
+                            (0..ng)
+                                .map(|g| esc.sigma_e_cm_inv[xs_reg * ng + g] * f_vol)
+                                .collect(),
+                        );
+                    }
+                };
+                fill_xs(reg);
+                if let Some(set) = branches.get(reg) {
+                    if let Some(v) = set.void {
+                        fill_xs(v);
+                    }
+                    for &(_, tr) in &set.temps {
+                        fill_xs(tr);
+                    }
+                }
+            }
+            RegionEvalPrecomp {
+                norm_sph,
+                scaled_esc_by_xs_reg,
+            }
+        })
+        .collect()
+}
+
+/// Packs per-cell macroscopic cross sections using a caller-supplied [`BondarenkoXsProvider`]
+/// (reused across Picard iterations in `bepu-hero`), optionally forcing homogeneous dilution.
+pub(crate) fn pack_spx_macro_xs_with_provider(
     ctx: &SpxSolveCtx<'_>,
+    provider: &BondarenkoXsProvider<'_>,
     cell_regions: &[usize],
     t_eff_node: &[f64],
     t_na_node: &[f64],
     rho_na_node: &[f64],
     hom_ce: bool,
 ) -> Result<MacroXsField, String> {
-    let provider = BondarenkoXsProvider::new(ctx.bundle)
-        .with_0d_fission_spectrum()
-        .without_sigma0_cache();
     let m = ctx.bundle.manifest();
     let (ng, idel) = (m.num_groups, m.delayed_group_count);
+    let n_nuc = m.nuclide_zais.len();
     let cph = ctx.mesh.base_2d().cells_per_hex();
     let n_hex = ctx.mesh.base_2d().num_cells() / cph;
     let nz = ctx.mesh.nz();
@@ -1412,31 +1517,81 @@ pub(crate) fn pack_spx_macro_xs_opts(
     }
 
     let branches = spx_state_branches(&m.region_ids);
+    let reg_precomp = build_region_eval_precomp(ctx.bundle, ctx.lut, &branches, hom_ce);
+    let hom_ones = if hom_ce {
+        vec![1.0_f64; ng]
+    } else {
+        Vec::new()
+    };
+    let hom_zeros = if hom_ce {
+        vec![0.0_f64; ng]
+    } else {
+        Vec::new()
+    };
     let (t_na0, p_na0) = SPX_BRANCH_NOMINAL_NA;
     let n_na_nominal = SodiumFinkLeibowitz
         .density(Kelvin::new(t_na0), Pascal::new(p_na0))
         .and_then(SodiumFinkLeibowitz::atom_density_b_cm)
         .map_err(|e| format!("nominal Na density: {e:?}"))?;
-    let state_xs_res: Vec<Result<MacroXsField, String>> = states
+    let state_xs_res: Vec<Result<atome_data::MacroXsState, String>> = states
         .par_iter()
-        .map(|&(reg, state)| {
-            eval_spx_column_xs_opts(
-                ctx,
-                &provider,
-                &branches,
-                n_na_nominal,
-                reg,
-                state,
-                hom_ce,
-            )
-        })
+        .map_init(
+            || (Vec::with_capacity(n_nuc), Vec::with_capacity(n_nuc)),
+            |(dens, temps), &(reg, state)| {
+                eval_spx_column_state_opts(
+                    ctx,
+                    provider,
+                    &reg_precomp,
+                    (&hom_ones, &hom_zeros),
+                    &branches,
+                    n_na_nominal,
+                    reg,
+                    state,
+                    hom_ce,
+                    dens,
+                    temps,
+                )
+            },
+        )
         .collect();
     let mut state_xs = Vec::with_capacity(states.len());
     for r in state_xs_res {
         state_xs.push(r?);
     }
-    let _ = (n_cells, ng, idel);
-    pack_hexz_column_states(nz, n_hex, cph, &col_state, &state_xs)
+    let mut cell_to_state = Vec::with_capacity(n_cells);
+    for iz in 0..nz {
+        for sa in 0..n_hex {
+            let s_u32 = usize_to_u32(col_state[sa * nz + iz])
+                .map_err(|e| format!("state index overflow: {e:?}"))?;
+            cell_to_state.extend(std::iter::repeat_n(s_u32, cph));
+        }
+    }
+    MacroXsField::from_states(cell_to_state, ng, idel, &state_xs)
+        .map_err(|e| format!("pack state-indexed MacroXsField: {e}"))
+}
+
+/// Packs the per-cell macroscopic cross sections of one core state, optionally forcing pure
+/// homogeneous dilution (`hom_ce = true`: `sigma_e = 0`, `SPH = 1.0`).
+pub(crate) fn pack_spx_macro_xs_opts(
+    ctx: &SpxSolveCtx<'_>,
+    cell_regions: &[usize],
+    t_eff_node: &[f64],
+    t_na_node: &[f64],
+    rho_na_node: &[f64],
+    hom_ce: bool,
+) -> Result<MacroXsField, String> {
+    let provider = BondarenkoXsProvider::new(ctx.bundle)
+        .with_0d_fission_spectrum()
+        .without_sigma0_cache();
+    pack_spx_macro_xs_with_provider(
+        ctx,
+        &provider,
+        cell_regions,
+        t_eff_node,
+        t_na_node,
+        rho_na_node,
+        hom_ce,
+    )
 }
 
 /// Packs the per-cell macroscopic cross sections of one core state.
@@ -4016,46 +4171,39 @@ mod tests {
     }
 
     #[test]
-    fn combine_cell_xs_is_linear() {
-        let cell = |v: f64| {
-            MacroXsField::from_cell_arrays(
-                1,
-                2,
-                1,
-                atome_data::MacroXsArrays {
-                    sig_t: vec![v, 2.0 * v],
-                    sig_tr: vec![v, v],
-                    sig_t2: vec![v, v],
-                    d0: vec![1.0 / (3.0 * v); 2],
-                    d2: vec![1.0 / v; 2],
-                    sig_a: vec![0.1 * v; 2],
-                    nu_sig_f: vec![0.2 * v; 2],
-                    kappa_prompt_sig_f: vec![0.3 * v; 2],
-                    kappa_decay_sig_f: vec![0.0; 2],
-                    chi: vec![1.0, 0.0],
-                    chi_p: vec![1.0, 0.0],
-                    chi_d: vec![1.0, 0.0],
-                    beta_i: vec![0.003],
-                    inv_vel: vec![v; 2],
-                    sig_s0: vec![std::sync::Arc::new(CsrMatrixF64 {
-                        n_rows: 2,
-                        n_cols: 2,
-                        indptr: vec![0, 1, 3],
-                        indices: vec![0, 0, 1],
-                        values: vec![0.5 * v, 0.1 * v, 0.6 * v],
-                    })],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{e}"))
+    fn combine_cell_states_is_linear() {
+        let cell = |v: f64| atome_data::MacroXsState {
+            sig_t: vec![v, 2.0 * v],
+            sig_tr: vec![v, v],
+            sig_t2: vec![v, v],
+            d0: vec![1.0 / (3.0 * v); 2],
+            d2: vec![1.0 / v; 2],
+            sig_a: vec![0.1 * v; 2],
+            nu_sig_f: vec![0.2 * v; 2],
+            kappa_prompt_sig_f: vec![0.3 * v; 2],
+            kappa_decay_sig_f: vec![0.0; 2],
+            chi: vec![1.0, 0.0],
+            chi_p: vec![1.0, 0.0],
+            chi_d: vec![1.0, 0.0],
+            beta_i: vec![0.003],
+            inv_vel: vec![v; 2],
+            sig_s0: std::sync::Arc::new(CsrMatrixF64 {
+                n_rows: 2,
+                n_cols: 2,
+                indptr: vec![0, 1, 3],
+                indices: vec![0, 0, 1],
+                values: vec![0.5 * v, 0.1 * v, 0.6 * v],
+            }),
         };
-        let one = combine_cell_xs(&[(1.0, cell(2.0))]).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(one.cell_sig_t(0), cell(2.0).cell_sig_t(0));
-        let mix = combine_cell_xs(&[(0.25, cell(2.0)), (0.75, cell(4.0))])
+        let one =
+            combine_cell_states(&[(1.0, cell(2.0))], 2).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(one.sig_t, cell(2.0).sig_t);
+        let mix = combine_cell_states(&[(0.25, cell(2.0)), (0.75, cell(4.0))], 2)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!((mix.sig_t(0, 1) - 7.0).abs() < 1e-12);
-        assert!((mix.d0(0, 0) - 1.0 / (3.0 * 3.5)).abs() < 1e-12);
-        assert!((mix.d2(0, 0) - 1.0 / 3.5).abs() < 1e-12);
-        let s = mix.sig_s0_cell(0);
+        assert!((mix.sig_t[1] - 7.0).abs() < 1e-12);
+        assert!((mix.d0[0] - 1.0 / (3.0 * 3.5)).abs() < 1e-12);
+        assert!((mix.d2[0] - 1.0 / 3.5).abs() < 1e-12);
+        let s = &mix.sig_s0;
         assert_eq!(
             (s.indptr.clone(), s.indices.clone()),
             (vec![0, 1, 3], vec![0, 0, 1])

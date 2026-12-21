@@ -24,9 +24,9 @@ use atome_kernel::cast::usize_to_f64;
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_mesh::{GeometryEngine, HexSubdivision, HexZMesh, SpxRegionIndices};
 use atome_neutronics::{
-    CmfdConfig, CmfdEigenSolution, EigenConfig, FvmNeutronicsSolver, HostResidentBackend,
-    HostStreamingBackend, MeshSparsityPattern, MultiGroupOperator, PrecondKind,
-    TransportMode, solve_eigenvalue_cmfd_resident,
+    BondarenkoXsProvider, CmfdConfig, CmfdEigenSolution, EigenConfig,
+    FvmNeutronicsSolver, HostResidentBackend, HostStreamingBackend, MeshSparsityPattern,
+    MultiGroupOperator, PrecondKind, TransportMode, solve_eigenvalue_cmfd_resident,
     solve_eigenvalue_cmfd_resident_batched_streaming,
 };
 use atome_th::{
@@ -41,8 +41,8 @@ use crate::backend::ComputeBackend;
 use crate::benchmarks::spx_core::{
     CoupledStart, SpxBepuOut, SpxCoupledOut, SpxNzSegs, SpxSolveCtx, bepu_out,
     build_builtin_spx_ecco33_bundle, build_spx_hex_z_mesh, load_spx_core_map,
-    pack_spx_macro_xs, resolve_spx_region_indices, run_spx_coupled_th_full,
-    solve_spx_eig_state,
+    pack_spx_macro_xs, pack_spx_macro_xs_with_provider, resolve_spx_region_indices,
+    run_spx_coupled_th_full, solve_spx_eig_state,
 };
 use crate::bepu::steady::{
     NdEdit, NdModel, OUTPUTS, SYNTHETIC_ND, closure_params, nd_inputs, nd_model, out_row,
@@ -603,6 +603,57 @@ fn normalize_and_project_power(
     })
 }
 
+/// Packs temperature-dependent Bondarenko macroscopic XS using a prebuilt
+/// [`BondarenkoXsProvider`] and assembles the `SP3` operator for one replica lane.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses a batch-level BondarenkoXsProvider across Picard iterations"
+)]
+fn build_lane_xs_op_with_provider(
+    core: &G4HeroCore,
+    bundle: &NuclearDataBundle,
+    provider: &BondarenkoXsProvider<'_>,
+    t_eff: &[f64],
+    t_na: &[f64],
+    rho_na: &[f64],
+    precond: PrecondKind,
+) -> Result<(MacroXsField, MultiGroupOperator), String> {
+    let neut = FvmNeutronicsSolver::new(
+        TransportMode::TransportSp3,
+        EigenConfig {
+            precond,
+            ..core.eigen_cfg
+        },
+    );
+    let ctx = SpxSolveCtx {
+        bundle,
+        lut: core.lut,
+        mesh: &core.mesh,
+        pattern: &core.pattern,
+        neut: &neut,
+        tol: &core.replica_tol,
+        cmfd: Some(core.cmfd_cfg),
+    };
+    let xs = pack_spx_macro_xs_with_provider(
+        &ctx,
+        provider,
+        &core.regs_conf1,
+        t_eff,
+        t_na,
+        rho_na,
+        false,
+    )?;
+    let op = MultiGroupOperator::assemble_with_pattern(
+        TransportMode::TransportSp3,
+        &core.mesh,
+        &xs,
+        precond,
+        &core.pattern,
+    )
+    .map_err(|e| format!("g4 hero assemble: {e:?}"))?;
+    Ok((xs, op))
+}
+
 /// Packs temperature-dependent Bondarenko macroscopic XS and assembles the `SP3` operator for
 /// one replica lane.
 fn build_lane_xs_op(
@@ -642,9 +693,11 @@ fn build_lane_xs_op(
 }
 
 // - structures section                                                               - //
-/// Borrowed per-lane nuclear-data bundles and nodal `TH` feedback vectors for one batch.
+/// Borrowed per-lane nuclear-data bundles, prebuilt XS providers, and nodal `TH` feedback
+/// vectors for one batch.
 struct LaneStateVec<'a> {
     bundles: &'a [NuclearDataBundle],
+    providers: &'a [BondarenkoXsProvider<'a>],
     t_eff: &'a [Vec<f64>],
     t_na: &'a [Vec<f64>],
     rho_na: &'a [Vec<f64>],
@@ -702,9 +755,10 @@ fn solve_cmfd_batch_cpu(
     let cph = core.mesh.base_2d().cells_per_hex();
     let mut cpu_lanes = Vec::with_capacity(b_len);
     for l in 0..b_len {
-        let (xs, op) = build_lane_xs_op(
+        let (xs, op) = build_lane_xs_op_with_provider(
             core,
             &lanes.bundles[l],
+            &lanes.providers[l],
             &lanes.t_eff[l],
             &lanes.t_na[l],
             &lanes.rho_na[l],
@@ -773,9 +827,10 @@ fn solve_cmfd_batch_cuda(
             &core.cmfd_cfg,
             &core.replica_tol,
             |l| {
-                let (xs, op) = build_lane_xs_op(
+                let (xs, op) = build_lane_xs_op_with_provider(
                     core,
                     &lanes.bundles[l],
+                    &lanes.providers[l],
                     &lanes.t_eff[l],
                     &lanes.t_na[l],
                     &lanes.rho_na[l],
@@ -814,9 +869,10 @@ fn solve_cmfd_batch_cuda(
                 Ok(backend)
             },
             |l| {
-                build_lane_xs_op(
+                build_lane_xs_op_with_provider(
                     core,
                     &lanes.bundles[l],
+                    &lanes.providers[l],
                     &lanes.t_eff[l],
                     &lanes.t_na[l],
                     &lanes.rho_na[l],
@@ -1056,8 +1112,9 @@ struct Tier2bChunkInputs {
 }
 
 // - functions section                                                                - //
-/// Packs per-pin axial powers `[W]`, assembly flows `[kg/s]`, inlet temperatures `[K]`, and
-/// closure scales for replicas `range` of one homogeneous SA group.
+/// Packs per-pin axial powers `[W]` directly in coalesced `[sa_slot][iz][pin]` device layout,
+/// assembly flows `[kg/s]`, inlet temperatures `[K]`, and closure scales for replicas `range`
+/// of one homogeneous SA group in parallel across assemblies.
 #[cfg(feature = "cuda")]
 #[allow(
     clippy::too_many_arguments,
@@ -1077,16 +1134,26 @@ fn pack_tier2b_chunk_inputs(
     let n_pins = meta.spec.graph.n_pins;
     let inv_pins = 1.0_f64 / usize_to_f64(n_pins);
     let n_chunk = range.len();
-    let n_sa_tot = n_chunk * meta.sa_indices.len();
-    let mut pwr = Vec::with_capacity(n_sa_tot * n_pins * nz);
-    let mut mdot = Vec::with_capacity(n_sa_tot);
+    let n_sa_core = meta.sa_indices.len();
+    let n_sa_tot = n_chunk * n_sa_core;
+    let sa_stride = nz * n_pins;
+    let mut pwr = vec![0.0_f64; n_sa_tot * sa_stride];
+    let mut mdot = vec![0.0_f64; n_sa_tot];
     let t_in = vec![668.15_f64; n_sa_tot];
-    let mut cl_sa = Vec::with_capacity(n_sa_tot);
-    let mut peak_pin_core = Vec::with_capacity(n_chunk);
+    let mut cl_sa = vec![ClosureScales::default(); n_sa_tot];
+    let mut sa_pk_pins = vec![0.0_f64; n_sa_tot];
+    let start_k = range.start;
 
-    for k in range {
-        let mut core_pk_pin = 0.0_f64;
-        for &sa_idx in &meta.sa_indices {
+    pwr.par_chunks_mut(sa_stride)
+        .zip(mdot.par_iter_mut())
+        .zip(cl_sa.par_iter_mut())
+        .zip(sa_pk_pins.par_iter_mut())
+        .enumerate()
+        .for_each(|(sa_slot, (((pwr_sa, m_slot), c_slot), pk_slot))| {
+            let local_k = sa_slot / n_sa_core;
+            let local_sa_idx = sa_slot % n_sa_core;
+            let k = start_k + local_k;
+            let sa_idx = meta.sa_indices[local_sa_idx];
             let factors = crate::pin_tilt::build_sa_pin_factors_from_bundle(
                 &core.map,
                 &bundles[k],
@@ -1096,20 +1163,30 @@ fn pack_tier2b_chunk_inputs(
                 qr_map,
             );
             let sa_ax = &powers[k].p_nodes_w[sa_idx * nz..(sa_idx + 1) * nz];
-            for &pf in &factors {
-                let mut pin_tot = 0.0_f64;
-                for &pn in sa_ax {
-                    let q = pf * inv_pins * pn;
-                    pin_tot += q;
-                    pwr.push(q);
+            let mut pin_tots = vec![0.0_f64; n_pins];
+            for (iz, &pn) in sa_ax.iter().enumerate() {
+                let scale_iz = inv_pins * pn;
+                let row = &mut pwr_sa[iz * n_pins..(iz + 1) * n_pins];
+                for ((dst, &pf), ptot) in row.iter_mut().zip(&factors).zip(&mut pin_tots)
+                {
+                    let q = pf * scale_iz;
+                    *dst = q;
+                    *ptot += q;
                 }
-                core_pk_pin = core_pk_pin.max(pin_tot);
             }
-            mdot.push(th_fields[k].mdot_ch[sa_idx].get());
-            cl_sa.push(closures[k]);
-        }
-        peak_pin_core.push(core_pk_pin);
-    }
+            *pk_slot = pin_tots.into_iter().fold(0.0_f64, f64::max);
+            *m_slot = th_fields[k].mdot_ch[sa_idx].get();
+            *c_slot = closures[k];
+        });
+
+    let peak_pin_core: Vec<f64> = (0..n_chunk)
+        .map(|local_k| {
+            sa_pk_pins[local_k * n_sa_core..(local_k + 1) * n_sa_core]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+        })
+        .collect();
     Tier2bChunkInputs {
         pwr,
         mdot,
@@ -1296,7 +1373,7 @@ fn solve_batch_th_tier2b_gpu(
             chunk_start..chunk_end,
         );
         let mox_out = sub
-            .solve_homogeneous_batch_steady_scaled_summary(
+            .solve_homogeneous_batch_steady_scaled_summary_dev_layout(
                 &mox_meta.spec,
                 &mox_in.pwr,
                 &mox_in.mdot,
@@ -1319,7 +1396,7 @@ fn solve_batch_th_tier2b_gpu(
             chunk_start..chunk_end,
         );
         let rb_out = sub
-            .solve_homogeneous_batch_steady_scaled_summary(
+            .solve_homogeneous_batch_steady_scaled_summary_dev_layout(
                 &rb_meta.spec,
                 &rb_in.pwr,
                 &rb_in.mdot,
@@ -1691,6 +1768,15 @@ impl G4HeroBatchSolver<'_> {
         b_len: usize,
     ) -> Result<Vec<Vec<f64>>, String> {
         let prep = self.build_batch_th_models(first, b_len)?;
+        let providers: Vec<BondarenkoXsProvider<'_>> = prep
+            .bundles
+            .par_iter()
+            .map(|b| {
+                BondarenkoXsProvider::new(b)
+                    .with_0d_fission_spectrum()
+                    .without_sigma0_cache()
+            })
+            .collect();
         let mut st = BatchPicardState::new(self.core, b_len);
         #[cfg(feature = "cuda")]
         let mut caches: Vec<GpuSp3SessionCache> =
@@ -1715,6 +1801,7 @@ impl G4HeroBatchSolver<'_> {
                     .collect();
                 let lane_vecs = LaneStateVec {
                     bundles: &prep.bundles,
+                    providers: &providers,
                     t_eff: &st.t_eff,
                     t_na: &st.t_na,
                     rho_na: &st.rho_na,

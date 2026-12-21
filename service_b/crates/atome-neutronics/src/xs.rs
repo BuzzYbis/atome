@@ -31,6 +31,7 @@ use atome_data::{
 };
 use atome_kernel::cast::{u32_to_usize, usize_to_u32};
 use atome_kernel::csr::csr_row_range;
+use rayon::prelude::*;
 
 // - constants section                                                                - //
 
@@ -255,6 +256,11 @@ pub struct BondarenkoXsProvider<'a> {
     /// Sharded bit-exact memo cache mapping `(region, zais, dens_bits, temps_bits, sigma_e_bits)`
     /// to converged flat `[ng * n_mix]` background cross sections `sigma0[g * n_mix + k]`.
     sigma0_cache: Vec<RwLock<HashMap<Sigma0CellKey, Vec<f64>>>>,
+    /// Cached reaction-slot indices resolved once from `bundle.manifest()`.
+    macro_rx_indices: Option<MacroRxIndices>,
+    /// `true` when `bundle.manifest().nuclide_zais` has unique entries matching every nuclide
+    /// table's exact order (`O(1)` direct indexing in place of duplicate scan + `HashMap` lookup).
+    bundle_zais_unique: bool,
     /// When `false`, skips `sigma0_cache` key allocation/lookup (for callers that already
     /// deduplicated bit-identical cell states across continuous TH fields).
     use_sigma0_cache: bool,
@@ -397,7 +403,59 @@ struct MixNuc<'b> {
     ts: TStencil,
 }
 
+/// Validates densities `[atom/(b*cm)]` and temperatures `[K]` when `zais` are already known
+/// to be unique and ordered.
+fn validate_mixture_dens_temps(
+    zais: &[u32],
+    densities_atom_per_b_cm: &[f64],
+    temps_k: &[f64],
+) -> Result<(), NeutronicsError> {
+    let n = zais.len();
+    if n == 0 || densities_atom_per_b_cm.len() != n || temps_k.len() != n {
+        return Err(NeutronicsError::InvalidInput(
+            "nuclide, density, and temperature slices must match and be non-empty"
+                .to_string(),
+        ));
+    }
+    for (k, &z) in zais.iter().enumerate() {
+        let d = densities_atom_per_b_cm[k];
+        let t = temps_k[k];
+        if !d.is_finite() || d < 0.0 {
+            return Err(NeutronicsError::InvalidInput(format!(
+                "nuclide {z} has invalid density {d} (must be finite and >= 0)"
+            )));
+        }
+        if !t.is_finite() || t <= 0.0 {
+            return Err(NeutronicsError::InvalidInput(format!(
+                "nuclide {z} has invalid temperature {t} K (must be finite and > 0)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether `bundle.manifest().nuclide_zais` is duplicate-free and matches the exact order
+/// of the global and every region-specific nuclide table.
+fn bundle_zais_are_unique_and_ordered(bundle: &NuclearDataBundle) -> bool {
+    let m = bundle.manifest();
+    let zais = &m.nuclide_zais;
+    let matches_order = |nucs: &[NuclideData]| {
+        nucs.len() == zais.len() && zais.iter().zip(nucs).all(|(&z, nuc)| z == nuc.zai)
+    };
+    if !matches_order(bundle.nuclides()) {
+        return false;
+    }
+    if bundle.has_region_nuclides()
+        && !(0..m.region_ids.len()).all(|r| matches_order(bundle.nuclides_for_region(r)))
+    {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(zais.len());
+    zais.iter().all(|&z| seen.insert(z))
+}
+
 /// Resolved `Manifest` reaction and self-shielding slot indices for macroscopic condensation.
+#[derive(Clone, Copy)]
 struct MacroRxIndices {
     rx: [usize; 7],
     n3n: Option<usize>,
@@ -454,12 +512,10 @@ impl<'a> BondarenkoXsProvider<'a> {
         if n_s0 >= 2 && n_rx_ss > 0 && n_t > 0 && ng > 0 {
             let xs = &m.ln_sigma0_grid_asc;
             let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-            let mut ys = vec![0.0_f64; n_s0];
-            let mut delta = vec![0.0_f64; n_s0 - 1];
-            let mut d = vec![0.0_f64; n_s0];
-
-            for (nuc_idx, nuc) in nuclides.iter().enumerate() {
-                let nuc_base = nuc_idx * per_nuc;
+            let fill_one = |nuc: &NuclideData, out_derivs: &mut [f64]| {
+                let mut ys = vec![0.0_f64; n_s0];
+                let mut delta = vec![0.0_f64; n_s0 - 1];
+                let mut d = vec![0.0_f64; n_s0];
                 for rx in 0..n_rx_ss {
                     for it in 0..n_t {
                         for g in 0..ng {
@@ -472,18 +528,35 @@ impl<'a> BondarenkoXsProvider<'a> {
                             for (is, &d_val) in d.iter().enumerate().take(n_s0) {
                                 let local_idx =
                                     ((((rx * n_t) + it) * n_s0 + is) * ng) + g;
-                                pchip_derivs[nuc_base + local_idx] = d_val;
+                                out_derivs[local_idx] = d_val;
                             }
                         }
                     }
                 }
+            };
+            if n_nuc >= 4 {
+                pchip_derivs
+                    .par_chunks_mut(per_nuc)
+                    .zip(nuclides.par_iter())
+                    .for_each(|(out, nuc)| fill_one(nuc, out));
+            } else {
+                for (out, nuc) in pchip_derivs.chunks_mut(per_nuc).zip(nuclides) {
+                    fill_one(nuc, out);
+                }
             }
         }
 
-        let nuc_scatter: Vec<PrecomputedNuclideScatter> = nuclides
-            .iter()
-            .map(|nuc| PrecomputedNuclideScatter::from_nuclide(nuc, ng))
-            .collect();
+        let nuc_scatter: Vec<PrecomputedNuclideScatter> = if n_nuc >= 4 {
+            nuclides
+                .par_iter()
+                .map(|nuc| PrecomputedNuclideScatter::from_nuclide(nuc, ng))
+                .collect()
+        } else {
+            nuclides
+                .iter()
+                .map(|nuc| PrecomputedNuclideScatter::from_nuclide(nuc, ng))
+                .collect()
+        };
         (pchip_derivs, nuc_scatter)
     }
 
@@ -502,22 +575,30 @@ impl<'a> BondarenkoXsProvider<'a> {
         let (pchip_derivs, nuc_scatter) =
             Self::precompute_nuclide_tables(m, bundle.nuclides());
         let region_tables = if bundle.has_region_nuclides() {
-            (0..m.region_ids.len())
-                .map(|r| {
-                    let reg_nucs = bundle.nuclides_for_region(r);
-                    if std::ptr::eq(reg_nucs, bundle.nuclides()) {
-                        None
-                    } else {
-                        Some(Self::precompute_nuclide_tables(m, reg_nucs))
-                    }
-                })
-                .collect()
+            let build_reg = |r: usize| {
+                let reg_nucs = bundle.nuclides_for_region(r);
+                if std::ptr::eq(reg_nucs, bundle.nuclides()) {
+                    None
+                } else {
+                    Some(Self::precompute_nuclide_tables(m, reg_nucs))
+                }
+            };
+            if m.region_ids.len() >= 2 {
+                (0..m.region_ids.len())
+                    .into_par_iter()
+                    .map(build_reg)
+                    .collect()
+            } else {
+                (0..m.region_ids.len()).map(build_reg).collect()
+            }
         } else {
             Vec::new()
         };
         let sigma0_cache = (0..SIGMA0_CACHE_SHARDS)
             .map(|_| RwLock::new(HashMap::new()))
             .collect();
+        let macro_rx_indices = Self::resolve_macro_indices(m).ok();
+        let bundle_zais_unique = bundle_zais_are_unique_and_ordered(bundle);
 
         Self {
             bundle,
@@ -526,6 +607,8 @@ impl<'a> BondarenkoXsProvider<'a> {
             nuc_scatter,
             region_tables,
             sigma0_cache,
+            macro_rx_indices,
+            bundle_zais_unique,
             use_sigma0_cache: true,
             use_0d_fission_spectrum: false,
         }
@@ -619,6 +702,8 @@ impl<'a> BondarenkoXsProvider<'a> {
             nuc_scatter,
             region_tables,
             sigma0_cache,
+            macro_rx_indices: Self::resolve_macro_indices(m).ok(),
+            bundle_zais_unique: bundle_zais_are_unique_and_ordered(bundle),
             use_sigma0_cache: prev.use_sigma0_cache,
             use_0d_fission_spectrum: prev.use_0d_fission_spectrum,
         }
@@ -928,6 +1013,48 @@ impl<'a> BondarenkoXsProvider<'a> {
                         "nuclide ZAI {z} missing from bundle"
                     ))
                 })?;
+                Ok(MixNuc {
+                    nuc: &nucs[idx],
+                    scat: &scats[idx],
+                    derivs,
+                    base: idx * per_nuc,
+                    ts: self.t_stencil(t)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Resolves a mixture directly by positional index when `zais` matches the bundle order.
+    fn resolve_mixture_direct(
+        &self,
+        region_idx: usize,
+        temps_k: &[f64],
+    ) -> Result<Vec<MixNuc<'_>>, NeutronicsError> {
+        let m = self.bundle.manifest();
+        let per_nuc = m.rx_ss_names.len()
+            * m.temperature_grid_k.len()
+            * m.sigma0_grid_b_asc.len()
+            * m.num_groups;
+        let (nucs, derivs, scats): (
+            &[NuclideData],
+            &[f64],
+            &[PrecomputedNuclideScatter],
+        ) = match self.region_tables.get(region_idx).and_then(Option::as_ref) {
+            Some((r_derivs, r_scats)) => (
+                self.bundle.nuclides_for_region(region_idx),
+                r_derivs.as_slice(),
+                r_scats.as_slice(),
+            ),
+            None => (
+                self.bundle.nuclides(),
+                self.pchip_derivs.as_slice(),
+                self.nuc_scatter.as_slice(),
+            ),
+        };
+        temps_k
+            .iter()
+            .enumerate()
+            .map(|(idx, &t)| {
                 Ok(MixNuc {
                     nuc: &nucs[idx],
                     scat: &scats[idx],
@@ -1324,6 +1451,33 @@ impl<'a> BondarenkoXsProvider<'a> {
         )
     }
 
+    /// Evaluates a single-state [`MacroXsState`] for one heterogeneous cell using an optional
+    /// per-group pin-local escape cross section `sigma_e_cm_inv[g]`, avoiding the throwaway
+    /// 1-cell [`MacroXsField`] wrapper.
+    ///
+    /// # Errors
+    /// Returns `NeutronicsError::InvalidInput` if inputs/shapes or `sigma_e_cm_inv` checks fail, or
+    /// `NeutronicsError::NonConverged` if Bondarenko `sigma0` fails to converge.
+    pub fn evaluate_state_macro_xs_with_escape(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+        sigma_e_cm_inv: Option<&[f64]>,
+    ) -> Result<MacroXsState, NeutronicsError> {
+        self.evaluate_state_macro_xs_inner(
+            region_idx,
+            zais,
+            densities_atom_per_b_cm,
+            temps_k,
+            sph_mu,
+            None,
+            sigma_e_cm_inv,
+        )
+    }
+
     /// Allocates and evaluates a single-cell [`MacroXsField`] with optional escape-XS override.
     #[allow(
         clippy::too_many_arguments,
@@ -1430,6 +1584,65 @@ impl<'a> BondarenkoXsProvider<'a> {
         Self::validate_sph_and_weights(sph_mu, flux_weight, ng)
     }
 
+    /// Validates evaluation inputs and resolves the mixture (skipping ZAI duplicate scan and
+    /// `HashMap` lookup when `zais` matches the prechecked bundle order).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "validates region, mixture, SPH, weight, and escape override shapes"
+    )]
+    fn validate_and_resolve_mix(
+        &self,
+        region_idx: usize,
+        zais: &[u32],
+        densities_atom_per_b_cm: &[f64],
+        temps_k: &[f64],
+        sph_mu: Option<&[f64]>,
+        flux_weight: Option<&[f64]>,
+        sigma_e_cm_inv: Option<&[f64]>,
+    ) -> Result<(MacroRxIndices, Vec<MixNuc<'_>>), NeutronicsError> {
+        let m = self.bundle.manifest();
+        let ng = m.num_groups;
+        let direct_zais = self.bundle_zais_unique && zais == m.nuclide_zais.as_slice();
+        if direct_zais {
+            if region_idx >= m.region_ids.len() {
+                return Err(NeutronicsError::InvalidInput(
+                    "region_idx out of bounds".to_string(),
+                ));
+            }
+            if let Some(ov) = sigma_e_cm_inv
+                && (ov.len() != ng || ov.iter().any(|&v| !v.is_finite() || v < 0.0))
+            {
+                return Err(NeutronicsError::InvalidInput(
+                    "sigma_e_cm_inv override must have ng finite non-negative entries"
+                        .to_string(),
+                ));
+            }
+            validate_mixture_dens_temps(zais, densities_atom_per_b_cm, temps_k)?;
+            Self::validate_sph_and_weights(sph_mu, flux_weight, ng)?;
+        } else {
+            Self::validate_eval_inputs(
+                m,
+                region_idx,
+                zais,
+                densities_atom_per_b_cm,
+                temps_k,
+                sph_mu,
+                flux_weight,
+                sigma_e_cm_inv,
+            )?;
+        }
+        let idx = match self.macro_rx_indices {
+            Some(cached) => cached,
+            None => Self::resolve_macro_indices(m)?,
+        };
+        let mix = if direct_zais {
+            self.resolve_mixture_direct(region_idx, temps_k)?
+        } else {
+            self.resolve_mixture(region_idx, zais, temps_k)?
+        };
+        Ok((idx, mix))
+    }
+
     /// Shared single-state macroscopic evaluation kernel supporting optional pin-local escape
     /// cross-section override `sigma_e_cm_inv` `[cm^-1]`.
     #[allow(
@@ -1448,8 +1661,7 @@ impl<'a> BondarenkoXsProvider<'a> {
     ) -> Result<MacroXsState, NeutronicsError> {
         let m = self.bundle.manifest();
         let (ng, i_del) = (m.num_groups, m.delayed_group_count);
-        Self::validate_eval_inputs(
-            m,
+        let (idx, mix) = self.validate_and_resolve_mix(
             region_idx,
             zais,
             densities_atom_per_b_cm,
@@ -1458,8 +1670,6 @@ impl<'a> BondarenkoXsProvider<'a> {
             flux_weight,
             sigma_e_cm_inv,
         )?;
-        let idx = Self::resolve_macro_indices(m)?;
-        let mix = self.resolve_mixture(region_idx, zais, temps_k)?;
         let n_mix = zais.len();
         let s0_all = self.resolve_all_groups_sigma0_cached(
             region_idx,

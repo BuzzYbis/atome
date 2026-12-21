@@ -2943,7 +2943,7 @@ fn emulated_subchannel_th_and_pin_tdma_match_cpu() {
     sc.launch(
         "subchannel_axial_march_block_f64",
         1,
-        128,
+        256,
         &[
             Arg::I(1),
             Arg::I(i32_of(g.n_sub)),
