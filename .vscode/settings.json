@@ -3,7 +3,8 @@
   "tinymist.outputPath": "$root/export/$name",
   "tinymist.compileStatus": "enable",
   "rust-analyzer.linkedProjects": [
-    "service_b/Cargo.toml"
+    "service_b/Cargo.toml",
+    "service_b/crates/atome-cuda/Cargo.toml"
   ],
   "ocaml.sandbox": {
     "kind": "opam",

@@ -26,7 +26,7 @@ use crate::benchmarks::spx_core::build_builtin_spx_v15_bundle;
 
 // - constants section                                                                - //
 /// Minimum expected count of tracked Creusot `proof.json` artifacts.
-const CREUSOT_PROVED_BASELINE: usize = 256;
+const CREUSOT_PROVED_BASELINE: usize = 295;
 /// Minimum expected count of symbolic Kani harnesses across `atome-kernel` and `atome-data`.
 const KANI_HARNESS_BASELINE: usize = 35;
 
