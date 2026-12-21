@@ -74,7 +74,7 @@ impl CliError {
     // functions
 
     /// Maps this error to a process exit code (`2` for usage errors, `1` otherwise).
-    #[must_use]
+    #[must_use = "return this ExitCode from main"]
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Usage(_) => ExitCode::from(2),

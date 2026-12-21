@@ -153,13 +153,43 @@ impl GpuGroupPcgWorkspace {
     }
 }
 
-/// Borrowed device handles to one group's BSR matrix and `2x2` diagonal-inverse preconditioner.
+/// Whether GPU `CompactSp3` (`L6`/`C18`) is enabled (`ATOME_GPU_COMPACT_SP3=0` disables it).
+#[cfg(feature = "cuda")]
+pub(super) fn gpu_compact_sp3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ATOME_GPU_COMPACT_SP3").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Device-resident `C18` strict lower/upper pattern for compact `SP3` storage.
+#[cfg(feature = "cuda")]
+pub(super) struct CompactPattern {
+    pub(super) n_off: usize,
+    pub(super) d_off_ptr: cudarc::driver::CudaSlice<i32>,
+    pub(super) d_lower_end: cudarc::driver::CudaSlice<i32>,
+    pub(super) d_off_cols: cudarc::driver::CudaSlice<i32>,
+}
+
+/// Borrowed device handle to the `C18` compact `SP3` pattern arrays.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub(super) struct CompactPatternRef<'s> {
+    pub(super) n_off: usize,
+    pub(super) off_ptr: &'s cudarc::driver::CudaSlice<i32>,
+    pub(super) lower_end: &'s cudarc::driver::CudaSlice<i32>,
+    pub(super) off_cols: &'s cudarc::driver::CudaSlice<i32>,
+}
+
+/// Borrowed device handles to one group's BSR matrix (or compact `SP3` slice) and `2x2`
+/// diagonal-inverse preconditioner.
 #[cfg(feature = "cuda")]
 pub(super) struct DevGroupBsrRef<'s> {
     pub(super) rp: &'s cudarc::driver::CudaSlice<i32>,
     pub(super) ci: &'s cudarc::driver::CudaSlice<i32>,
     pub(super) vals: &'s cudarc::driver::CudaSlice<f64>,
     pub(super) inv: DevDiagInvRef<'s>,
+    pub(super) compact: Option<CompactPatternRef<'s>>,
 }
 
 /// Shared-sparsity device BSR operator cache with host pattern metadata for session reuse.
@@ -175,6 +205,7 @@ pub(super) struct CachedBsrOperator {
     pub(super) host_ci: Vec<u32>,
     pub(super) d_rp: cudarc::driver::CudaSlice<i32>,
     pub(super) d_ci: cudarc::driver::CudaSlice<i32>,
+    pub(super) compact: Option<CompactPattern>,
     pub(super) storage: CachedBsrStorage,
     pub(super) upload_bytes: usize,
 }
@@ -194,23 +225,39 @@ impl CachedBsrOperator {
         let (rp_hash, ci_hash) = hash_u32_pattern(&bsr.indptr, &bsr.indices);
         let rp_i32 = convert_u32_to_i32_vec(&bsr.indptr, "BSR row_ptr")?;
         let ci_i32 = convert_u32_to_i32_vec(&bsr.indices, "BSR col_idx")?;
-        let flat_vals = bsr.blocks.as_flattened();
         let d_rp = stream
             .clone_htod(&rp_i32)
             .map_err(|e| CudaError::Device(format!("bsr htod rp: {e:?}")))?;
         let d_ci = stream
             .clone_htod(&ci_i32)
             .map_err(|e| CudaError::Device(format!("bsr htod ci: {e:?}")))?;
+        let (compact, flat_vals, upload_bytes) = if gpu_compact_sp3_enabled()
+            && let Some((cp, packed)) = try_upload_compact_single(stream, bsr)?
+        {
+            let b = (rp_i32.len() + nnz_blocks + cp.d_off_ptr.len() + cp.n_off + n_cells)
+                * 4
+                + packed.len() * 8;
+            (Some(cp), packed, b)
+        } else {
+            let v = bsr.blocks.as_flattened().to_vec();
+            let b = (rp_i32.len() + nnz_blocks) * 4 + v.len() * 8;
+            (None, v, b)
+        };
         let d_vals = stream
-            .clone_htod(flat_vals)
+            .clone_htod(&flat_vals)
             .map_err(|e| CudaError::Device(format!("bsr htod vals: {e:?}")))?;
         let mut d_inv = stream
             .alloc_zeros::<f32>(n_cells * 4)
             .map_err(|e| CudaError::Device(format!("bsr alloc inv: {e:?}")))?;
-        launch_extract_diag_inv_f32(
-            lib, stream, n_cells, &d_rp, &d_ci, &d_vals, &mut d_inv,
-        )?;
-        let upload_bytes = (rp_i32.len() + nnz_blocks) * 4 + flat_vals.len() * 8;
+        if compact.is_some() {
+            launch_compact_extract_diag_inv_f32(
+                lib, stream, n_cells, &d_vals, &mut d_inv,
+            )?;
+        } else {
+            launch_extract_diag_inv_f32(
+                lib, stream, n_cells, &d_rp, &d_ci, &d_vals, &mut d_inv,
+            )?;
+        }
         Ok(Self {
             n_cells,
             n_groups: 1,
@@ -222,6 +269,7 @@ impl CachedBsrOperator {
             host_ci: bsr.indices.clone(),
             d_rp,
             d_ci,
+            compact,
             storage: CachedBsrStorage::AllGroupsResident {
                 d_vals: vec![d_vals],
                 d_inv: DevDiagInvAll::F32(vec![d_inv]),
@@ -292,16 +340,44 @@ impl CachedBsrOperator {
             .map_err(|e| CudaError::Device(format!("mg bsr htod ci: {e:?}")))?;
         let host_rp = group_bsrs[0].indptr.clone();
         let host_ci = group_bsrs[0].indices.clone();
+        let (compact, compact_pattern_bytes) = if gpu_compact_sp3_enabled()
+            && group_bsrs.iter().all(|b| bsr_off_diag_uncoupled(b))
+            && let Some((off_ptr, lower_end, off_cols, n_off)) =
+                try_extract_compact_pattern(group_bsrs[0])
+        {
+            let d_off_ptr = stream
+                .clone_htod(&off_ptr)
+                .map_err(|e| CudaError::Device(format!("mg compact off_ptr: {e:?}")))?;
+            let d_lower_end = stream
+                .clone_htod(&lower_end)
+                .map_err(|e| CudaError::Device(format!("mg compact lower_end: {e:?}")))?;
+            let d_off_cols = stream
+                .clone_htod(&off_cols)
+                .map_err(|e| CudaError::Device(format!("mg compact off_cols: {e:?}")))?;
+            let pat_b = (off_ptr.len() + lower_end.len() + off_cols.len()) * 4;
+            (
+                Some(CompactPattern {
+                    n_off,
+                    d_off_ptr,
+                    d_lower_end,
+                    d_off_cols,
+                }),
+                pat_b,
+            )
+        } else {
+            (None, 0)
+        };
         let (storage, storage_bytes) = upload_multigroup_bsr_storage(
             lib,
             stream,
             &group_bsrs,
             n_cells,
-            &d_rp,
-            &d_ci,
+            (&d_rp, &d_ci),
+            compact.as_ref().map(|c| c.n_off),
             precond,
         )?;
-        let upload_bytes = (n_cells + 1 + nnz_blocks) * 4 + storage_bytes;
+        let upload_bytes =
+            (n_cells + 1 + nnz_blocks) * 4 + compact_pattern_bytes + storage_bytes;
         Ok(Self {
             n_cells,
             n_groups: ng,
@@ -313,6 +389,7 @@ impl CachedBsrOperator {
             host_ci,
             d_rp,
             d_ci,
+            compact,
             storage,
             upload_bytes,
         })
@@ -356,7 +433,9 @@ impl CachedBsrOperator {
     ) -> Result<usize, CudaError> {
         let ng = self.n_groups;
         let n_cells = self.n_cells;
+        let n_off_opt = self.compact.as_ref().map(|c| c.n_off);
         let mut uploaded = 0_usize;
+        let mut packed_buf = n_off_opt.map(|no| Vec::with_capacity(n_cells * 4 + no * 2));
         match &mut self.storage {
             CachedBsrStorage::AllGroupsResident { d_vals, d_inv } => {
                 for g in 0..ng {
@@ -370,36 +449,71 @@ impl CachedBsrOperator {
                             "group {g} missing SP3 BSR matrix"
                         ))
                     })?;
-                    let flat_vals = bsr.blocks.as_flattened();
                     if bsr.blocks.len() != self.nnz_blocks {
                         return Err(CudaError::InvalidInput(format!(
                             "group {g} BSR nnz changed on in-place update"
                         )));
                     }
+                    let upload_slice: &[f64] = if let (Some(n_off), Some(buf)) =
+                        (n_off_opt, packed_buf.as_mut())
+                    {
+                        if !pack_compact_vals_into(bsr, n_off, buf) {
+                            return Err(CudaError::InvalidInput(format!(
+                                "group {g} compact SP3 BSR gained off-diagonal coupling"
+                            )));
+                        }
+                        buf.as_slice()
+                    } else {
+                        bsr.blocks.as_flattened()
+                    };
                     stream
-                        .memcpy_htod(flat_vals, &mut d_vals[g])
+                        .memcpy_htod(upload_slice, &mut d_vals[g])
                         .map_err(|e| CudaError::Device(format!("upd vals {g}: {e:?}")))?;
                     match d_inv {
-                        DevDiagInvAll::F32(invs) => launch_extract_diag_inv_f32(
-                            lib,
-                            stream,
-                            n_cells,
-                            &self.d_rp,
-                            &self.d_ci,
-                            &d_vals[g],
-                            &mut invs[g],
-                        )?,
-                        DevDiagInvAll::F64(invs) => launch_extract_diag_inv_f64(
-                            lib,
-                            stream,
-                            n_cells,
-                            &self.d_rp,
-                            &self.d_ci,
-                            &d_vals[g],
-                            &mut invs[g],
-                        )?,
+                        DevDiagInvAll::F32(invs) => {
+                            if n_off_opt.is_some() {
+                                launch_compact_extract_diag_inv_f32(
+                                    lib,
+                                    stream,
+                                    n_cells,
+                                    &d_vals[g],
+                                    &mut invs[g],
+                                )?;
+                            } else {
+                                launch_extract_diag_inv_f32(
+                                    lib,
+                                    stream,
+                                    n_cells,
+                                    &self.d_rp,
+                                    &self.d_ci,
+                                    &d_vals[g],
+                                    &mut invs[g],
+                                )?;
+                            }
+                        }
+                        DevDiagInvAll::F64(invs) => {
+                            if n_off_opt.is_some() {
+                                launch_compact_extract_diag_inv_f64(
+                                    lib,
+                                    stream,
+                                    n_cells,
+                                    &d_vals[g],
+                                    &mut invs[g],
+                                )?;
+                            } else {
+                                launch_extract_diag_inv_f64(
+                                    lib,
+                                    stream,
+                                    n_cells,
+                                    &self.d_rp,
+                                    &self.d_ci,
+                                    &d_vals[g],
+                                    &mut invs[g],
+                                )?;
+                            }
+                        }
                     }
-                    uploaded = uploaded.saturating_add(flat_vals.len() * 8);
+                    uploaded = uploaded.saturating_add(upload_slice.len() * 8);
                 }
             }
             CachedBsrStorage::StreamingSingleGroup { host_vals, .. } => {
@@ -414,13 +528,24 @@ impl CachedBsrOperator {
                             "group {g} missing SP3 BSR matrix"
                         ))
                     })?;
-                    let flat_vals = bsr.blocks.as_flattened();
-                    if flat_vals.len() != hv.len() {
-                        return Err(CudaError::InvalidInput(format!(
-                            "group {g} streaming BSR len changed on in-place update"
-                        )));
+                    if let (Some(n_off), Some(buf)) = (n_off_opt, packed_buf.as_mut()) {
+                        if !pack_compact_vals_into(bsr, n_off, buf)
+                            || buf.len() != hv.len()
+                        {
+                            return Err(CudaError::InvalidInput(format!(
+                                "group {g} streaming compact BSR changed on in-place update"
+                            )));
+                        }
+                        hv.copy_from_slice(buf);
+                    } else {
+                        let flat_vals = bsr.blocks.as_flattened();
+                        if flat_vals.len() != hv.len() {
+                            return Err(CudaError::InvalidInput(format!(
+                                "group {g} streaming BSR len changed on in-place update"
+                            )));
+                        }
+                        hv.copy_from_slice(flat_vals);
                     }
-                    hv.copy_from_slice(flat_vals);
                 }
             }
         }
@@ -436,6 +561,12 @@ impl CachedBsrOperator {
         g: usize,
         bytes_moved: &mut usize,
     ) -> Result<DevGroupBsrRef<'s>, CudaError> {
+        let compact_ref = self.compact.as_ref().map(|c| CompactPatternRef {
+            n_off: c.n_off,
+            off_ptr: &c.d_off_ptr,
+            lower_end: &c.d_lower_end,
+            off_cols: &c.d_off_cols,
+        });
         match &mut self.storage {
             CachedBsrStorage::AllGroupsResident { d_vals, d_inv } => {
                 let inv = match d_inv {
@@ -447,6 +578,7 @@ impl CachedBsrOperator {
                     ci: &self.d_ci,
                     vals: &d_vals[g],
                     inv,
+                    compact: compact_ref,
                 })
             }
             CachedBsrStorage::StreamingSingleGroup {
@@ -459,15 +591,47 @@ impl CachedBsrOperator {
                     .map_err(|e| CudaError::Device(format!("stream vals {g}: {e:?}")))?;
                 let inv = match d_inv {
                     DevDiagInvSingle::F32(s) => {
-                        launch_extract_diag_inv_f32(
-                            lib, stream, self.n_cells, &self.d_rp, &self.d_ci, d_vals, s,
-                        )?;
+                        if compact_ref.is_some() {
+                            launch_compact_extract_diag_inv_f32(
+                                lib,
+                                stream,
+                                self.n_cells,
+                                d_vals,
+                                s,
+                            )?;
+                        } else {
+                            launch_extract_diag_inv_f32(
+                                lib,
+                                stream,
+                                self.n_cells,
+                                &self.d_rp,
+                                &self.d_ci,
+                                d_vals,
+                                s,
+                            )?;
+                        }
                         DevDiagInvRef::F32(s)
                     }
                     DevDiagInvSingle::F64(s) => {
-                        launch_extract_diag_inv_f64(
-                            lib, stream, self.n_cells, &self.d_rp, &self.d_ci, d_vals, s,
-                        )?;
+                        if compact_ref.is_some() {
+                            launch_compact_extract_diag_inv_f64(
+                                lib,
+                                stream,
+                                self.n_cells,
+                                d_vals,
+                                s,
+                            )?;
+                        } else {
+                            launch_extract_diag_inv_f64(
+                                lib,
+                                stream,
+                                self.n_cells,
+                                &self.d_rp,
+                                &self.d_ci,
+                                d_vals,
+                                s,
+                            )?;
+                        }
                         DevDiagInvRef::F64(s)
                     }
                 };
@@ -477,6 +641,7 @@ impl CachedBsrOperator {
                     ci: &self.d_ci,
                     vals: d_vals,
                     inv,
+                    compact: compact_ref,
                 })
             }
         }
@@ -595,10 +760,9 @@ impl GpuSp3SessionCache {
         let mut bytes_moved = 0_usize;
         let dof_g = op.dof_per_group();
         let reuse_op = self.adjoint == adjoint
-            && self
-                .cached
-                .as_ref()
-                .is_some_and(|c| c.precond == self.precond && c.matches_multigroup(op, adjoint));
+            && self.cached.as_ref().is_some_and(|c| {
+                c.precond == self.precond && c.matches_multigroup(op, adjoint)
+            });
 
         if reuse_op {
             if let Some(c) = self.cached.as_mut() {
@@ -609,8 +773,13 @@ impl GpuSp3SessionCache {
         } else {
             self.cached = None;
             self.dedup = None;
-            let c =
-                CachedBsrOperator::from_multigroup(lib, stream, op, adjoint, self.precond)?;
+            let c = CachedBsrOperator::from_multigroup(
+                lib,
+                stream,
+                op,
+                adjoint,
+                self.precond,
+            )?;
             bytes_moved = bytes_moved.saturating_add(c.upload_bytes);
             self.cached = Some(c);
             self.adjoint = adjoint;
@@ -815,58 +984,249 @@ pub fn validate_reconstruct_pins_inputs(
         })
 }
 
-/// Uploads multi-group BSR block values and extracts `f32`/`f64` diagonal inverses either
-/// fully resident or in single-group streaming mode.
+/// Returns `true` when every off-diagonal `2x2` block has exact zero moment coupling
+/// (`b[1] == +0.0/-0.0 && b[2] == +0.0/-0.0`).
+#[cfg(feature = "cuda")]
+fn bsr_off_diag_uncoupled(bsr: &Bsr2x2MatrixF64) -> bool {
+    let nc = atome_kernel::cast::u32_to_usize(bsr.n_cells);
+    if bsr.indptr.len() != nc + 1 || bsr.blocks.len() != bsr.indices.len() {
+        return false;
+    }
+    for r in 0..nc {
+        let s = atome_kernel::cast::u32_to_usize(bsr.indptr[r]);
+        let e = atome_kernel::cast::u32_to_usize(bsr.indptr[r + 1]);
+        let mut has_diag = false;
+        for (&c, b) in bsr.indices[s..e].iter().zip(bsr.blocks[s..e].iter()) {
+            let cu = atome_kernel::cast::u32_to_usize(c);
+            if cu == r {
+                has_diag = true;
+            } else if !(b[1] == 0.0 && b[2] == 0.0) {
+                return false;
+            }
+        }
+        if !has_diag {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts and `C18`-validates the strict lower/upper compact pattern of `bsr`.
+#[cfg(feature = "cuda")]
+fn try_extract_compact_pattern(
+    bsr: &Bsr2x2MatrixF64,
+) -> Option<(Vec<i32>, Vec<i32>, Vec<i32>, usize)> {
+    let nc = atome_kernel::cast::u32_to_usize(bsr.n_cells);
+    if bsr.indptr.len() != nc + 1 || bsr.blocks.len() != bsr.indices.len() {
+        return None;
+    }
+    let n_off_est = bsr.indices.len().saturating_sub(nc);
+    let mut off_ptr_u = Vec::with_capacity(nc + 1);
+    let mut lower_end_u = Vec::with_capacity(nc);
+    let mut off_cols_u = Vec::with_capacity(n_off_est);
+    off_ptr_u.push(0_u32);
+    for r in 0..nc {
+        let s = atome_kernel::cast::u32_to_usize(bsr.indptr[r]);
+        let e = atome_kernel::cast::u32_to_usize(bsr.indptr[r + 1]);
+        let mut has_diag = false;
+        let mut lower = u32::try_from(off_cols_u.len()).ok()?;
+        for (&c, b) in bsr.indices[s..e].iter().zip(bsr.blocks[s..e].iter()) {
+            let cu = atome_kernel::cast::u32_to_usize(c);
+            if cu == r {
+                has_diag = true;
+                lower = u32::try_from(off_cols_u.len()).ok()?;
+                continue;
+            }
+            if !(b[1] == 0.0 && b[2] == 0.0) {
+                return None;
+            }
+            if cu < r {
+                lower = u32::try_from(off_cols_u.len() + 1).ok()?;
+            }
+            off_cols_u.push(c);
+        }
+        if !has_diag {
+            return None;
+        }
+        lower_end_u.push(lower);
+        off_ptr_u.push(u32::try_from(off_cols_u.len()).ok()?);
+    }
+    if !atome_kernel::split::validate_strict_split(
+        nc,
+        &off_ptr_u,
+        &off_cols_u,
+        &lower_end_u,
+    ) {
+        return None;
+    }
+    let n_off = off_cols_u.len();
+    if n_off == 0 {
+        return None;
+    }
+    let _ = atome_kernel::launch::i32_count(n_off)?;
+    let _ = atome_kernel::launch::checked_extent2(nc, 4)
+        .and_then(|d| d.checked_add(atome_kernel::launch::checked_extent2(n_off, 2)?))?;
+    let off_ptr = convert_u32_to_i32_vec(&off_ptr_u, "compact off_ptr").ok()?;
+    let lower_end = convert_u32_to_i32_vec(&lower_end_u, "compact lower_end").ok()?;
+    let off_cols = convert_u32_to_i32_vec(&off_cols_u, "compact off_cols").ok()?;
+    Some((off_ptr, lower_end, off_cols, n_off))
+}
+
+/// Packs `bsr` into `[diag: 4*nc | off_vals: 2*n_off]` inside `out`, returning `false` if any
+/// off-diagonal block couples moments or dimensions disagree.
+#[cfg(feature = "cuda")]
+fn pack_compact_vals_into(
+    bsr: &Bsr2x2MatrixF64,
+    n_off: usize,
+    out: &mut Vec<f64>,
+) -> bool {
+    let nc = atome_kernel::cast::u32_to_usize(bsr.n_cells);
+    let diag_len = nc.saturating_mul(4);
+    let total = diag_len.saturating_add(n_off.saturating_mul(2));
+    out.clear();
+    out.reserve(total);
+    out.resize(diag_len, 0.0);
+    for r in 0..nc {
+        let s = atome_kernel::cast::u32_to_usize(bsr.indptr[r]);
+        let e = atome_kernel::cast::u32_to_usize(bsr.indptr[r + 1]);
+        let mut has_diag = false;
+        for (&c, b) in bsr.indices[s..e].iter().zip(bsr.blocks[s..e].iter()) {
+            let cu = atome_kernel::cast::u32_to_usize(c);
+            if cu == r {
+                let d0 = r * 4;
+                out[d0..d0 + 4].copy_from_slice(b);
+                has_diag = true;
+            } else {
+                if !(b[1] == 0.0 && b[2] == 0.0) {
+                    return false;
+                }
+                out.push(b[0]);
+                out.push(b[3]);
+            }
+        }
+        if !has_diag {
+            return false;
+        }
+    }
+    out.len() == total
+}
+
+/// Extracts and uploads compact `SP3` pattern arrays for a single BSR matrix if eligible.
+#[cfg(feature = "cuda")]
+fn try_upload_compact_single(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    bsr: &Bsr2x2MatrixF64,
+) -> Result<Option<(CompactPattern, Vec<f64>)>, CudaError> {
+    let Some((off_ptr, lower_end, off_cols, n_off)) = try_extract_compact_pattern(bsr)
+    else {
+        return Ok(None);
+    };
+    let mut packed = Vec::new();
+    if !pack_compact_vals_into(bsr, n_off, &mut packed) {
+        return Ok(None);
+    }
+    let d_off_ptr = stream
+        .clone_htod(&off_ptr)
+        .map_err(|e| CudaError::Device(format!("compact off_ptr: {e:?}")))?;
+    let d_lower_end = stream
+        .clone_htod(&lower_end)
+        .map_err(|e| CudaError::Device(format!("compact lower_end: {e:?}")))?;
+    let d_off_cols = stream
+        .clone_htod(&off_cols)
+        .map_err(|e| CudaError::Device(format!("compact off_cols: {e:?}")))?;
+    Ok(Some((
+        CompactPattern {
+            n_off,
+            d_off_ptr,
+            d_lower_end,
+            d_off_cols,
+        },
+        packed,
+    )))
+}
+
+/// Uploads multi-group BSR (or compact `SP3`) block values and extracts `f32`/`f64` diagonal
+/// inverses either fully resident or in single-group streaming mode.
 #[cfg(feature = "cuda")]
 fn upload_multigroup_bsr_storage(
     lib: &crate::kernels::GpuKernelLibrary,
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     group_bsrs: &[&Bsr2x2MatrixF64],
     n_cells: usize,
-    d_rp: &cudarc::driver::CudaSlice<i32>,
-    d_ci: &cudarc::driver::CudaSlice<i32>,
+    (d_rp, d_ci): (
+        &cudarc::driver::CudaSlice<i32>,
+        &cudarc::driver::CudaSlice<i32>,
+    ),
+    compact_n_off: Option<usize>,
     precond: PrecondPrecision,
 ) -> Result<(CachedBsrStorage, usize), CudaError> {
     let ng = group_bsrs.len();
     let nnz_blocks = group_bsrs[0].blocks.len();
-    let resident_all = bsr_fits_all_groups_resident_with_precond(
-        ng,
-        n_cells,
-        nnz_blocks,
-        precond,
-        MAX_RESIDENT_BSR_BYTES,
-    );
+    let per_group_vals_bytes = match compact_n_off {
+        Some(n_off) => n_cells
+            .saturating_mul(4)
+            .saturating_add(n_off.saturating_mul(2))
+            .saturating_mul(8),
+        None => nnz_blocks.saturating_mul(4 * 8),
+    };
+    let per_group = per_group_vals_bytes
+        .saturating_add(n_cells.saturating_mul(precond.bytes_per_cell()));
+    let resident_all = ng.saturating_mul(per_group) <= MAX_RESIDENT_BSR_BYTES;
+    let pack_group = |bsr: &Bsr2x2MatrixF64| -> Result<Vec<f64>, CudaError> {
+        if let Some(n_off) = compact_n_off {
+            let mut v = Vec::new();
+            if !pack_compact_vals_into(bsr, n_off, &mut v) {
+                return Err(CudaError::InvalidInput(
+                    "compact SP3 BSR pack failed".to_owned(),
+                ));
+            }
+            Ok(v)
+        } else {
+            Ok(bsr.blocks.as_flattened().to_vec())
+        }
+    };
     let mut upload_bytes = 0_usize;
     if !resident_all {
-        let flat0 = group_bsrs[0].blocks.as_flattened();
+        let host_vals: Vec<Vec<f64>> = group_bsrs
+            .iter()
+            .map(|b| pack_group(b))
+            .collect::<Result<Vec<_>, _>>()?;
         let d_vals = stream
-            .clone_htod(flat0)
+            .clone_htod(&host_vals[0])
             .map_err(|e| CudaError::Device(format!("stream bsr vals: {e:?}")))?;
         let d_inv = match precond {
             PrecondPrecision::F32 => {
                 let mut dinv = stream
                     .alloc_zeros::<f32>(n_cells * 4)
                     .map_err(|e| CudaError::Device(format!("stream inv f32: {e:?}")))?;
-                launch_extract_diag_inv_f32(
-                    lib, stream, n_cells, d_rp, d_ci, &d_vals, &mut dinv,
-                )?;
+                if compact_n_off.is_some() {
+                    launch_compact_extract_diag_inv_f32(
+                        lib, stream, n_cells, &d_vals, &mut dinv,
+                    )?;
+                } else {
+                    launch_extract_diag_inv_f32(
+                        lib, stream, n_cells, d_rp, d_ci, &d_vals, &mut dinv,
+                    )?;
+                }
                 DevDiagInvSingle::F32(dinv)
             }
             PrecondPrecision::F64 => {
                 let mut dinv = stream
                     .alloc_zeros::<f64>(n_cells * 4)
                     .map_err(|e| CudaError::Device(format!("stream inv f64: {e:?}")))?;
-                launch_extract_diag_inv_f64(
-                    lib, stream, n_cells, d_rp, d_ci, &d_vals, &mut dinv,
-                )?;
+                if compact_n_off.is_some() {
+                    launch_compact_extract_diag_inv_f64(
+                        lib, stream, n_cells, &d_vals, &mut dinv,
+                    )?;
+                } else {
+                    launch_extract_diag_inv_f64(
+                        lib, stream, n_cells, d_rp, d_ci, &d_vals, &mut dinv,
+                    )?;
+                }
                 DevDiagInvSingle::F64(dinv)
             }
         };
-        upload_bytes = upload_bytes.saturating_add(flat0.len() * 8);
-        let host_vals = group_bsrs
-            .iter()
-            .map(|b| b.blocks.as_flattened().to_vec())
-            .collect();
+        upload_bytes = upload_bytes.saturating_add(host_vals[0].len() * 8);
         return Ok((
             CachedBsrStorage::StreamingSingleGroup {
                 d_vals,
@@ -877,42 +1237,73 @@ fn upload_multigroup_bsr_storage(
         ));
     }
     let mut d_vals = Vec::with_capacity(ng);
+    let mut packed_buf = Vec::new();
     let d_inv = match precond {
         PrecondPrecision::F32 => {
             let mut invs = Vec::with_capacity(ng);
             for bsr in group_bsrs {
-                let flat_vals = bsr.blocks.as_flattened();
+                let vals_slice: &[f64] = if let Some(n_off) = compact_n_off {
+                    if !pack_compact_vals_into(bsr, n_off, &mut packed_buf) {
+                        return Err(CudaError::InvalidInput(
+                            "compact SP3 BSR pack failed".to_owned(),
+                        ));
+                    }
+                    packed_buf.as_slice()
+                } else {
+                    bsr.blocks.as_flattened()
+                };
                 let dv = stream
-                    .clone_htod(flat_vals)
+                    .clone_htod(vals_slice)
                     .map_err(|e| CudaError::Device(format!("mg bsr vals: {e:?}")))?;
                 let mut dinv = stream
                     .alloc_zeros::<f32>(n_cells * 4)
                     .map_err(|e| CudaError::Device(format!("mg bsr inv f32: {e:?}")))?;
-                launch_extract_diag_inv_f32(
-                    lib, stream, n_cells, d_rp, d_ci, &dv, &mut dinv,
-                )?;
+                if compact_n_off.is_some() {
+                    launch_compact_extract_diag_inv_f32(
+                        lib, stream, n_cells, &dv, &mut dinv,
+                    )?;
+                } else {
+                    launch_extract_diag_inv_f32(
+                        lib, stream, n_cells, d_rp, d_ci, &dv, &mut dinv,
+                    )?;
+                }
                 d_vals.push(dv);
                 invs.push(dinv);
-                upload_bytes = upload_bytes.saturating_add(flat_vals.len() * 8);
+                upload_bytes = upload_bytes.saturating_add(vals_slice.len() * 8);
             }
             DevDiagInvAll::F32(invs)
         }
         PrecondPrecision::F64 => {
             let mut invs = Vec::with_capacity(ng);
             for bsr in group_bsrs {
-                let flat_vals = bsr.blocks.as_flattened();
+                let vals_slice: &[f64] = if let Some(n_off) = compact_n_off {
+                    if !pack_compact_vals_into(bsr, n_off, &mut packed_buf) {
+                        return Err(CudaError::InvalidInput(
+                            "compact SP3 BSR pack failed".to_owned(),
+                        ));
+                    }
+                    packed_buf.as_slice()
+                } else {
+                    bsr.blocks.as_flattened()
+                };
                 let dv = stream
-                    .clone_htod(flat_vals)
+                    .clone_htod(vals_slice)
                     .map_err(|e| CudaError::Device(format!("mg bsr vals: {e:?}")))?;
                 let mut dinv = stream
                     .alloc_zeros::<f64>(n_cells * 4)
                     .map_err(|e| CudaError::Device(format!("mg bsr inv f64: {e:?}")))?;
-                launch_extract_diag_inv_f64(
-                    lib, stream, n_cells, d_rp, d_ci, &dv, &mut dinv,
-                )?;
+                if compact_n_off.is_some() {
+                    launch_compact_extract_diag_inv_f64(
+                        lib, stream, n_cells, &dv, &mut dinv,
+                    )?;
+                } else {
+                    launch_extract_diag_inv_f64(
+                        lib, stream, n_cells, d_rp, d_ci, &dv, &mut dinv,
+                    )?;
+                }
                 d_vals.push(dv);
                 invs.push(dinv);
-                upload_bytes = upload_bytes.saturating_add(flat_vals.len() * 8);
+                upload_bytes = upload_bytes.saturating_add(vals_slice.len() * 8);
             }
             DevDiagInvAll::F64(invs)
         }
@@ -921,6 +1312,54 @@ fn upload_multigroup_bsr_storage(
         CachedBsrStorage::AllGroupsResident { d_vals, d_inv },
         upload_bytes,
     ))
+}
+
+/// Launches the device kernel extracting narrowed FP32 `2x2` diagonal-block inverses from compact
+/// `SP3` diagonal blocks in `O(1)` per cell.
+#[cfg(feature = "cuda")]
+fn launch_compact_extract_diag_inv_f32(
+    lib: &crate::kernels::GpuKernelLibrary,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    n_cells: usize,
+    d_compact_vals: &cudarc::driver::CudaSlice<f64>,
+    d_inv_f32: &mut cudarc::driver::CudaSlice<f32>,
+) -> Result<(), CudaError> {
+    let nc_i = i32::try_from(n_cells).map_err(|_| {
+        CudaError::InvalidInput("compact_extract_diag n_cells overflow".to_owned())
+    })?;
+    crate::launch::CheckedLaunch::new(
+        stream,
+        &lib.sp3_compact_extract_diag_inv_f32,
+        "sp3_compact_extract_diag_inv_f32",
+    )?
+    .int(&nc_i)
+    .src_f64(d_compact_vals, n_cells * 4)
+    .dst_f32(d_inv_f32, n_cells * 4)
+    .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
+}
+
+/// Launches the device kernel extracting FP64 `2x2` diagonal-block inverses from compact `SP3`
+/// diagonal blocks in `O(1)` per cell.
+#[cfg(feature = "cuda")]
+fn launch_compact_extract_diag_inv_f64(
+    lib: &crate::kernels::GpuKernelLibrary,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    n_cells: usize,
+    d_compact_vals: &cudarc::driver::CudaSlice<f64>,
+    d_inv_f64: &mut cudarc::driver::CudaSlice<f64>,
+) -> Result<(), CudaError> {
+    let nc_i = i32::try_from(n_cells).map_err(|_| {
+        CudaError::InvalidInput("compact_extract_diag_f64 n_cells overflow".to_owned())
+    })?;
+    crate::launch::CheckedLaunch::new(
+        stream,
+        &lib.sp3_compact_extract_diag_inv_f64,
+        "sp3_compact_extract_diag_inv_f64",
+    )?
+    .int(&nc_i)
+    .src_f64(d_compact_vals, n_cells * 4)
+    .dst_f64(d_inv_f64, n_cells * 4)
+    .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
 }
 
 /// Launches the device kernel extracting narrowed FP32 `2x2` diagonal-block inverses from BSR

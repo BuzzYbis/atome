@@ -1426,7 +1426,8 @@ struct Deplete3dSolveCache {
 // - functions section                                                                - //
 #[allow(
     clippy::too_many_arguments,
-    reason = "solves one coupled 3D 33G neutronics + 919-SA TH state for depletion predictor or corrector"
+    clippy::too_many_lines,
+    reason = "solves one coupled 3D 33G neutronics + 919-SA TH state for depletion predictor or corrector with adaptive Eisenstat-Walker tolerances"
 )]
 fn solve_deplete_3d_coupled_state(
     opts: &Deplete3dOpts,
@@ -1448,7 +1449,7 @@ fn solve_deplete_3d_coupled_state(
     let mut xs_s = 0.0_f64;
     let mut neut_s = 0.0_f64;
     let mut th_s = 0.0_f64;
-    let tol = if opts.fast {
+    let final_tol = if opts.fast {
         EigenTol {
             k_tol: 1.0e-5,
             flux_tol: 1.0e-4,
@@ -1465,24 +1466,53 @@ fn solve_deplete_3d_coupled_state(
             inner_floor: 1.0e-7,
         }
     };
+    let final_dhat_tol = if opts.fast {
+        TrigonalNemConfig::default().d_hat_tol
+    } else {
+        opts.tol.d_hat_tol()
+    };
     let eigen_cfg = EigenConfig {
         max_outer: 120,
         ..EigenConfig::default()
     };
     let cmfd_cfg = CmfdConfig::default();
-    let nem_solver = TrigonalNemSolver::new(TrigonalNemConfig {
-        d_hat_tol: if opts.fast {
-            TrigonalNemConfig::default().d_hat_tol
-        } else {
-            opts.tol.d_hat_tol()
-        },
-        ..TrigonalNemConfig::default()
-    });
 
     let mut keff = 1.0_f64;
     let mut phi_norm = FluxVec(Vec::new());
+    let mut last_dt_eff = f64::INFINITY;
+    let max_iters = max_coupler_iters.max(1);
 
-    for iter in 0..max_coupler_iters.max(1) {
+    for iter in 0..max_iters {
+        // Eisenstat-Walker-style loose inner coupling tolerances on early Picard trials;
+        // the final accepted state is always solved strictly at `(final_tol, final_dhat_tol)`.
+        let use_final_tol = iter + 1 == max_iters || (iter > 0 && last_dt_eff < 2.0);
+        let scale = if use_final_tol {
+            1.0
+        } else if iter == 0 {
+            100.0
+        } else {
+            (last_dt_eff * 1.0e-5).clamp(1.0, 100.0)
+        };
+        let iter_tol = if use_final_tol {
+            final_tol
+        } else {
+            EigenTol {
+                k_tol: (final_tol.k_tol * scale).min(1.0e-4),
+                flux_tol: (final_tol.flux_tol * scale).min(1.0e-3),
+                fiss_tol: (final_tol.fiss_tol * scale).min(1.0e-4),
+                inner_floor: (final_tol.inner_floor * scale).min(1.0e-5),
+            }
+        };
+        let iter_dhat_tol = if use_final_tol {
+            final_dhat_tol
+        } else {
+            (final_dhat_tol * scale).min(1.0e-4)
+        };
+        let nem_solver = TrigonalNemSolver::new(TrigonalNemConfig {
+            d_hat_tol: iter_dhat_tol,
+            ..TrigonalNemConfig::default()
+        });
+
         let t0 = Instant::now();
         let xs = pack_depleted_macro_xs(
             bundle,
@@ -1510,7 +1540,7 @@ fn solve_deplete_3d_coupled_state(
                 .map_err(|e| format!("deplete3d assemble: {e:?}"))?;
                 let guess = cache.fvm_warm.as_ref().map(|(f, k)| (f, *k));
                 let sol = backend.solve_eigen_cmfd(
-                    mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &tol, guess,
+                    mesh, &xs, &op, &eigen_cfg, &cmfd_cfg, &iter_tol, guess,
                 )?;
                 cache.fvm_warm = Some((sol.solution.flux.clone(), sol.solution.keff));
                 (sol.solution.keff, sol.solution.flux)
@@ -1520,7 +1550,7 @@ fn solve_deplete_3d_coupled_state(
                     .solve_eigenvalue_warm(
                         mesh,
                         &xs,
-                        &tol,
+                        &iter_tol,
                         cache.nem_setup.as_ref(),
                         cache.nem_warm.as_ref(),
                         None,
@@ -1552,8 +1582,9 @@ fn solve_deplete_3d_coupled_state(
         th_s += t2.elapsed().as_secs_f64();
 
         let dt_eff = max_teff_diff_k(&th_next, &cache.th_cur);
+        last_dt_eff = dt_eff;
         cache.th_cur = th_next;
-        if dt_eff < 0.5 && (iter > 0 || max_coupler_iters <= 2) {
+        if dt_eff < 0.5 && use_final_tol {
             break;
         }
     }
@@ -2041,6 +2072,9 @@ fn blend_one_cell_xs(a: &MacroXsField, b: &MacroXsField, eta: f64) -> MacroXsFie
     .unwrap_or_else(|_| MacroXsField::with_capacity(0, 0, ng, a.delayed_groups))
 }
 
+/// Cache key `(reg, t_eff_bits, t_na_bits, rho_na_bits, fuel_exp_bits)` for transient XS.
+type TransientXsCacheKey = (usize, u64, u64, u64, u64);
+
 // - structures section                                                               - //
 /// Live 3D 33-group Superphénix cross-section provider with smooth partial-rod blending,
 /// Doppler & sodium-density feedback, and 3D thermal-expansion dilution.
@@ -2056,6 +2090,7 @@ struct Spx3dTransientXs<'a> {
     cph: usize,
     xs_ns: AtomicU64,
     xs_calls: AtomicU64,
+    xs_cache: std::sync::Mutex<HashMap<TransientXsCacheKey, MacroXsField>>,
 }
 
 impl Spx3dTransientXs<'_> {
@@ -2185,9 +2220,35 @@ impl CrossSectionProvider for Spx3dTransientXs<'_> {
             }
         }
 
-        let state_xs_res: Vec<Result<MacroXsField, String>> = pure_states
+        let exp_key = fuel_exp_factor.to_bits();
+        let cache_guard = self
+            .xs_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut missing_idx: Vec<usize> = Vec::new();
+        let mut state_xs_opts: Vec<Option<MacroXsField>> =
+            Vec::with_capacity(pure_states.len());
+        for (idx, &(reg, th_st)) in pure_states.iter().enumerate() {
+            let ck = (
+                reg,
+                th_st.0.to_bits(),
+                th_st.1.to_bits(),
+                th_st.2.to_bits(),
+                exp_key,
+            );
+            if let Some(hit) = cache_guard.get(&ck) {
+                state_xs_opts.push(Some(hit.clone()));
+            } else {
+                state_xs_opts.push(None);
+                missing_idx.push(idx);
+            }
+        }
+        drop(cache_guard);
+
+        let computed: Vec<Result<MacroXsField, String>> = missing_idx
             .par_iter()
-            .map(|&(reg, th_st)| {
+            .map(|&idx| {
+                let (reg, th_st) = pure_states[idx];
                 eval_spx_column_xs_general(
                     self.bundle,
                     &self.provider,
@@ -2199,9 +2260,33 @@ impl CrossSectionProvider for Spx3dTransientXs<'_> {
                 )
             })
             .collect();
+        let mut cache_guard = self
+            .xs_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&idx, r) in missing_idx.iter().zip(computed) {
+            let val = r.map_err(SolverErr::InvalidInput)?;
+            if cache_guard.len() < 65_536 {
+                let (reg, th_st) = pure_states[idx];
+                cache_guard.insert(
+                    (
+                        reg,
+                        th_st.0.to_bits(),
+                        th_st.1.to_bits(),
+                        th_st.2.to_bits(),
+                        exp_key,
+                    ),
+                    val.clone(),
+                );
+            }
+            state_xs_opts[idx] = Some(val);
+        }
+        drop(cache_guard);
         let mut state_xs = Vec::with_capacity(pure_states.len());
-        for r in state_xs_res {
-            state_xs.push(r.map_err(SolverErr::InvalidInput)?);
+        for opt in state_xs_opts {
+            state_xs.push(
+                opt.ok_or_else(|| SolverErr::InvalidInput("missing XS entry".into()))?,
+            );
         }
 
         let _ = (ng, idel);
@@ -2688,9 +2773,7 @@ pub(crate) fn run_transient_3d_bench(
 
     let xs_prov = Spx3dTransientXs {
         bundle: &bundle,
-        provider: BondarenkoXsProvider::new(&bundle)
-            .without_sigma0_cache()
-            .with_0d_fission_spectrum(),
+        provider: BondarenkoXsProvider::new(&bundle).with_0d_fission_spectrum(),
         map,
         ax_kinds,
         lut,
@@ -2700,6 +2783,7 @@ pub(crate) fn run_transient_3d_bench(
         cph,
         xs_ns: AtomicU64::new(0),
         xs_calls: AtomicU64::new(0),
+        xs_cache: std::sync::Mutex::new(HashMap::new()),
     };
 
     // Initial HFP critical operating state (30% SCP bank insertion, SAC ARO).

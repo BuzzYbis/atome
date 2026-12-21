@@ -1057,3 +1057,474 @@ extern "C" __global__ __launch_bounds__(256) void coarse_bicgstab_1block_f64(
         status_out[1] = s_state[1];
     }
 }
+
+// ---- Fused multi-block device-scalar BiCGSTAB (Track G2, n > 4,096) -------------------------------
+// 5 launches/iter, 0 host syncs/iter (1 tiny status read per batch on the host), --fmad=false.
+// Scalar layout:
+//   [0]=rho, [1]=alpha, [2]=omega, [3]=abs_tol, [4]=breakdown,
+//   [5]=state (0=run, 1=converged, 2=failed), [6]=iters, [7]=b_norm,
+//   [8]=early_s (1.0 when ||s|| <= abs_tol), [9]=beta.
+
+static constexpr int CS_RHO = 0;
+static constexpr int CS_ALPHA = 1;
+static constexpr int CS_OMEGA = 2;
+static constexpr int CS_ABS_TOL = 3;
+static constexpr int CS_BREAKDOWN = 4;
+static constexpr int CS_STATE = 5;
+static constexpr int CS_ITERS = 6;
+static constexpr int CS_BNORM = 7;
+static constexpr int CS_EARLY_S = 8;
+static constexpr int CS_BETA = 9;
+
+// Deterministic last-block (a.a, a.b, b.b) reduction: writes this block's partials, elects the
+// last arriving block via atomicAdd(ticket, 1), and reduces all block partials in ascending block
+// order (matching `HostCoarseLinAlg::dot3` bit for bit). Leaves `*ticket == 0` when tid == 0 of
+// the last block finishes via `coarse_ticket_reset`.
+__device__ __forceinline__ int coarse_dot3_last_block(
+    double local0,
+    double local1,
+    double local2,
+    double* s_a,
+    double* s_b,
+    double* s_c,
+    double* __restrict__ part,
+    int* __restrict__ ticket,
+    int& s_last,
+    double& out0,
+    double& out1,
+    double& out2) {
+    int tid = static_cast<int>(threadIdx.x);
+    double r0 = 0.0;
+    double r1 = 0.0;
+    double r2 = 0.0;
+    cmfd_block_reduce_sum3_256(local0, local1, local2, s_a, s_b, s_c, r0, r1, r2);
+    if (tid == 0) {
+        long long o = 3 * static_cast<long long>(blockIdx.x);
+        part[o] = r0;
+        part[o + 1] = r1;
+        part[o + 2] = r2;
+        __threadfence();
+        s_last = (atomicAdd(ticket, 1) == static_cast<int>(gridDim.x) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last == 0) {
+        return 0;
+    }
+    __threadfence();
+    int n_blocks = static_cast<int>(gridDim.x);
+    double sum0 = 0.0;
+    double sum1 = 0.0;
+    double sum2 = 0.0;
+    // Ascending block order on tid == 0 reproduces `HostCoarseLinAlg::dot3` bit for bit.
+    if (tid == 0) {
+        for (int blk = 0; blk < n_blocks; ++blk) {
+            long long o = 3 * static_cast<long long>(blk);
+            sum0 += __ldcg(part + o);
+            sum1 += __ldcg(part + o + 1);
+            sum2 += __ldcg(part + o + 2);
+        }
+        out0 = sum0;
+        out1 = sum1;
+        out2 = sum2;
+    }
+    return 1;
+}
+
+/*@
+  context_everywhere n >= 0 && blockDim.x == 256;
+  context \pointer(b_vec, n, read) && \pointer(v, n, read)
+       && \pointer(phi_t, n, write) && \pointer(r, n, write)
+       && \pointer(r0, n, write) && \pointer(p, n, write)
+       && \pointer(scalars, 10, write) && \pointer(part, 3 * gridDim.x, write)
+       && \pointer(ticket, 1, write);
+  ensures initializes r = b - v, r0 = p = r, and device BiCGSTAB scalars;
+@*/
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_init_r_f64(
+    int n,
+    double tol,
+    const double* __restrict__ b_vec,
+    const double* __restrict__ v,
+    double* __restrict__ phi_t,
+    double* __restrict__ r,
+    double* __restrict__ r0,
+    double* __restrict__ p,
+    double* __restrict__ scalars,
+    double* __restrict__ part,
+    int* __restrict__ ticket) {
+    __shared__ double s_a[256];
+    __shared__ double s_b[256];
+    __shared__ double s_c[256];
+    __shared__ int s_last;
+    __shared__ int s_zero_b;
+    int tid = static_cast<int>(threadIdx.x);
+    long long stride = static_cast<long long>(gridDim.x) * CMFD_BLOCK;
+    double bb = 0.0;
+    double br = 0.0;
+    double rr = 0.0;
+    for (long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + tid; i < n; i += stride) {
+        double bi = b_vec[i];
+        double ri = 1.0 * bi + (-1.0) * v[i];
+        r[i] = ri;
+        r0[i] = 1.0 * ri;
+        p[i] = 1.0 * ri;
+        bb += bi * bi;
+        br += bi * ri;
+        rr += ri * ri;
+    }
+    double sum_bb = 0.0;
+    double sum_br = 0.0;
+    double sum_rr = 0.0;
+    if (coarse_dot3_last_block(
+            bb, br, rr, s_a, s_b, s_c, part, ticket, s_last, sum_bb, sum_br, sum_rr)
+        == 0) {
+        return;
+    }
+    double b_norm = 0.0;
+    int zero_b = 0;
+    if (tid == 0) {
+        b_norm = sqrt(sum_bb);
+        scalars[CS_BNORM] = b_norm;
+        scalars[CS_ALPHA] = 0.0;
+        scalars[CS_OMEGA] = 0.0;
+        scalars[CS_BETA] = 0.0;
+        scalars[CS_EARLY_S] = 0.0;
+        scalars[CS_ITERS] = 0.0;
+        if (!isfinite(b_norm)) {
+            scalars[CS_STATE] = 2.0;
+            scalars[CS_RHO] = 0.0;
+            scalars[CS_ABS_TOL] = 0.0;
+            scalars[CS_BREAKDOWN] = 0.0;
+        } else if (b_norm == 0.0) {
+            zero_b = 1;
+            scalars[CS_STATE] = 1.0;
+            scalars[CS_RHO] = 0.0;
+            scalars[CS_ABS_TOL] = 0.0;
+            scalars[CS_BREAKDOWN] = 0.0;
+        } else {
+            double abs_tol = tol * b_norm;
+            double b2 = b_norm * b_norm;
+            double breakdown = 1.0e-30 * ((b2 > 1.0e-300) ? b2 : 1.0e-300);
+            scalars[CS_ABS_TOL] = abs_tol;
+            scalars[CS_BREAKDOWN] = breakdown;
+            scalars[CS_RHO] = sum_rr;
+            if (sqrt(sum_rr) <= abs_tol) {
+                scalars[CS_STATE] = 1.0;
+            } else if (fabs(sum_rr) <= breakdown || !isfinite(sum_rr)) {
+                scalars[CS_STATE] = 2.0;
+            } else {
+                scalars[CS_STATE] = 0.0;
+            }
+        }
+    }
+    if (tid == 0) {
+        s_zero_b = zero_b;
+    }
+    __syncthreads();
+    if (s_zero_b != 0) {
+        for (int i = tid; i < n; i += CMFD_BLOCK) {
+            phi_t[i] = 0.0 * b_vec[i];
+        }
+    }
+    if (tid == 0) {
+        *ticket = 0;
+    }
+}
+
+/*@
+  context_everywhere n >= 0;
+  context \pointer(diag, n, read) && \pointer(diag_f, n, read)
+       && \pointer(r, n, read) && \pointer(v, n, read)
+       && \pointer(scalars, 10, read)
+       && \pointer(p, n, write) && \pointer(y, n, write);
+  ensures updates p (when iter > 0) and computes Jacobi preconditioned y = M_J^{-1} p;
+@*/
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_p_y_f64(
+    int n,
+    double inv_ks,
+    const double* __restrict__ diag,
+    const double* __restrict__ diag_f,
+    const double* __restrict__ r,
+    const double* __restrict__ v,
+    const double* __restrict__ scalars,
+    double* __restrict__ p,
+    double* __restrict__ y) {
+    if (scalars[CS_STATE] != 0.0) {
+        return;
+    }
+    long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + threadIdx.x;
+    long long stride = static_cast<long long>(gridDim.x) * CMFD_BLOCK;
+    int do_p = (scalars[CS_ITERS] > 0.0) ? 1 : 0;
+    double beta = scalars[CS_BETA];
+    double omega = scalars[CS_OMEGA];
+    for (; i < n; i += stride) {
+        double pi = p[i];
+        if (do_p != 0) {
+            pi = r[i] + beta * (pi - omega * v[i]);
+            p[i] = pi;
+        }
+        double dd = diag[i] - inv_ks * diag_f[i];
+        y[i] = (dd != 0.0 && isfinite(dd)) ? pi / dd : pi;
+    }
+}
+
+/*@
+  context_everywhere n >= 0 && blockDim.x == 256;
+  context \pointer(indptr, n + 1, read) && \pointer(indices, nnz, read)
+       && \pointer(vals, nnz, read) && \pointer(diag_f, n, read)
+       && \pointer(y, n, read) && \pointer(r0, n, read)
+       && \pointer(v, n, write) && \pointer(scalars, 10, write)
+       && \pointer(part, 3 * gridDim.x, write) && \pointer(ticket, 1, write);
+  ensures computes v = (M - inv_ks F) y, reduces <v, r0>, and updates alpha or state;
+@*/
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_spmv_rv_f64(
+    int n,
+    double inv_ks,
+    const int* __restrict__ indptr,
+    const int* __restrict__ indices,
+    const double* __restrict__ vals,
+    const double* __restrict__ diag_f,
+    const double* __restrict__ y,
+    const double* __restrict__ r0,
+    double* __restrict__ v,
+    double* __restrict__ scalars,
+    double* __restrict__ part,
+    int* __restrict__ ticket) {
+    if (scalars[CS_STATE] != 0.0) {
+        return;
+    }
+    __shared__ double s_a[256];
+    __shared__ double s_b[256];
+    __shared__ double s_c[256];
+    __shared__ int s_last;
+    int tid = static_cast<int>(threadIdx.x);
+    long long stride = static_cast<long long>(gridDim.x) * CMFD_BLOCK;
+    double vv = 0.0;
+    double vr = 0.0;
+    double rr0 = 0.0;
+    for (long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + tid; i < n; i += stride) {
+        double acc = 0.0;
+        int p_end = indptr[i + 1];
+        for (int k = indptr[i]; k < p_end; ++k) {
+            acc += vals[k] * y[indices[k]];
+        }
+        double vi = acc - inv_ks * diag_f[i] * y[i];
+        v[i] = vi;
+        double r0i = r0[i];
+        vv += vi * vi;
+        vr += vi * r0i;
+        rr0 += r0i * r0i;
+    }
+    double sum_vv = 0.0;
+    double sum_vr = 0.0;
+    double sum_rr0 = 0.0;
+    if (coarse_dot3_last_block(
+            vv, vr, rr0, s_a, s_b, s_c, part, ticket, s_last, sum_vv, sum_vr, sum_rr0)
+        == 0) {
+        return;
+    }
+    if (tid == 0) {
+        double breakdown = scalars[CS_BREAKDOWN];
+        if (fabs(sum_vr) <= breakdown || !isfinite(sum_vr)) {
+            scalars[CS_STATE] = 2.0;
+        } else {
+            scalars[CS_ALPHA] = scalars[CS_RHO] / sum_vr;
+        }
+        *ticket = 0;
+    }
+}
+
+/*@
+  context_everywhere n >= 0;
+  context \pointer(diag, n, read) && \pointer(diag_f, n, read)
+       && \pointer(r, n, read) && \pointer(v, n, read)
+       && \pointer(scalars, 10, read)
+       && \pointer(s, n, write) && \pointer(z, n, write);
+  ensures computes s = r - alpha v and z = M_J^{-1} s;
+@*/
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_s_z_f64(
+    int n,
+    double inv_ks,
+    const double* __restrict__ diag,
+    const double* __restrict__ diag_f,
+    const double* __restrict__ r,
+    const double* __restrict__ v,
+    const double* __restrict__ scalars,
+    double* __restrict__ s,
+    double* __restrict__ z) {
+    if (scalars[CS_STATE] != 0.0) {
+        return;
+    }
+    double alpha = scalars[CS_ALPHA];
+    long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + threadIdx.x;
+    long long stride = static_cast<long long>(gridDim.x) * CMFD_BLOCK;
+    for (; i < n; i += stride) {
+        double si = 1.0 * r[i] + (-alpha) * v[i];
+        s[i] = si;
+        double dd = diag[i] - inv_ks * diag_f[i];
+        z[i] = (dd != 0.0 && isfinite(dd)) ? si / dd : si;
+    }
+}
+
+/*@
+  context_everywhere n >= 0 && blockDim.x == 256;
+  context \pointer(indptr, n + 1, read) && \pointer(indices, nnz, read)
+       && \pointer(vals, nnz, read) && \pointer(diag_f, n, read)
+       && \pointer(z, n, read) && \pointer(s, n, read)
+       && \pointer(t, n, write) && \pointer(scalars, 10, write)
+       && \pointer(part, 3 * gridDim.x, write) && \pointer(ticket, 1, write);
+  ensures computes t = (M - inv_ks F) z, reduces (t.t, t.s, s.s), and updates omega or early stop;
+@*/
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_spmv_ts_f64(
+    int n,
+    double inv_ks,
+    const int* __restrict__ indptr,
+    const int* __restrict__ indices,
+    const double* __restrict__ vals,
+    const double* __restrict__ diag_f,
+    const double* __restrict__ z,
+    const double* __restrict__ s,
+    double* __restrict__ t,
+    double* __restrict__ scalars,
+    double* __restrict__ part,
+    int* __restrict__ ticket) {
+    if (scalars[CS_STATE] != 0.0) {
+        return;
+    }
+    __shared__ double s_a[256];
+    __shared__ double s_b[256];
+    __shared__ double s_c[256];
+    __shared__ int s_last;
+    int tid = static_cast<int>(threadIdx.x);
+    long long stride = static_cast<long long>(gridDim.x) * CMFD_BLOCK;
+    double tt = 0.0;
+    double ts = 0.0;
+    double ss = 0.0;
+    for (long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + tid; i < n; i += stride) {
+        double acc = 0.0;
+        int p_end = indptr[i + 1];
+        for (int k = indptr[i]; k < p_end; ++k) {
+            acc += vals[k] * z[indices[k]];
+        }
+        double ti = acc - inv_ks * diag_f[i] * z[i];
+        t[i] = ti;
+        double si = s[i];
+        tt += ti * ti;
+        ts += ti * si;
+        ss += si * si;
+    }
+    double sum_tt = 0.0;
+    double sum_ts = 0.0;
+    double sum_ss = 0.0;
+    if (coarse_dot3_last_block(
+            tt, ts, ss, s_a, s_b, s_c, part, ticket, s_last, sum_tt, sum_ts, sum_ss)
+        == 0) {
+        return;
+    }
+    if (tid == 0) {
+        double abs_tol = scalars[CS_ABS_TOL];
+        double breakdown = scalars[CS_BREAKDOWN];
+        if (sqrt(sum_ss) <= abs_tol) {
+            scalars[CS_EARLY_S] = 1.0;
+        } else if (sum_tt <= breakdown || !isfinite(sum_tt)) {
+            scalars[CS_EARLY_S] = 0.0;
+            scalars[CS_STATE] = 2.0;
+            scalars[CS_ITERS] += 1.0;
+        } else {
+            scalars[CS_EARLY_S] = 0.0;
+            scalars[CS_OMEGA] = sum_ts / sum_tt;
+        }
+        *ticket = 0;
+    }
+}
+
+/*@
+  context_everywhere n >= 0 && blockDim.x == 256;
+  context \pointer(y, n, read) && \pointer(z, n, read)
+       && \pointer(s, n, read) && \pointer(t, n, read) && \pointer(r0, n, read)
+       && \pointer(phi_t, n, write) && \pointer(r, n, write)
+       && \pointer(scalars, 10, write) && \pointer(part, 3 * gridDim.x, write)
+       && \pointer(ticket, 1, write);
+  ensures updates phi_t and r, reduces (r.r, r.r0), and updates rho, beta, iters, and state;
+@*/
+extern "C" __global__ __launch_bounds__(256) void coarse_bicg_xr_rho_f64(
+    int n,
+    const double* __restrict__ y,
+    const double* __restrict__ z,
+    const double* __restrict__ s,
+    const double* __restrict__ t,
+    const double* __restrict__ r0,
+    double* __restrict__ phi_t,
+    double* __restrict__ r,
+    double* __restrict__ scalars,
+    double* __restrict__ part,
+    int* __restrict__ ticket) {
+    if (scalars[CS_STATE] != 0.0) {
+        return;
+    }
+    __shared__ double s_a[256];
+    __shared__ double s_b[256];
+    __shared__ double s_c[256];
+    __shared__ int s_last;
+    int tid = static_cast<int>(threadIdx.x);
+    long long stride = static_cast<long long>(gridDim.x) * CMFD_BLOCK;
+    double alpha = scalars[CS_ALPHA];
+    if (scalars[CS_EARLY_S] != 0.0) {
+        for (long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + tid; i < n; i += stride) {
+            phi_t[i] = phi_t[i] + alpha * y[i];
+        }
+        if (tid == 0) {
+            __threadfence();
+            s_last = (atomicAdd(ticket, 1) == static_cast<int>(gridDim.x) - 1) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_last != 0 && tid == 0) {
+            scalars[CS_EARLY_S] = 0.0;
+            scalars[CS_STATE] = 1.0;
+            scalars[CS_ITERS] += 1.0;
+            *ticket = 0;
+        }
+        return;
+    }
+    double omega = scalars[CS_OMEGA];
+    double rr = 0.0;
+    double r_r0 = 0.0;
+    double r0_r0 = 0.0;
+    for (long long i = static_cast<long long>(blockIdx.x) * CMFD_BLOCK + tid; i < n; i += stride) {
+        phi_t[i] = (phi_t[i] + alpha * y[i]) + omega * z[i];
+        double ri = s[i] - omega * t[i];
+        r[i] = ri;
+        double r0i = r0[i];
+        rr += ri * ri;
+        r_r0 += ri * r0i;
+        r0_r0 += r0i * r0i;
+    }
+    double sum_rr = 0.0;
+    double sum_r_r0 = 0.0;
+    double sum_r0_r0 = 0.0;
+    if (coarse_dot3_last_block(
+            rr, r_r0, r0_r0, s_a, s_b, s_c, part, ticket, s_last, sum_rr, sum_r_r0,
+            sum_r0_r0)
+        == 0) {
+        return;
+    }
+    if (tid == 0) {
+        double abs_tol = scalars[CS_ABS_TOL];
+        double breakdown = scalars[CS_BREAKDOWN];
+        double rho = scalars[CS_RHO];
+        double r_norm = sqrt(sum_rr);
+        scalars[CS_ITERS] += 1.0;
+        if (!isfinite(r_norm)) {
+            scalars[CS_STATE] = 2.0;
+        } else if (r_norm <= abs_tol) {
+            scalars[CS_STATE] = 1.0;
+        } else if (fabs(omega) <= 1.0e-30) {
+            scalars[CS_STATE] = 2.0;
+        } else if (fabs(sum_r_r0) <= breakdown || !isfinite(sum_r_r0)) {
+            scalars[CS_STATE] = 2.0;
+        } else {
+            scalars[CS_BETA] = (sum_r_r0 / rho) * (alpha / omega);
+            scalars[CS_RHO] = sum_r_r0;
+        }
+        *ticket = 0;
+    }
+}

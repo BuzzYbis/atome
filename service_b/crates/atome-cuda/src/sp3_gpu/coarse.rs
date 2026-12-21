@@ -28,8 +28,19 @@ const BLOCK: u32 = 256;
 ///
 /// Above this threshold, a single CUDA block starves all remaining SMs (e.g. 1/108 of an A100 on
 /// 36,760-node full-core `spx33g` coarse systems, causing a 7.3x slowdown: 1.853 s vs 0.255 s);
-/// larger coarse systems fall back to the multi-block `CoarseLinAlg` path that saturates the GPU.
+/// larger coarse systems dispatch the fused multi-block device-scalar `BiCGSTAB` kernels.
 const PERSISTENT_1BLOCK_MAX_NODES: usize = 4_096;
+/// Iterations launched per host status read in the fused multi-block coarse `BiCGSTAB` path.
+const MULTIBLOCK_BICG_BATCH_ITERS: usize = 8;
+
+/// Whether the fused multi-block device-scalar coarse `BiCGSTAB` path is enabled
+/// (`ATOME_GPU_COARSE_MULTIBLOCK=0` falls back to host-driven `CoarseLinAlg`).
+fn multiblock_coarse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ATOME_GPU_COARSE_MULTIBLOCK").map_or(true, |v| v.trim() != "0")
+    })
+}
 
 // - enumerations section                                                             - //
 
@@ -102,6 +113,10 @@ pub(crate) struct DeviceCoarseBuffers {
     part: CudaSlice<f64>,
     host_part: Vec<f64>,
     status: CudaSlice<i32>,
+    /// Device scalars `[rho, alpha, omega, abs_tol, breakdown, state, iters, b_norm, early_s, beta]`.
+    scalars: CudaSlice<f64>,
+    /// Single arrival ticket for multi-block `coarse_dot3_last_block`.
+    ticket: CudaSlice<i32>,
 }
 
 impl DeviceCoarseBuffers {
@@ -154,6 +169,8 @@ impl DeviceCoarseBuffers {
             part: f(3 * COARSE_REDUCE_MAX_BLOCKS, "partials")?,
             host_part: vec![0.0_f64; 3 * COARSE_REDUCE_MAX_BLOCKS],
             status: i(2, "bicgstab status")?,
+            scalars: f(10, "bicgstab scalars")?,
+            ticket: i(1, "bicgstab ticket")?,
         })
     }
 
@@ -182,6 +199,223 @@ impl DeviceCoarseLinAlg<'_> {
     /// Formats a disjoint-borrow failure when two coarse slots refer to the same buffer.
     fn alias(e: impl std::fmt::Debug) -> CudaError {
         CudaError::InvalidInput(format!("device coarse slots aliased: {e:?}"))
+    }
+
+    /// Fused multi-block device-scalar right-preconditioned Jacobi `BiCGSTAB` (Track G2):
+    /// `5` launches/iter, `0` syncs/iter, `1` tiny status read per batch of `8` iterations,
+    /// bit-exact with `HostCoarseLinAlg` under `--fmad=false`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "5-launch multi-block BiCGSTAB loop keeps disjoint slot borrows explicit without extra allocations"
+    )]
+    fn bicgstab_multiblock(
+        &mut self,
+        inv_ks: f64,
+        b_slot: CoarseSlot,
+        x0_slot: CoarseSlot,
+        tol: f64,
+        max_iter: usize,
+    ) -> Result<(bool, usize), atome_neutronics::NeutronicsError> {
+        use CoarseSlot::{P, PhiT, R, R0, S, T, V, Y, Z};
+        let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS).map_err(|_| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "reduction cap exceeds u32".into(),
+            )
+        })?;
+        let grid_red = reduce_launch_grid(self.b.n, cap).ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput("empty reduction cap".into())
+        })?;
+        // Setup: `phi_t = x0`, `v = A phi_t`, then `r = b - v`, `r0 = p = r`, scalars.
+        self.scale_copy(1.0, x0_slot, PhiT)?;
+        self.spmv(inv_ks, PhiT, V)?;
+        let b = &mut *self.b;
+        let (n, nnz) = (b.n, b.nnz);
+        self.stream
+            .memset_zeros(&mut b.ticket)
+            .map_err(|e| dev_err("bicgstab ticket reset", e))?;
+        {
+            let [bs, vs, phit, rs, r0s, ps] = b
+                .slots
+                .get_disjoint_mut([
+                    b_slot.index(),
+                    V.index(),
+                    PhiT.index(),
+                    R.index(),
+                    R0.index(),
+                    P.index(),
+                ])
+                .map_err(Self::alias)?;
+            CheckedLaunch::new(
+                self.stream,
+                &self.lib.coarse_bicg_init_r_f64,
+                "coarse_bicg_init_r_f64",
+            )?
+            .int(&b.n_i)
+            .real(&tol)
+            .src_f64(bs, n)
+            .src_f64(vs, n)
+            .dst_f64(phit, n)
+            .dst_f64(rs, n)
+            .dst_f64(r0s, n)
+            .dst_f64(ps, n)
+            .dst_f64(&mut b.scalars, 10)
+            .dst_f64(&mut b.part, 3 * usize::try_from(grid_red).unwrap_or(0))
+            .dst_i32(&mut b.ticket, 1)
+            .launch(grid_red, BLOCK)?;
+        }
+        let part_len = 3 * usize::try_from(grid_red).unwrap_or(0);
+        let mut h_scalars = [0.0_f64; 10];
+        let mut done = 0_usize;
+        let res = (|| -> Result<(bool, usize), CudaError> {
+            while done < max_iter {
+                let batch = (max_iter - done).min(MULTIBLOCK_BICG_BATCH_ITERS);
+                for _ in 0..batch {
+                    let [rs, vs, ps, ys] = b
+                        .slots
+                        .get_disjoint_mut([R.index(), V.index(), P.index(), Y.index()])
+                        .map_err(Self::alias)?;
+                    CheckedLaunch::new(
+                        self.stream,
+                        &self.lib.coarse_bicg_p_y_f64,
+                        "coarse_bicg_p_y_f64",
+                    )?
+                    .int(&b.n_i)
+                    .real(&inv_ks)
+                    .src_f64(&b.diag, n)
+                    .src_f64(&b.diag_f, n)
+                    .src_f64(rs, n)
+                    .src_f64(vs, n)
+                    .src_f64(&b.scalars, 10)
+                    .dst_f64(ps, n)
+                    .dst_f64(ys, n)
+                    .launch(grid_red, BLOCK)?;
+
+                    let [ys, r0s, vs] = b
+                        .slots
+                        .get_disjoint_mut([Y.index(), R0.index(), V.index()])
+                        .map_err(Self::alias)?;
+                    CheckedLaunch::new(
+                        self.stream,
+                        &self.lib.coarse_bicg_spmv_rv_f64,
+                        "coarse_bicg_spmv_rv_f64",
+                    )?
+                    .int(&b.n_i)
+                    .real(&inv_ks)
+                    .src_i32(&b.indptr, n + 1)
+                    .src_i32(&b.indices, nnz)
+                    .src_f64(&b.values, nnz)
+                    .src_f64(&b.diag_f, n)
+                    .src_f64(ys, n)
+                    .src_f64(r0s, n)
+                    .dst_f64(vs, n)
+                    .dst_f64(&mut b.scalars, 10)
+                    .dst_f64(&mut b.part, part_len)
+                    .dst_i32(&mut b.ticket, 1)
+                    .launch(grid_red, BLOCK)?;
+
+                    let [rs, vs, ss, zs] = b
+                        .slots
+                        .get_disjoint_mut([R.index(), V.index(), S.index(), Z.index()])
+                        .map_err(Self::alias)?;
+                    CheckedLaunch::new(
+                        self.stream,
+                        &self.lib.coarse_bicg_s_z_f64,
+                        "coarse_bicg_s_z_f64",
+                    )?
+                    .int(&b.n_i)
+                    .real(&inv_ks)
+                    .src_f64(&b.diag, n)
+                    .src_f64(&b.diag_f, n)
+                    .src_f64(rs, n)
+                    .src_f64(vs, n)
+                    .src_f64(&b.scalars, 10)
+                    .dst_f64(ss, n)
+                    .dst_f64(zs, n)
+                    .launch(grid_red, BLOCK)?;
+
+                    let [zs, ss, ts] = b
+                        .slots
+                        .get_disjoint_mut([Z.index(), S.index(), T.index()])
+                        .map_err(Self::alias)?;
+                    CheckedLaunch::new(
+                        self.stream,
+                        &self.lib.coarse_bicg_spmv_ts_f64,
+                        "coarse_bicg_spmv_ts_f64",
+                    )?
+                    .int(&b.n_i)
+                    .real(&inv_ks)
+                    .src_i32(&b.indptr, n + 1)
+                    .src_i32(&b.indices, nnz)
+                    .src_f64(&b.values, nnz)
+                    .src_f64(&b.diag_f, n)
+                    .src_f64(zs, n)
+                    .src_f64(ss, n)
+                    .dst_f64(ts, n)
+                    .dst_f64(&mut b.scalars, 10)
+                    .dst_f64(&mut b.part, part_len)
+                    .dst_i32(&mut b.ticket, 1)
+                    .launch(grid_red, BLOCK)?;
+
+                    let [ys, zs, ss, ts, r0s, phit, rs] = b
+                        .slots
+                        .get_disjoint_mut([
+                            Y.index(),
+                            Z.index(),
+                            S.index(),
+                            T.index(),
+                            R0.index(),
+                            PhiT.index(),
+                            R.index(),
+                        ])
+                        .map_err(Self::alias)?;
+                    CheckedLaunch::new(
+                        self.stream,
+                        &self.lib.coarse_bicg_xr_rho_f64,
+                        "coarse_bicg_xr_rho_f64",
+                    )?
+                    .int(&b.n_i)
+                    .src_f64(ys, n)
+                    .src_f64(zs, n)
+                    .src_f64(ss, n)
+                    .src_f64(ts, n)
+                    .src_f64(r0s, n)
+                    .dst_f64(phit, n)
+                    .dst_f64(rs, n)
+                    .dst_f64(&mut b.scalars, 10)
+                    .dst_f64(&mut b.part, part_len)
+                    .dst_i32(&mut b.ticket, 1)
+                    .launch(grid_red, BLOCK)?;
+                }
+                self.stream
+                    .memcpy_dtoh(&b.scalars, &mut h_scalars)
+                    .map_err(|e| dev_err("bicgstab scalars download", e))?;
+                *self.bytes = self.bytes.saturating_add(h_scalars.len() * 8);
+                if h_scalars[5] != 0.0 {
+                    let max_it_f = atome_kernel::cast::usize_to_f64(max_iter);
+                    #[allow(
+                        clippy::as_conversions,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "device iteration counter explicitly clamped into 0..=max_iter"
+                    )]
+                    let iters = h_scalars[6].clamp(0.0, max_it_f).round() as usize;
+                    return Ok((h_scalars[5] == 1.0, iters));
+                }
+                done += batch;
+            }
+            if max_iter == 0 {
+                self.stream
+                    .memcpy_dtoh(&b.scalars, &mut h_scalars)
+                    .map_err(|e| dev_err("bicgstab scalars download", e))?;
+                *self.bytes = self.bytes.saturating_add(h_scalars.len() * 8);
+                return Ok((h_scalars[5] == 1.0, 0));
+            }
+            Ok((false, max_iter))
+        })();
+        if res.is_err() {
+            let _ = self.stream.memset_zeros(&mut b.ticket);
+        }
+        Ok(res?)
     }
 }
 
@@ -566,11 +800,16 @@ impl CoarseLinAlg for DeviceCoarseLinAlg<'_> {
             let env = std::env::var("ATOME_GPU_COARSE_PERSISTENT").ok();
             PersistentCoarseMode::from_env_str(env.as_deref())
         });
-        let b = &mut *self.b;
-        let n = b.n;
+        let n = self.b.n;
         if !mode.allows(n) {
+            if multiblock_coarse_enabled() {
+                return Ok(Some(
+                    self.bicgstab_multiblock(inv_ks, b_slot, x0_slot, tol, max_iter)?,
+                ));
+            }
             return Ok(None);
         }
+        let b = &mut *self.b;
         let nnz = b.nnz;
         let cap = u32::try_from(COARSE_REDUCE_MAX_BLOCKS).map_err(|_| {
             atome_neutronics::NeutronicsError::InvalidInput(

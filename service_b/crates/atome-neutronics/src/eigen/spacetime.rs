@@ -15,131 +15,421 @@ use crate::NeutronicsError;
 use crate::krylov::{CompactSp3, PcgWorkspace, PrecondKind, dot};
 use crate::sp3::{TransportMode, WithinGroupOperator};
 
+// - structures section                                                               - //
+
+/// Per-linear-solve precomputed group-major coefficient tables and zero-allocation scratch
+/// buffers reused across every GMRES iteration in `solve_space_time_linear`.
+pub(crate) struct SpaceTimeLinearCache {
+    nc: usize,
+    ng: usize,
+    is_sp3: bool,
+    include_phi2_dt: bool,
+    gamma_t: f64,
+    inv_k0: f64,
+    /// Group-major `[g * nc + i]` effective fission spectrum `chi_eff` (eliminates strided `chi_d`).
+    chi_eff_g: Vec<f64>,
+    /// Cell-major `[i]` sum over groups `sum_g chi_eff(i, g)` (for `restrict_space_time_residual_row0`).
+    chi_eff_tot: Vec<f64>,
+    /// Group-major `[g * nc + i]` `gamma_t * V_ref[i] * inv_vel[i, g]` (empty when `gamma_t == 0`).
+    time_w_g: Vec<f64>,
+    /// Reusable scalar-flux buffer `[nc * ng]` (cell-major).
+    phi_cell: Vec<f64>,
+    /// Reusable cell fission-rate buffer `[nc]`.
+    fiss_rate: Vec<f64>,
+    /// Reusable within-group RHS scratch `[dof_g]`.
+    group_rhs: Vec<f64>,
+    /// Reusable within-group scratch vectors `[dof_g]` for `n_sweeps > 1`.
+    tmp: Vec<f64>,
+    corr: Vec<f64>,
+}
+
 // - functions section                                                                - //
 
 impl MultiGroupOperator {
-    /// Directly computes the restricted 1-group cell-wise row-0 residual
-    /// `b_c[i] = sum_g (r - (gamma_t V_ref^{-1} + M - F_tr) y)_{i, g, 0}` into a compact
-    /// `Vec<f64>` of length `n_cells` without allocating full `O(N*G)` residual vectors or
-    /// evaluating SP3 row-1 (`phi_2`) moments.
-    ///
-    /// Algebraically identical to `cmfd.restrict_row0(&(r - apply_space_time_a(y)))`.
+    /// Builds a [`SpaceTimeLinearCache`] once per space-time linear solve (reused across all
+    /// GMRES matvecs, preconditioner sweeps, and coarse-residual restrictions).
     ///
     /// # Errors
-    /// Returns [`NeutronicsError`] on length mismatch.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "direct row-0 coarse residual mirrors apply_space_time_a parameters"
-    )]
-    pub(crate) fn restrict_space_time_residual_row0(
+    /// Returns [`NeutronicsError::InvalidInput`] on length mismatch or invalid `gamma_t`.
+    pub(crate) fn build_space_time_linear_cache(
         &self,
         gamma_t: f64,
         volumes: &[f64],
+        include_phi2_dt: bool,
         inv_k0: f64,
         w1: &[f64],
+        n_sweeps: usize,
+    ) -> Result<SpaceTimeLinearCache, NeutronicsError> {
+        let (nc, ng, dof_g) = (self.n_cells, self.n_groups, self.dof_per_group());
+        if !gamma_t.is_finite()
+            || gamma_t < 0.0
+            || volumes.len() != nc
+            || w1.len() != self.delayed_groups
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "build_space_time_linear_cache dimension or parameter mismatch"
+                    .to_string(),
+            ));
+        }
+        let i_del = self.delayed_groups;
+        let mut chi_eff_g = vec![0.0_f64; ng * nc];
+        let mut chi_eff_tot = vec![0.0_f64; nc];
+        for (i, tot_out) in chi_eff_tot.iter_mut().enumerate().take(nc) {
+            let b_base = i * i_del;
+            let beta_tot: f64 = self.beta_i[b_base..b_base + i_del].iter().sum();
+            let base = i * ng;
+            let mut sum = 0.0_f64;
+            for g in 0..ng {
+                let mut del_em = 0.0_f64;
+                for (d, &wd) in w1.iter().enumerate() {
+                    del_em += wd
+                        * self.beta_i[b_base + d]
+                        * self.chi_d[(i * i_del + d) * ng + g];
+                }
+                let ce = (1.0 - beta_tot) * self.chi_p[base + g] + del_em;
+                chi_eff_g[g * nc + i] = ce;
+                sum += ce;
+            }
+            *tot_out = sum;
+        }
+        let time_w_g = if gamma_t > 0.0 {
+            let mut tw = vec![0.0_f64; ng * nc];
+            for g in 0..ng {
+                let row = &mut tw[g * nc..(g + 1) * nc];
+                for (i, out) in row.iter_mut().enumerate().take(nc) {
+                    *out = gamma_t * volumes[i] * self.inv_vel[i * ng + g];
+                }
+            }
+            tw
+        } else {
+            Vec::new()
+        };
+        let extra = if n_sweeps > 1 { dof_g } else { 0 };
+        Ok(SpaceTimeLinearCache {
+            nc,
+            ng,
+            is_sp3: self.mode == TransportMode::TransportSp3,
+            include_phi2_dt,
+            gamma_t,
+            inv_k0,
+            chi_eff_g,
+            chi_eff_tot,
+            time_w_g,
+            phi_cell: vec![0.0_f64; nc * ng],
+            fiss_rate: vec![0.0_f64; nc],
+            group_rhs: vec![0.0_f64; dof_g],
+            tmp: vec![0.0_f64; extra],
+            corr: vec![0.0_f64; extra],
+        })
+    }
+
+    /// Zero-allocation group-outer parallel restriction of the 1-group cell-wise row-0 residual
+    /// `b_c[i] = sum_g (r - (gamma_t V_ref^{-1} + M - F_tr) y)_{i, g, 0}` using `cache`.
+    ///
+    /// Replaces cell-outer BSR jumps across 33 groups with sequential group-major streaming.
+    pub(crate) fn restrict_space_time_residual_row0_cached(
+        &self,
+        cache: &mut SpaceTimeLinearCache,
         r: &[f64],
         y: &[f64],
     ) -> Result<Vec<f64>, NeutronicsError> {
-        let (nc, ng, dof_g, total) = (
-            self.n_cells,
-            self.n_groups,
-            self.dof_per_group(),
-            self.total_dof(),
-        );
-        if volumes.len() != nc
-            || w1.len() != self.delayed_groups
-            || r.len() != total
-            || y.len() != total
-        {
+        let (nc, ng, dof_g, total) =
+            (cache.nc, cache.ng, self.dof_per_group(), self.total_dof());
+        if r.len() != total || y.len() != total {
             return Err(NeutronicsError::InvalidInput(
-                "restrict_space_time_residual_row0 dimension mismatch".to_string(),
+                "restrict_space_time_residual_row0_cached dimension mismatch".to_string(),
             ));
         }
-        let is_sp3 = self.mode == TransportMode::TransportSp3;
-        let i_del = self.delayed_groups;
-        let phi_cell = self.scalar_flux_cell_major(y);
-
-        let eval_cell = |i: usize| -> f64 {
-            let vol = self.cell_volumes[i];
-            let base = i * ng;
-            let p_i = &phi_cell[base..base + ng];
-            let fiss_sum: f64 = self.nu_sig_f[base..base + ng]
-                .iter()
-                .zip(p_i)
-                .map(|(&nsf, &pg)| nsf * pg)
-                .sum();
-            let fr = fiss_sum * inv_k0 * vol;
-            let b_base = i * i_del;
-            let beta_tot: f64 = self.beta_i[b_base..b_base + i_del].iter().sum();
-            let chi_tot = if fr == 0.0 {
-                0.0
-            } else {
-                let mut cs = 0.0_f64;
-                for g in 0..ng {
-                    let mut del_em = 0.0_f64;
-                    for (d, &wd) in w1.iter().enumerate() {
-                        del_em += wd
-                            * self.beta_i[b_base + d]
-                            * self.chi_d[(i * i_del + d) * ng + g];
+        let is_sp3 = cache.is_sp3;
+        let inv_k0 = cache.inv_k0;
+        let has_time = cache.gamma_t > 0.0;
+        let has_scat = !self.scat_flat.other.is_empty();
+        // Fill cell-major scalar flux into cache.phi_cell.
+        if is_sp3 {
+            cache
+                .phi_cell
+                .par_chunks_mut(ng)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    for (g, out) in dst.iter_mut().enumerate().take(ng) {
+                        let off = g * dof_g + 2 * i;
+                        *out = y[off] - 2.0 * y[off + 1];
                     }
-                    cs += (1.0 - beta_tot) * self.chi_p[base + g] + del_em;
-                }
-                cs * fr
-            };
-
-            let mut res_i = chi_tot;
-            for (g, &pg) in p_i.iter().enumerate() {
+                });
+        } else {
+            cache
+                .phi_cell
+                .par_chunks_mut(ng)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    for (g, out) in dst.iter_mut().enumerate().take(ng) {
+                        *out = y[g * dof_g + i];
+                    }
+                });
+        }
+        let phi_cell = &cache.phi_cell;
+        // Group-outer parallel streaming over within_group[g], r_g, and y_g.
+        let group_contribs: Vec<Vec<f64>> = (0..ng)
+            .into_par_iter()
+            .map(|g| {
                 let g_off = g * dof_g;
-                let r0 = if is_sp3 {
-                    r[g_off + 2 * i]
+                let r_g = &r[g_off..g_off + dof_g];
+                let y_g = &y[g_off..g_off + dof_g];
+                let tw_g = if has_time {
+                    &cache.time_w_g[g * nc..(g + 1) * nc]
                 } else {
-                    r[g_off + i]
+                    &[]
                 };
-                let l_row0 = match &self.within_group[g] {
+                let mut acc_g = vec![0.0_f64; nc];
+                match &self.within_group[g] {
                     WithinGroupOperator::Sp3(bsr) => {
-                        let (s, e) = csr_row_range(&bsr.indptr, i);
-                        let y_g = &y[g_off..g_off + dof_g];
-                        let mut acc = 0.0_f64;
-                        for k in s..e {
-                            let col = u32_to_usize(bsr.indices[k]);
-                            let blk = bsr.blocks[k];
-                            acc += blk[0] * y_g[2 * col] + blk[1] * y_g[2 * col + 1];
+                        for (i, out) in acc_g.iter_mut().enumerate().take(nc) {
+                            let (s, e) = csr_row_range(&bsr.indptr, i);
+                            let mut l0 = 0.0_f64;
+                            for k in s..e {
+                                let col = u32_to_usize(bsr.indices[k]);
+                                let blk = bsr.blocks[k];
+                                l0 += blk[0] * y_g[2 * col] + blk[1] * y_g[2 * col + 1];
+                            }
+                            let mut v = r_g[2 * i] - l0;
+                            if has_time {
+                                v -= tw_g[i] * phi_cell[i * ng + g];
+                            }
+                            *out = v;
                         }
-                        acc
                     }
                     WithinGroupOperator::P1(csr) => {
-                        let (s, e) = csr_row_range(&csr.indptr, i);
-                        let y_g = &y[g_off..g_off + dof_g];
-                        let mut acc = 0.0_f64;
-                        for k in s..e {
-                            acc += csr.values[k] * y_g[u32_to_usize(csr.indices[k])];
+                        for (i, out) in acc_g.iter_mut().enumerate().take(nc) {
+                            let (s, e) = csr_row_range(&csr.indptr, i);
+                            let mut l0 = 0.0_f64;
+                            for k in s..e {
+                                l0 += csr.values[k] * y_g[u32_to_usize(csr.indices[k])];
+                            }
+                            let mut v = r_g[i] - l0;
+                            if has_time {
+                                v -= tw_g[i] * phi_cell[i * ng + g];
+                            }
+                            *out = v;
                         }
-                        acc
-                    }
-                };
-                let time_term = if gamma_t > 0.0 {
-                    gamma_t * volumes[i] * self.inv_vel[base + g] * pg
-                } else {
-                    0.0
-                };
-                let mut scat = 0.0_f64;
-                if !self.scat_flat.other.is_empty() {
-                    let (others, vals) = self.scat_flat.row(i, g, ng);
-                    for (&o, &v) in others.iter().zip(vals) {
-                        scat += v * p_i[u32_to_usize(o)];
                     }
                 }
-                res_i += r0 - l_row0 - time_term + vol * scat;
-            }
-            res_i
-        };
+                acc_g
+            })
+            .collect();
 
-        let out: Vec<f64> = if nc >= 512 {
-            (0..nc).into_par_iter().map(eval_cell).collect()
-        } else {
-            (0..nc).map(eval_cell).collect()
-        };
+        // Deterministic cell-parallel reduction adding fission + off-diagonal scatter once.
+        let out: Vec<f64> = (0..nc)
+            .into_par_iter()
+            .map(|i| {
+                let vol = self.cell_volumes[i];
+                let base = i * ng;
+                let p_i = &phi_cell[base..base + ng];
+                let fiss_sum: f64 = self.nu_sig_f[base..base + ng]
+                    .iter()
+                    .zip(p_i)
+                    .map(|(&nsf, &pg)| nsf * pg)
+                    .sum();
+                let mut res_i = cache.chi_eff_tot[i] * fiss_sum * inv_k0 * vol;
+                for (g, contrib_g) in group_contribs.iter().enumerate() {
+                    let mut scat = 0.0_f64;
+                    if has_scat {
+                        let (others, vals) = self.scat_flat.row(i, g, ng);
+                        for (&o, &v) in others.iter().zip(vals) {
+                            scat += v * p_i[u32_to_usize(o)];
+                        }
+                    }
+                    res_i += contrib_g[i] + vol * scat;
+                }
+                res_i
+            })
+            .collect();
         Ok(out)
+    }
+
+    /// Zero-allocation space-time matvec `y = (gamma_t V_ref^{-1} + M - F_tr) x` using precomputed
+    /// group-major `chi_eff` and `time_w_g` inside `cache`.
+    pub(crate) fn apply_space_time_a_cached(
+        &self,
+        cache: &mut SpaceTimeLinearCache,
+        x: &[f64],
+        y: &mut [f64],
+    ) -> Result<(), NeutronicsError> {
+        let (nc, ng, dof_g, total) =
+            (cache.nc, cache.ng, self.dof_per_group(), self.total_dof());
+        if x.len() != total || y.len() != total {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_space_time_a_cached dimension mismatch".to_string(),
+            ));
+        }
+        let is_sp3 = cache.is_sp3;
+        let has_time = cache.gamma_t > 0.0;
+        let inv_k0 = cache.inv_k0;
+        let has_scat = !self.scat_flat.other.is_empty();
+        // Fill cell-major scalar flux into cache.phi_cell.
+        if is_sp3 {
+            cache
+                .phi_cell
+                .par_chunks_mut(ng)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    for (g, out) in dst.iter_mut().enumerate().take(ng) {
+                        let off = g * dof_g + 2 * i;
+                        *out = x[off] - 2.0 * x[off + 1];
+                    }
+                });
+        } else {
+            cache
+                .phi_cell
+                .par_chunks_mut(ng)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    for (g, out) in dst.iter_mut().enumerate().take(ng) {
+                        *out = x[g * dof_g + i];
+                    }
+                });
+        }
+        let phi_cell = &cache.phi_cell;
+        cache
+            .fiss_rate
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| {
+                let base = i * ng;
+                let s: f64 = self.nu_sig_f[base..base + ng]
+                    .iter()
+                    .zip(&phi_cell[base..base + ng])
+                    .map(|(&nsf, &pg)| nsf * pg)
+                    .sum();
+                *out = s * inv_k0 * self.cell_volumes[i];
+            });
+        let fiss_rate = &cache.fiss_rate;
+        let c22 = if cache.include_phi2_dt { 9.0 } else { 4.0 };
+        let chi_eff_g = &cache.chi_eff_g;
+        let time_w_g = &cache.time_w_g;
+
+        let eval_group = |g: usize, y_g: &mut [f64]| {
+            let s = g * dof_g;
+            let x_g = &x[s..s + dof_g];
+            matvec_within(&self.within_group[g], self.compact[g].as_ref(), x_g, y_g);
+            let ce_g = &chi_eff_g[g * nc..(g + 1) * nc];
+            let tw_g = if has_time {
+                &time_w_g[g * nc..(g + 1) * nc]
+            } else {
+                &[]
+            };
+            for (i, &vol) in self.cell_volumes.iter().enumerate() {
+                if has_time {
+                    let w = tw_g[i];
+                    if is_sp3 {
+                        let p0h = x_g[2 * i];
+                        let p2 = x_g[2 * i + 1];
+                        y_g[2 * i] += w * (p0h - 2.0 * p2);
+                        y_g[2 * i + 1] += w * (-2.0 * p0h + c22 * p2);
+                    } else {
+                        y_g[i] += w * x_g[i];
+                    }
+                }
+                let mut src = 0.0_f64;
+                if has_scat {
+                    let (others, vals) = self.scat_flat.row(i, g, ng);
+                    if !others.is_empty() {
+                        let p_i = &phi_cell[i * ng..(i + 1) * ng];
+                        let mut scat = 0.0_f64;
+                        for (&o, &v) in others.iter().zip(vals) {
+                            scat += v * p_i[u32_to_usize(o)];
+                        }
+                        src += vol * scat;
+                    }
+                }
+                let fr = fiss_rate[i];
+                if fr != 0.0 {
+                    src += ce_g[i] * fr;
+                }
+                if src != 0.0 {
+                    if is_sp3 {
+                        y_g[2 * i] -= src;
+                        y_g[2 * i + 1] += 2.0 * src;
+                    } else {
+                        y_g[i] -= src;
+                    }
+                }
+            }
+        };
+        if ng >= 4 && nc >= 256 {
+            y.par_chunks_mut(dof_g)
+                .enumerate()
+                .for_each(|(g, y_g)| eval_group(g, y_g));
+        } else {
+            for (g, y_g) in y.chunks_mut(dof_g).enumerate() {
+                eval_group(g, y_g);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation cached variant of [`Self::apply_time_shifted_m_precond_into`].
+    pub(crate) fn apply_time_shifted_m_precond_cached(
+        &self,
+        precond: &TimeShiftedMPrecond,
+        cache: &mut SpaceTimeLinearCache,
+        rhs: &[f64],
+        n_sweeps: usize,
+        x_out: &mut [f64],
+    ) -> Result<(), NeutronicsError> {
+        let ng = self.n_groups;
+        let dof_g = self.dof_per_group();
+        let total = self.total_dof();
+        if precond.within_group.len() != ng
+            || rhs.len() != total
+            || x_out.len() != total
+            || n_sweeps == 0
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_time_shifted_m_precond_cached dimension mismatch".to_string(),
+            ));
+        }
+        if self.has_upscatter {
+            return Err(NeutronicsError::InvalidInput(
+                "apply_time_shifted_m_precond_cached requires downscatter-only operator"
+                    .to_string(),
+            ));
+        }
+        x_out.fill(0.0);
+        if n_sweeps > 1 && cache.tmp.len() < dof_g {
+            cache.tmp.resize(dof_g, 0.0);
+            cache.corr.resize(dof_g, 0.0);
+        }
+        for g in 0..ng {
+            let g_off = g * dof_g;
+            cache.group_rhs.copy_from_slice(&rhs[g_off..g_off + dof_g]);
+            self.accumulate_in_scatter_rhs_cell_cache(
+                &self.scat_flat,
+                g,
+                &cache.phi_cell,
+                &mut cache.group_rhs,
+            );
+            let x_g = &mut x_out[g_off..g_off + dof_g];
+            precond.preconds[g].apply(&cache.group_rhs, x_g);
+            for _ in 1..n_sweeps {
+                matvec_within(
+                    &precond.within_group[g],
+                    precond.compact[g].as_ref(),
+                    x_g,
+                    &mut cache.tmp,
+                );
+                for (ti, &bi) in cache.tmp.iter_mut().zip(cache.group_rhs.iter()) {
+                    *ti = bi - *ti;
+                }
+                precond.preconds[g].apply(&cache.tmp, &mut cache.corr);
+                for (xi, &ci) in x_g.iter_mut().zip(cache.corr.iter()) {
+                    *xi += ci;
+                }
+            }
+            if g + 1 < ng {
+                self.update_phi0_cell_group(x_g, g, &mut cache.phi_cell);
+            }
+        }
+        Ok(())
     }
 
     /// Fused allocation-minimal space-time matrix-vector product:

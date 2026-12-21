@@ -59,9 +59,36 @@ impl GpuSp3Solver<'_> {
             .alloc_zeros::<f64>(ndof)
             .map_err(|e| CudaError::Device(format!("bench spmv alloc y: {e:?}")))?;
 
-        let spmv_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
-            self.launch_bsr_spmv(&stream, n_cells, (d_rp, d_ci, d_vals), &d_x, &mut d_y)
-        })?;
+        let spmv_ms = if let Some(cp) = cached.compact.as_ref() {
+            let nc_i = i32::try_from(n_cells)
+                .map_err(|_| CudaError::InvalidInput("n_cells".to_owned()))?;
+            let vals_len = n_cells * 4 + cp.n_off * 2;
+            crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+                crate::launch::CheckedLaunch::new(
+                    &stream,
+                    &self.lib.sp3_compact_spmv_f64,
+                    "sp3_compact_spmv_f64",
+                )?
+                .int(&nc_i)
+                .src_i32(&cp.d_off_ptr, n_cells + 1)
+                .src_i32(&cp.d_lower_end, n_cells)
+                .src_i32(&cp.d_off_cols, cp.n_off)
+                .src_f64(d_vals, vals_len)
+                .src_f64(&d_x, ndof)
+                .dst_f64(&mut d_y, ndof)
+                .launch(crate::kernels::checked_grid_1d(n_cells, 256)?, 256)
+            })?
+        } else {
+            crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+                self.launch_bsr_spmv(
+                    &stream,
+                    n_cells,
+                    (d_rp, d_ci, d_vals),
+                    &d_x,
+                    &mut d_y,
+                )
+            })?
+        };
         let max_g = u32::try_from(PCG_REDUCE_MAX_BLOCKS).unwrap_or(512);
         let grid_red = crate::kernels::checked_grid_1d(n_cells, 256)?.clamp(1, max_g);
         let mut d_part = stream
@@ -70,23 +97,60 @@ impl GpuSp3Solver<'_> {
         let nc_i = i32::try_from(n_cells)
             .map_err(|_| CudaError::InvalidInput("n_cells".to_owned()))?;
         let gx_u = usize::try_from(grid_red).unwrap_or(0);
-        let dot_ms = crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
-            crate::launch::CheckedLaunch::new(
-                &stream,
-                &self.lib.sp3_bsr2x2_spmv_and_dot_f64,
-                "sp3_bsr2x2_spmv_and_dot_f64",
-            )?
-            .int(&nc_i)
-            .src_i32(d_rp, n_cells + 1)
-            .src_i32(d_ci, nnz_blocks)
-            .src_f64(d_vals, nnz_blocks * 4)
-            .src_f64(&d_x, ndof)
-            .dst_f64(&mut d_y, ndof)
-            .dst_f64(&mut d_part, gx_u)
-            .launch(grid_red, 256)
-        })?;
+        let dot_ms = if let Some(cp) = cached.compact.as_ref() {
+            let mut d_scalars = stream
+                .alloc_zeros::<f64>(8)
+                .map_err(|e| CudaError::Device(format!("bench alloc scalars: {e:?}")))?;
+            let mut d_ticket = stream
+                .alloc_zeros::<i32>(1)
+                .map_err(|e| CudaError::Device(format!("bench alloc ticket: {e:?}")))?;
+            let vals_len = n_cells * 4 + cp.n_off * 2;
+            crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+                crate::launch::CheckedLaunch::new(
+                    &stream,
+                    &self.lib.sp3_compact_spmv_dot_alpha_f64,
+                    "sp3_compact_spmv_dot_alpha_f64",
+                )?
+                .int(&nc_i)
+                .src_i32(&cp.d_off_ptr, n_cells + 1)
+                .src_i32(&cp.d_lower_end, n_cells)
+                .src_i32(&cp.d_off_cols, cp.n_off)
+                .src_f64(d_vals, vals_len)
+                .src_f64(&d_x, ndof)
+                .dst_f64(&mut d_scalars, 8)
+                .dst_f64(&mut d_y, ndof)
+                .dst_f64(&mut d_part, gx_u)
+                .dst_i32(&mut d_ticket, 1)
+                .launch(grid_red, 256)
+            })?
+        } else {
+            crate::gpu_bench::time_cuda_events(&stream, warmup, iters, || {
+                crate::launch::CheckedLaunch::new(
+                    &stream,
+                    &self.lib.sp3_bsr2x2_spmv_and_dot_f64,
+                    "sp3_bsr2x2_spmv_and_dot_f64",
+                )?
+                .int(&nc_i)
+                .src_i32(d_rp, n_cells + 1)
+                .src_i32(d_ci, nnz_blocks)
+                .src_f64(d_vals, nnz_blocks * 4)
+                .src_f64(&d_x, ndof)
+                .dst_f64(&mut d_y, ndof)
+                .dst_f64(&mut d_part, gx_u)
+                .launch(grid_red, 256)
+            })?
+        };
         let vram = crate::gpu_bench::sample_used_vram_mib(self.rt);
-        let spmv_bytes = nnz_blocks * 36 + (n_cells + 1) * 4 + n_cells * 32;
+        let spmv_bytes = match cached.compact.as_ref() {
+            Some(cp) => {
+                n_cells * 32
+                    + cp.n_off * 20
+                    + (n_cells + 1) * 4
+                    + n_cells * 4
+                    + n_cells * 32
+            }
+            None => nnz_blocks * 36 + (n_cells + 1) * 4 + n_cells * 32,
+        };
         let dot_bytes = spmv_bytes + n_cells * 16;
         let scale = format!("{n_cells}cells");
         let row_spmv = crate::gpu_bench::GpuKernelBenchRow::from_samples(

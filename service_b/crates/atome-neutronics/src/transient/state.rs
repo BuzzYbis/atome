@@ -251,6 +251,11 @@ pub struct TransientState {
     pub prk_prev: PrkParams,
     /// Current converged thermal-hydraulic field `TH^n`.
     pub th_field: ThField,
+    /// Previous-step converged thermal-hydraulic field `TH^{n-1}` for linear TH extrapolation
+    /// (`None` at `n = 0`).
+    pub prev_th_field: Option<ThField>,
+    /// Previous accepted macro-step width `dt_{n-1}` `[s]` used for TH extrapolation (`0.0` at `n = 0`).
+    pub prev_dt_s: f64,
     /// Base cell nuclide densities `[atom/(b*cm)]` (cold reference before expansion dilution).
     pub n_dens: Vec<f64>,
     /// Current prompt active-core axial thermal strain `eps_z`.
@@ -369,6 +374,8 @@ impl TransientState {
             decay_heat_meta,
             prk_prev,
             th_field: th_steady,
+            prev_th_field: None,
+            prev_dt_s: 0.0,
             n_dens,
             eps_z: 0.0,
             eps_r: 0.0,

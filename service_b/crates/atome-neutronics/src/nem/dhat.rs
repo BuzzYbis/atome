@@ -148,6 +148,17 @@ pub(super) struct CellNodalField {
     pub(super) lat2: f64,
 }
 
+/// Per-cell axial interior side cache entry `[q1, q2, l0_1, l0_2, l2_1, l2_2]` (`48 B`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct AxialSideEntry {
+    pub(super) q1: f64,
+    pub(super) q2: f64,
+    pub(super) l0_1: f64,
+    pub(super) l0_2: f64,
+    pub(super) l2_1: f64,
+    pub(super) l2_2: f64,
+}
+
 /// Persistent per-solve scratch buffers for [`perform_dhat_update`] (zero per-update allocation).
 pub(super) struct DhatScratch {
     pub(super) phi0_cell: Vec<f64>,
@@ -155,6 +166,10 @@ pub(super) struct DhatScratch {
     pub(super) cell_fields: Vec<CellNodalField>,
     pub(super) nli_j0: Vec<f64>,
     pub(super) nli_j2: Vec<f64>,
+    /// Canonical interior axial face index (`+z` side) per cell (`u32::MAX` if not axial interior).
+    pub(super) axial_canon_face: Vec<u32>,
+    /// Cached `[cell * ng + g]` axial `(q1, q2, l0_1, l0_2, l2_1, l2_2)` on the canonical face.
+    pub(super) axial_cache: Vec<AxialSideEntry>,
 }
 
 impl DhatScratch {
@@ -167,6 +182,8 @@ impl DhatScratch {
             cell_fields: vec![CellNodalField::default(); nc * ng],
             nli_j0: vec![0.0_f64; nf * ng],
             nli_j2: vec![0.0_f64; nf * ng],
+            axial_canon_face: Vec::new(),
+            axial_cache: Vec::new(),
         }
     }
 }
@@ -1081,6 +1098,10 @@ pub(super) struct CellNodalContext<'a> {
     pub(super) tau_table: &'a [[f64; 2]],
     /// Cached flux-independent node data and L1-resident material XS tables (`SP3`; `None` = uncached).
     pub(super) statics: Option<&'a NemStaticsCache>,
+    /// Canonical interior axial face index per cell (`empty` when disabled).
+    pub(super) axial_canon_face: &'a [u32],
+    /// Precomputed axial side cache `[cell * ng + g]` on `axial_canon_face[cell]` (`empty` when disabled).
+    pub(super) axial_cache: &'a [super::dhat::AxialSideEntry],
 }
 
 // - functions section                                                                - //

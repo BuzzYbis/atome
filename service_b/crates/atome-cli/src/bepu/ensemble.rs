@@ -819,8 +819,9 @@ pub(crate) struct GpuBatchedPoints<'c> {
 /// Device bytes of one batched lane on `n_cells` cells, `n_groups` groups and at most
 /// `blocks_per_row` `2x2` BSR blocks per row: 5 resident + 2 sweep flux vectors (`7 * 2 * nc * ng`),
 /// `d_phi0_cell`, `DevTables` (reusing `prod` for `f_prod` in forward mode), single-group PCG
-/// workspace, and every group's BSR values (`f64`) and diagonal inverse (`f32`), with an `8 %`
-/// margin for restriction/scatter/batch pointer tables (`~2.72 GiB` for `220,560 x 33G`).
+/// workspace, and every group's BSR (or compact `SP3` when `ATOME_GPU_COMPACT_SP3 != "0"`) values
+/// (`f64`) and diagonal inverse (`f32`), with an `8 %` margin for restriction/scatter/batch
+/// pointer tables.
 #[cfg(feature = "cuda")]
 pub(crate) fn lane_bytes_estimate(
     n_cells: usize,
@@ -832,7 +833,15 @@ pub(crate) fn lane_bytes_estimate(
     let vectors = 7.0 * 8.0 * dof + 8.0 * nc * ng;
     let tables = 5.0 * 8.0 * nc * ng + 2.0 * 8.0 * nc;
     let pcg = 8.0 * 6.0 * 2.0 * nc;
-    let bsr = ng * (usize_to_f64(blocks_per_row) * nc * 32.0 + nc * 16.0);
+    let compact =
+        std::env::var("ATOME_GPU_COMPACT_SP3").map_or(true, |v| v.trim() != "0");
+    let mat_per_group = if compact {
+        let off_blocks = usize_to_f64(blocks_per_row.saturating_sub(1));
+        nc * 32.0 + off_blocks * nc * 16.0
+    } else {
+        usize_to_f64(blocks_per_row) * nc * 32.0
+    };
+    let bsr = ng * (mat_per_group + nc * 16.0);
     1.08 * (vectors + tables + pcg + bsr)
 }
 

@@ -95,30 +95,19 @@ elif [[ "$(uname -s)" == "Linux" ]]; then
   CLI_FEATURES="--no-default-features"
 fi
 
+CACHE_BASE="${ATOME_CACHE_DIR:-${HOME}/.cache/atome}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${CACHE_BASE}/cargo_target}"
+export SCCACHE_DIR="${SCCACHE_DIR:-${CACHE_BASE}/sccache}"
+
 ATOME_BIN="${ATOME_BIN:-}"
 if [[ -z "${ATOME_BIN}" ]]; then
-  TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
-  CANDIDATE="${TARGET_BIN_DIR}/release/atome-cli"
-  if [[ -x "${CANDIDATE}" ]]; then
-    if [[ "${BACKEND}" == "gpu" ]]; then
-      if "${CANDIDATE}" cuda-probe >/dev/null 2>&1; then
-        ATOME_BIN="${CANDIDATE}"
-      fi
-    else
-      ATOME_BIN="${CANDIDATE}"
-    fi
-  fi
-fi
-
-if [[ -z "${ATOME_BIN}" ]]; then
-  echo "[bepu-hero] building atome-cli (${BACKEND})..."
+  echo "[bepu-hero] refreshing atome-cli (${BACKEND})..."
   if [[ "${BACKEND}" == "gpu" ]]; then
     run_cmd make -C "${ROOT_DIR}" release-cuda
   else
     run_cmd bash -c 'cd "$1/service_b" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" cargo build --release -p atome-cli $2 --locked' _ "${ROOT_DIR}" "${CLI_FEATURES}"
   fi
-  TARGET_BIN_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/service_b/target}"
-  ATOME_BIN="${TARGET_BIN_DIR}/release/atome-cli"
+  ATOME_BIN="${CARGO_TARGET_DIR}/release/atome-cli"
 fi
 
 EXTRA_ARGS=(--regime "${REGIME}" --precision "${PRECISION}" --replicas "${REPLICAS}" --backend "${BACKEND}")

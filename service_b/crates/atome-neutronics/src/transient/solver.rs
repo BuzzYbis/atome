@@ -333,24 +333,27 @@ impl FvmTransientSolver {
         } else {
             25
         };
+        let n_sweeps = 2;
+        let cache_cell = std::cell::RefCell::new(op.build_space_time_linear_cache(
+            gamma_t,
+            &state.ref_volumes,
+            self.config.include_phi2_time_deriv,
+            inv_k0,
+            &w1,
+            n_sweeps,
+        )?);
         let apply_a_into = |x: &[f64], y: &mut [f64]| -> Result<(), NeutronicsError> {
             let ta = Instant::now();
-            op.apply_space_time_a_into(
-                gamma_t,
-                &state.ref_volumes,
-                self.config.include_phi2_time_deriv,
-                inv_k0,
-                &w1,
-                x,
-                y,
-            )?;
+            let mut c = cache_cell.borrow_mut();
+            op.apply_space_time_a_cached(&mut c, x, y)?;
             add_phase_ns(4, ta);
             Ok(())
         };
         let apply_prec_into = |r: &[f64], y: &mut [f64]| -> Result<(), NeutronicsError> {
             let tm = Instant::now();
             if use_fast_ilu {
-                op.apply_time_shifted_m_precond_into(&precond, r, 2, y)?;
+                let mut c = cache_cell.borrow_mut();
+                op.apply_time_shifted_m_precond_cached(&precond, &mut c, r, n_sweeps, y)?;
             } else {
                 let sol = op.solve_time_shifted_m_inv(
                     &precond,
@@ -366,14 +369,10 @@ impl FvmTransientSolver {
             if let Some(cmfd) = &st_cmfd {
                 if use_fast_ilu {
                     let ta = Instant::now();
-                    let b_c = op.restrict_space_time_residual_row0(
-                        gamma_t,
-                        &state.ref_volumes,
-                        inv_k0,
-                        &w1,
-                        r,
-                        y,
-                    )?;
+                    let mut c = cache_cell.borrow_mut();
+                    let b_c =
+                        op.restrict_space_time_residual_row0_cached(&mut c, r, y)?;
+                    drop(c);
                     add_phase_ns(4, ta);
                     let tc = Instant::now();
                     if let Some(e_c) =
@@ -644,7 +643,11 @@ impl FvmTransientSolver {
             1
         };
 
-        let mut th_trial = state.th_field.clone();
+        let mut th_trial = if self.config.couple_th {
+            Self::extrapolate_th_trial(state, dt_s)
+        } else {
+            state.th_field.clone()
+        };
         let mut eps_z_trial = state.eps_z;
         let mut prev_teff_res: Option<Vec<f64>> = None;
         let mut prev_omega = 1.0_f64;
@@ -790,38 +793,7 @@ impl FvmTransientSolver {
             prev_teff_res = Some(curr_res);
             prev_omega = omega;
             if omega < 0.999_999 {
-                let blend_k = |old: atome_data::Kelvin, new: atome_data::Kelvin| {
-                    atome_data::Kelvin::new(old.get() + omega * (new.get() - old.get()))
-                };
-                for i in 0..th_trial.t_eff.len() {
-                    th_trial.t_eff[i] = blend_k(th_trial.t_eff[i], th_next.t_eff[i]);
-                    th_trial.t_na[i] = blend_k(th_trial.t_na[i], th_next.t_na[i]);
-                    th_trial.t_clad_outer[i] =
-                        blend_k(th_trial.t_clad_outer[i], th_next.t_clad_outer[i]);
-                    th_trial.rho_na[i] +=
-                        omega * (th_next.rho_na[i] - th_trial.rho_na[i]);
-                }
-                for (old, &new) in th_trial.t_clad.iter_mut().zip(th_next.t_clad.iter()) {
-                    *old = blend_k(*old, new);
-                }
-                for (old, &new) in th_trial
-                    .t_clad_inner
-                    .iter_mut()
-                    .zip(th_next.t_clad_inner.iter())
-                {
-                    *old = blend_k(*old, new);
-                }
-                for (old, &new) in th_trial.p_na.iter_mut().zip(th_next.p_na.iter()) {
-                    *old = atome_data::Pascal::new(
-                        old.get() + omega * (new.get() - old.get()),
-                    );
-                }
-                for (old, &new) in th_trial.mdot_ch.iter_mut().zip(th_next.mdot_ch.iter())
-                {
-                    *old = atome_data::KgPerS::new(
-                        old.get() + omega * (new.get() - old.get()),
-                    );
-                }
+                Self::blend_th_field(&mut th_trial, &th_next, omega);
                 eps_z_trial += omega * (eps_z_next - eps_z_trial);
             } else {
                 th_trial = th_next;
@@ -836,6 +808,91 @@ impl FvmTransientSolver {
                 self.config.th_picard_tol_k
             )))
         }
+    }
+
+    /// Applies scalar Aitken relaxation `old += omega * (new - old)` over matching slices.
+    fn blend_th_field(th_trial: &mut ThField, th_next: &ThField, omega: f64) {
+        let blend_k = |old: atome_data::Kelvin, new: atome_data::Kelvin| {
+            atome_data::Kelvin::new(old.get() + omega * (new.get() - old.get()))
+        };
+        for (old, &new) in th_trial.t_eff.iter_mut().zip(th_next.t_eff.iter()) {
+            *old = blend_k(*old, new);
+        }
+        for (old, &new) in th_trial.t_na.iter_mut().zip(th_next.t_na.iter()) {
+            *old = blend_k(*old, new);
+        }
+        for (old, &new) in th_trial
+            .t_clad_outer
+            .iter_mut()
+            .zip(th_next.t_clad_outer.iter())
+        {
+            *old = blend_k(*old, new);
+        }
+        for (old, &new) in th_trial.rho_na.iter_mut().zip(th_next.rho_na.iter()) {
+            *old += omega * (new - *old);
+        }
+        for (old, &new) in th_trial.t_clad.iter_mut().zip(th_next.t_clad.iter()) {
+            *old = blend_k(*old, new);
+        }
+        for (old, &new) in th_trial
+            .t_clad_inner
+            .iter_mut()
+            .zip(th_next.t_clad_inner.iter())
+        {
+            *old = blend_k(*old, new);
+        }
+        for (old, &new) in th_trial.p_na.iter_mut().zip(th_next.p_na.iter()) {
+            *old = atome_data::Pascal::new(old.get() + omega * (new.get() - old.get()));
+        }
+        for (old, &new) in th_trial.mdot_ch.iter_mut().zip(th_next.mdot_ch.iter()) {
+            *old = atome_data::KgPerS::new(old.get() + omega * (new.get() - old.get()));
+        }
+    }
+
+    /// Damped linear extrapolation of the initial Picard TH trial from the previous accepted step.
+    fn extrapolate_th_trial(state: &TransientState, dt_s: f64) -> ThField {
+        let (Some(prev), true) = (&state.prev_th_field, state.prev_dt_s > 0.0) else {
+            return state.th_field.clone();
+        };
+        let ratio = (dt_s / state.prev_dt_s).clamp(0.0, 1.0);
+        let mut ext = state.th_field.clone();
+        let extrap_k = |cur: f64, old: f64, lo: f64, hi: f64| {
+            atome_data::Kelvin::new((cur + ratio * (cur - old)).clamp(lo, hi))
+        };
+        for (c, &p) in ext.t_eff.iter_mut().zip(prev.t_eff.iter()) {
+            *c = extrap_k(c.get(), p.get(), 300.0, 3_500.0);
+        }
+        for (c, &p) in ext.t_na.iter_mut().zip(prev.t_na.iter()) {
+            *c = extrap_k(c.get(), p.get(), 380.0, 1_600.0);
+        }
+        for (c, &p) in ext.t_clad_outer.iter_mut().zip(prev.t_clad_outer.iter()) {
+            *c = extrap_k(c.get(), p.get(), 380.0, 1_600.0);
+        }
+        for (c, &p) in ext.rho_na.iter_mut().zip(prev.rho_na.iter()) {
+            let r_na = *c + ratio * (*c - p);
+            if r_na.is_finite() && r_na > 100.0 {
+                *c = r_na;
+            }
+        }
+        for (c, &p) in ext.t_clad.iter_mut().zip(prev.t_clad.iter()) {
+            *c = extrap_k(c.get(), p.get(), 380.0, 1_600.0);
+        }
+        for (c, &p) in ext.t_clad_inner.iter_mut().zip(prev.t_clad_inner.iter()) {
+            *c = extrap_k(c.get(), p.get(), 380.0, 1_600.0);
+        }
+        for (c, &p) in ext.p_na.iter_mut().zip(prev.p_na.iter()) {
+            let pv = c.get() + ratio * (c.get() - p.get());
+            if pv.is_finite() && pv > 1.0e3 {
+                *c = atome_data::Pascal::new(pv);
+            }
+        }
+        for (c, &p) in ext.mdot_ch.iter_mut().zip(prev.mdot_ch.iter()) {
+            let mv = c.get() + ratio * (c.get() - p.get());
+            if mv.is_finite() && mv > 0.0 {
+                *c = atome_data::KgPerS::new(mv);
+            }
+        }
+        ext
     }
 
     /// Projects a converged `DirectImplicit` flux onto `(p_amp, shape, prk_next)` without
@@ -912,7 +969,9 @@ impl FvmTransientSolver {
         state.decay_heat_h = outcome.h_next;
         state.decay_power_src = outcome.q_decay_next;
         state.prk_prev = outcome.prk_next;
-        state.th_field = outcome.th_next;
+        let old_th = std::mem::replace(&mut state.th_field, outcome.th_next);
+        state.prev_th_field = Some(old_th);
+        state.prev_dt_s = dt_used;
         state.eps_z = outcome.eps_z_next;
         state.power_w = outcome.power_next_w;
         if let Some((t_diag, t_dl, t_ves, eps_r, dz_struct)) = lags_next {

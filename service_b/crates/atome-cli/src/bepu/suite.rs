@@ -373,30 +373,60 @@ pub(crate) struct TwoPasses {
 }
 
 // - functions section                                                                - //
-/// Solves `jobs` via `solver`, optionally solving job `0` cold first and seeding jobs `1..` with
-/// job `0`'s converged `(flux, k)` when `warm` is `true`.
+/// Solves `jobs` via `solver`, using continuation warm-starts when `sequential` is `true`
+/// (each job `i` warms from `i - 1`), or solving the midpoint job first to warm all remaining
+/// jobs in a batched pass while preserving output order `[0..jobs.len()]`.
 fn solve_points_with_optional_warm_seed<S: PointBackend>(
     solver: &mut S,
     problem: &dyn PointProblem,
     prec: &SimPrecision,
     jobs: &[PointJob<'_>],
     warm: bool,
+    sequential: bool,
 ) -> Result<Vec<PointState>, String> {
     if !warm || jobs.len() <= 1 {
         return solver.solve_many(problem, prec, jobs);
     }
-    let mut out = solver.solve_many(problem, prec, &jobs[..1])?;
-    let p0 = &out[0];
-    let rest: Vec<PointJob<'_>> = jobs[1..]
+    if sequential {
+        let mut out = Vec::with_capacity(jobs.len());
+        let first = solver.solve_many(problem, prec, &jobs[..1])?;
+        out.extend(first);
+        for j in &jobs[1..] {
+            let prev = &out[out.len() - 1];
+            let next_job = [PointJob {
+                mult: j.mult,
+                insertion: j.insertion,
+                guess: Some((&prev.flux, prev.k)),
+            }];
+            let solved = solver.solve_many(problem, prec, &next_job)?;
+            out.extend(solved);
+        }
+        return Ok(out);
+    }
+    // Batched pass: solve the midpoint insertion first to halve the max continuation distance.
+    let mid = jobs.len() / 2;
+    let seed = solver.solve_many(problem, prec, &jobs[mid..=mid])?;
+    let p_mid = &seed[0];
+    let rest: Vec<PointJob<'_>> = jobs
         .iter()
-        .map(|j| PointJob {
+        .enumerate()
+        .filter(|&(idx, _)| idx != mid)
+        .map(|(_, j)| PointJob {
             mult: j.mult,
             insertion: j.insertion,
-            guess: Some((&p0.flux, p0.k)),
+            guess: Some((&p_mid.flux, p_mid.k)),
         })
         .collect();
     let mut tail = solver.solve_many(problem, prec, &rest)?;
-    out.append(&mut tail);
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut tail_iter = tail.drain(..);
+    for idx in 0..jobs.len() {
+        if idx == mid {
+            out.push(p_mid.clone());
+        } else if let Some(st) = tail_iter.next() {
+            out.push(st);
+        }
+    }
     Ok(out)
 }
 
@@ -430,6 +460,7 @@ pub(crate) fn solve_two_passes(
             prec,
             jobs,
             warm,
+            true,
         )?;
         let independent_s = t.elapsed().as_secs_f64();
         let ComputeBackend::Cuda(ctx) = backend else {
@@ -444,8 +475,9 @@ pub(crate) fn solve_two_passes(
             peak_used_bytes: 0,
         };
         let t = Instant::now();
-        let batched =
-            solve_points_with_optional_warm_seed(&mut gpu, problem, prec, jobs, warm)?;
+        let batched = solve_points_with_optional_warm_seed(
+            &mut gpu, problem, prec, jobs, warm, false,
+        )?;
         let batched_s = t.elapsed().as_secs_f64();
         let (lanes, peak) = (gpu.last_lanes(), gpu.peak_used_bytes);
         ctx.note_used_vram(peak);
@@ -461,8 +493,14 @@ pub(crate) fn solve_two_passes(
     let _ = &backend;
     let t = Instant::now();
     let mut cpu_ind = CpuPoints { parallel: true };
-    let independent =
-        solve_points_with_optional_warm_seed(&mut cpu_ind, problem, prec, jobs, warm)?;
+    let independent = solve_points_with_optional_warm_seed(
+        &mut cpu_ind,
+        problem,
+        prec,
+        jobs,
+        warm,
+        false,
+    )?;
     let independent_s = t.elapsed().as_secs_f64();
     let mut cpu = CpuBatchedPoints {
         lanes,
@@ -470,7 +508,7 @@ pub(crate) fn solve_two_passes(
     };
     let t = Instant::now();
     let batched =
-        solve_points_with_optional_warm_seed(&mut cpu, problem, prec, jobs, warm)?;
+        solve_points_with_optional_warm_seed(&mut cpu, problem, prec, jobs, warm, false)?;
     Ok(TwoPasses {
         independent,
         independent_s,

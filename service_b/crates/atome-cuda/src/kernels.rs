@@ -175,6 +175,22 @@ pub struct GpuKernelLibrary {
     pub sp3_pcg_init_res_precond_lanes_f32_f64: cudarc::driver::CudaFunction,
     /// Lane-batched `sp3_pcg_init_scalars_tol_f64` with per-lane tolerances.
     pub sp3_pcg_init_scalars_tol_lanes_f64: cudarc::driver::CudaFunction,
+    /// Compact `SP3` (`C18`) `SpMV` streaming `[diag: 4*nc | off: 2*n_off]`.
+    pub sp3_compact_spmv_f64: cudarc::driver::CudaFunction,
+    /// Direct `O(1)` compact `SP3` `f32` `2x2` diagonal-block inverse extraction.
+    pub sp3_compact_extract_diag_inv_f32: cudarc::driver::CudaFunction,
+    /// Direct `O(1)` compact `SP3` `f64` `2x2` diagonal-block inverse extraction.
+    pub sp3_compact_extract_diag_inv_f64: cudarc::driver::CudaFunction,
+    /// Compact `SP3` PCG init residual + `f32` preconditioner + `(bb, rr, rz)` reductions.
+    pub sp3_compact_pcg_init_res_precond_f32_f64: cudarc::driver::CudaFunction,
+    /// Compact `SP3` PCG init residual + `f64` preconditioner + `(bb, rr, rz)` reductions.
+    pub sp3_compact_pcg_init_res_precond_f64_f64: cudarc::driver::CudaFunction,
+    /// Compact `SP3` fused `SpMV` + `<p, A p>` reduction + `alpha` update.
+    pub sp3_compact_spmv_dot_alpha_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched compact `SP3` PCG init residual + `f32` preconditioner.
+    pub sp3_compact_pcg_init_res_precond_lanes_f32_f64: cudarc::driver::CudaFunction,
+    /// Lane-batched compact `SP3` fused `SpMV` + `<p, A p>` reduction + `alpha` update.
+    pub sp3_compact_spmv_dot_alpha_lanes_f64: cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -231,6 +247,18 @@ pub struct GpuKernelLibrary {
     pub coarse_bicg_p_f64: cudarc::driver::CudaFunction,
     /// Coarse solver (L1): single-CTA persistent bit-exact Jacobi `BiCGSTAB`.
     pub coarse_bicgstab_1block_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (G2): multi-block `BiCGSTAB` init residual + scalars.
+    pub coarse_bicg_init_r_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (G2): multi-block `BiCGSTAB` `p` update + Jacobi `y`.
+    pub coarse_bicg_p_y_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (G2): multi-block `BiCGSTAB` `v = A y` + `<v, r0>` + `alpha`.
+    pub coarse_bicg_spmv_rv_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (G2): multi-block `BiCGSTAB` `s = r - alpha v` + Jacobi `z`.
+    pub coarse_bicg_s_z_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (G2): multi-block `BiCGSTAB` `t = A z` + `(t.t, t.s, s.s)` + `omega`.
+    pub coarse_bicg_spmv_ts_f64: cudarc::driver::CudaFunction,
+    /// Coarse solver (G2): multi-block `BiCGSTAB` `x`/`r` update + `<r, r0>` + `beta`.
+    pub coarse_bicg_xr_rho_f64: cudarc::driver::CudaFunction,
     /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
     pub nvrtc_init_s: f64,
     /// Number of NVRTC modules served from SHA-256 disk PTX cache.
@@ -437,6 +465,35 @@ impl GpuKernelLibrary {
                 &m_sp3,
                 "sp3_pcg_init_scalars_tol_lanes_f64",
             )?,
+            sp3_compact_spmv_f64: load_fn(&m_sp3, "sp3_compact_spmv_f64")?,
+            sp3_compact_extract_diag_inv_f32: load_fn(
+                &m_sp3,
+                "sp3_compact_extract_diag_inv_f32",
+            )?,
+            sp3_compact_extract_diag_inv_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_extract_diag_inv_f64",
+            )?,
+            sp3_compact_pcg_init_res_precond_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_pcg_init_res_precond_f32_f64",
+            )?,
+            sp3_compact_pcg_init_res_precond_f64_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_pcg_init_res_precond_f64_f64",
+            )?,
+            sp3_compact_spmv_dot_alpha_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_spmv_dot_alpha_f64",
+            )?,
+            sp3_compact_pcg_init_res_precond_lanes_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_pcg_init_res_precond_lanes_f32_f64",
+            )?,
+            sp3_compact_spmv_dot_alpha_lanes_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_spmv_dot_alpha_lanes_f64",
+            )?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,
             subchannel_axial_march_block_f64: load_fn(
@@ -480,6 +537,12 @@ impl GpuKernelLibrary {
             coarse_bicg_xr_f64: load_fn(&m_res, "coarse_bicg_xr_f64")?,
             coarse_bicg_p_f64: load_fn(&m_res, "coarse_bicg_p_f64")?,
             coarse_bicgstab_1block_f64: load_fn(&m_res, "coarse_bicgstab_1block_f64")?,
+            coarse_bicg_init_r_f64: load_fn(&m_res, "coarse_bicg_init_r_f64")?,
+            coarse_bicg_p_y_f64: load_fn(&m_res, "coarse_bicg_p_y_f64")?,
+            coarse_bicg_spmv_rv_f64: load_fn(&m_res, "coarse_bicg_spmv_rv_f64")?,
+            coarse_bicg_s_z_f64: load_fn(&m_res, "coarse_bicg_s_z_f64")?,
+            coarse_bicg_spmv_ts_f64: load_fn(&m_res, "coarse_bicg_spmv_ts_f64")?,
+            coarse_bicg_xr_rho_f64: load_fn(&m_res, "coarse_bicg_xr_rho_f64")?,
             nvrtc_init_s: t_init.elapsed().as_secs_f64(),
             ptx_cache_hits: hits,
             ptx_cache_misses: misses,

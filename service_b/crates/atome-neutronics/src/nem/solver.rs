@@ -290,10 +290,11 @@ impl TrigonalNemSolver {
 
         let mut dhat = DhatState::new(mesh, xs, &scat_flat);
         let ts3 = prof_setup.then(std::time::Instant::now);
+        let is_warm_dhat = warm.is_some_and(|w| {
+            w.n_groups == ng && w.n_faces == nf && w.dhat_vals.len() == dhat.vals.len()
+        });
         if let Some(w) = warm
-            && w.n_groups == ng
-            && w.n_faces == nf
-            && w.dhat_vals.len() == dhat.vals.len()
+            && is_warm_dhat
         {
             dhat.seed_from_warm(mesh, &w.dhat_vals);
         }
@@ -390,6 +391,7 @@ impl TrigonalNemSolver {
                 &mut cmfd_accel,
                 &mut sweep_ws,
                 &mut dhat_scratch,
+                is_warm_dhat,
                 state,
                 offload,
             )?
@@ -810,7 +812,7 @@ impl TrigonalNemSolver {
         sweep_ws: &mut NemSweepWorkspace,
         dhat_scratch: &mut DhatScratch,
         work_vecs: (&mut [f64], &mut [f64], &mut [f64], &mut [f64]),
-        ctrl: (usize, bool, f64, &mut f64, &mut usize),
+        ctrl: (usize, bool, bool, f64, &mut f64, &mut usize),
         dhat_diag: (&mut f64, &mut Vec<f64>),
         state: (
             &mut Vec<f64>,
@@ -824,7 +826,14 @@ impl TrigonalNemSolver {
         timings: Option<&mut NemCycleTimings>,
     ) -> Result<(f64, f64, f64), NeutronicsError> {
         let (rhs_work, phi_work, q_work, fiss_rate) = work_vecs;
-        let (cycle, dhat_frozen, cmfd_omega, max_d_hat_residual, nodal_updates) = ctrl;
+        let (
+            cycle,
+            dhat_frozen,
+            is_warm_dhat,
+            cmfd_omega,
+            max_d_hat_residual,
+            nodal_updates,
+        ) = ctrl;
         let (last_max_ref, last_group_err) = dhat_diag;
         let (phi, q, k, k_prev, outer_rel, total_outer) = state;
         let ng = xs.n_groups;
@@ -832,8 +841,13 @@ impl TrigonalNemSolver {
         if !dhat_frozen {
             let t_dhat = prof.is_some().then(std::time::Instant::now);
             let mut sub_ns = [0_u64; 4];
+            let dhat_prev_res = if cycle == 0 && is_warm_dhat {
+                0.0
+            } else {
+                *max_d_hat_residual
+            };
             let (dh_res, eff_ref, worst, g_err) = perform_dhat_update(
-                &dhat_update_config(&self.config, *max_d_hat_residual),
+                &dhat_update_config(&self.config, dhat_prev_res),
                 mesh,
                 xs,
                 topo,
@@ -1008,6 +1022,7 @@ impl TrigonalNemSolver {
         cmfd: &mut Nem1gCmfdAccel,
         sweep_ws: &mut NemSweepWorkspace,
         dhat_scratch: &mut DhatScratch,
+        is_warm_dhat: bool,
         state: (
             &mut Vec<f64>,
             &mut Vec<f64>,
@@ -1077,9 +1092,9 @@ impl TrigonalNemSolver {
             // D_hat updates to cut D_hat+assembly work without slowing flux convergence.
             let skip_dhat = dhat_frozen
                 || (!ran_burst
-                    && cycle >= 4
+                    && cycle >= 3
                     && cycle % 2 == 1
-                    && *outer_rel > 1.0e-3
+                    && *outer_rel > 10.0 * tol.flux_tol
                     && max_d_hat_residual <= 0.5 * *outer_rel
                     && max_d_hat_residual > dhat_gate);
             ran_burst = false;
@@ -1101,6 +1116,7 @@ impl TrigonalNemSolver {
                 (
                     cycle,
                     skip_dhat,
+                    is_warm_dhat,
                     cmfd_omega,
                     &mut max_d_hat_residual,
                     &mut nodal_updates,

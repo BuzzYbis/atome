@@ -1542,3 +1542,429 @@ extern "C" __global__ __launch_bounds__(256) void sp3_pcg_init_scalars_tol_lanes
         partials + static_cast<long long>(lane) * part_stride,
         scalars + static_cast<long long>(lane) * 8);
 }
+
+// ============================================================================================
+// GPU CompactSp3 (L6 / C18): off-diagonal 2x2 FVM-SP3 blocks have zero moment coupling
+// (b[1] == 0, b[2] == 0). Packing `[diag: 4*n_cells | off_vals: 2*n_off]` with strict
+// lower/diagonal/upper split (`off_ptr`, `lower_end`, `off_cols`) cuts matrix bytes by ~42%
+// while keeping the exact IEEE-754 summation order of the full BSR kernels.
+// ============================================================================================
+
+__device__ __forceinline__ void compact_sp3_row_spmv(
+    long long i,
+    int n_cells,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const double* __restrict__ x,
+    double& s0,
+    double& s1) {
+    int s = off_ptr[i];
+    int m = lower_end[i];
+    int e = off_ptr[i + 1];
+    const double* off_base = compact_vals + static_cast<long long>(n_cells) * 4;
+    double acc0 = 0.0;
+    double acc1 = 0.0;
+    for (int k = s; k < m; ++k) {
+        long long col2 = static_cast<long long>(off_cols[k]) * 2;
+        const double* v = off_base + static_cast<long long>(k) * 2;
+        acc0 += v[0] * x[col2];
+        acc1 += v[1] * x[col2 + 1];
+    }
+    const double* b = compact_vals + i * 4;
+    long long i2 = i * 2;
+    double x0 = x[i2];
+    double x1 = x[i2 + 1];
+    acc0 += b[0] * x0 + b[1] * x1;
+    acc1 += b[2] * x0 + b[3] * x1;
+    for (int k = m; k < e; ++k) {
+        long long col2 = static_cast<long long>(off_cols[k]) * 2;
+        const double* v = off_base + static_cast<long long>(k) * 2;
+        acc0 += v[0] * x[col2];
+        acc1 += v[1] * x[col2 + 1];
+    }
+    s0 = acc0;
+    s1 = acc1;
+}
+
+template <typename OutT>
+__device__ __forceinline__ void sp3_compact_extract_diag_inv_body(
+    int n_cells,
+    const double* __restrict__ compact_vals,
+    OutT* __restrict__ diag_inv) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_cells) {
+        return;
+    }
+    long long dst = i * 4;
+    double b0 = compact_vals[dst];
+    double b1 = compact_vals[dst + 1];
+    double b2 = compact_vals[dst + 2];
+    double b3 = compact_vals[dst + 3];
+    double det = b0 * b3 - b1 * b2;
+    if (!isfinite(det) || (det > -1.0e-30 && det < 1.0e-30)) {
+        diag_inv[dst] = static_cast<OutT>(1.0);
+        diag_inv[dst + 1] = static_cast<OutT>(0.0);
+        diag_inv[dst + 2] = static_cast<OutT>(0.0);
+        diag_inv[dst + 3] = static_cast<OutT>(1.0);
+        return;
+    }
+    double inv_det = 1.0 / det;
+    diag_inv[dst] = static_cast<OutT>(b3 * inv_det);
+    diag_inv[dst + 1] = static_cast<OutT>(-b1 * inv_det);
+    diag_inv[dst + 2] = static_cast<OutT>(-b2 * inv_det);
+    diag_inv[dst + 3] = static_cast<OutT>(b0 * inv_det);
+}
+
+template <typename InvT>
+__device__ __forceinline__ void sp3_compact_pcg_init_res_precond_body(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const InvT* __restrict__ diag_inv,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    __shared__ double s_bb[256];
+    __shared__ double s_rr[256];
+    __shared__ double s_rz[256];
+    int tid = static_cast<int>(threadIdx.x);
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + tid;
+    long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    double local_bb = 0.0;
+    double local_rr = 0.0;
+    double local_rz = 0.0;
+    for (long long i = idx; i < n_cells; i += stride) {
+        long long i2 = i * 2;
+        double b0 = b[i2];
+        double b1 = b[i2 + 1];
+        local_bb += b0 * b0 + b1 * b1;
+        double r0 = b0;
+        double r1 = b1;
+        if (cold_start != 0) {
+            x[i2] = 0.0;
+            x[i2 + 1] = 0.0;
+        } else {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            compact_sp3_row_spmv(
+                i, n_cells, off_ptr, lower_end, off_cols, compact_vals, x, s0, s1);
+            r0 = b0 - s0;
+            r1 = b1 - s1;
+        }
+        r[i2] = r0;
+        r[i2 + 1] = r1;
+
+        double z0 = 0.0;
+        double z1 = 0.0;
+        diag_precond2x2<InvT>(i, diag_inv, r0, r1, z0, z1);
+        z[i2] = z0;
+        z[i2 + 1] = z1;
+        p[i2] = z0;
+        p[i2 + 1] = z1;
+        local_rr += r0 * r0 + r1 * r1;
+        local_rz += r0 * z0 + r1 * z1;
+    }
+    double r_bb = 0.0;
+    double r_rr = 0.0;
+    double r_rz = 0.0;
+    sp3_block_reduce_sum3_256(local_bb, local_rr, local_rz, s_bb, s_rr, s_rz, r_bb, r_rr, r_rz);
+    if (tid == 0) {
+        long long gdim = static_cast<long long>(gridDim.x);
+        block_partials_bb_rr_rz[blockIdx.x] = r_bb;
+        block_partials_bb_rr_rz[gdim + blockIdx.x] = r_rr;
+        block_partials_bb_rr_rz[2 * gdim + blockIdx.x] = r_rz;
+    }
+}
+
+__device__ __forceinline__ void pcg_compact_spmv_dot_alpha_body(
+    int n_cells,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const double* __restrict__ x,
+    double* __restrict__ scalars,
+    double* __restrict__ y,
+    double* __restrict__ block_partials,
+    int* __restrict__ ticket) {
+    if (scalars[SCALAR_DONE_FLAG] != SCALAR_STATUS_RUN) {
+        return;
+    }
+    __shared__ double sdata[256];
+    __shared__ int s_last;
+    int tid = static_cast<int>(threadIdx.x);
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + tid;
+    long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    double local_dot = 0.0;
+    for (long long i = idx; i < n_cells; i += stride) {
+        double s0 = 0.0;
+        double s1 = 0.0;
+        compact_sp3_row_spmv(
+            i, n_cells, off_ptr, lower_end, off_cols, compact_vals, x, s0, s1);
+        long long i2 = i * 2;
+        y[i2] = s0;
+        y[i2 + 1] = s1;
+        local_dot += x[i2] * s0 + x[i2 + 1] * s1;
+    }
+    double r = sp3_block_reduce_sum_256(local_dot, sdata);
+    if (tid == 0) {
+        block_partials[blockIdx.x] = r;
+        __threadfence();
+        s_last = (atomicAdd(ticket, 1) == static_cast<int>(gridDim.x) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_last == 0) {
+        return;
+    }
+    __threadfence();
+    int n_blocks = static_cast<int>(gridDim.x);
+    double local_sum = 0.0;
+    for (int i = tid; i < n_blocks; i += SP3_BLOCK) {
+        local_sum += __ldcg(block_partials + i);
+    }
+    double pap = sp3_block_reduce_sum_256(local_sum, sdata);
+    if (tid == 0) {
+        scalars[SCALAR_PAP] = pap;
+        if (isfinite(pap) && pap > 0.0) {
+            scalars[SCALAR_ALPHA] = scalars[SCALAR_RZ_CUR] / pap;
+            scalars[SCALAR_ACTIVE_ITERS] += 1.0;
+        } else {
+            scalars[SCALAR_ALPHA] = 0.0;
+            scalars[SCALAR_DONE_FLAG] = SCALAR_STATUS_BREAKDOWN;
+        }
+        *ticket = 0;
+    }
+}
+
+/*@
+  context_everywhere n_cells >= 0;
+  requires \pointer(off_ptr, n_cells + 1, read) && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(compact_vals, 4 * n_cells + 2 * off_ptr[n_cells], read)
+        && \pointer(x, 2 * n_cells, read) && \pointer(y, 2 * n_cells, write);
+  ensures thread i writes y[2*i..+2] equal to compact lower/diag/upper SP3 SpMV;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_spmv_f64(
+    int n_cells,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const double* __restrict__ x,
+    double* __restrict__ y) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_cells) {
+        return;
+    }
+    double s0 = 0.0;
+    double s1 = 0.0;
+    compact_sp3_row_spmv(
+        i, n_cells, off_ptr, lower_end, off_cols, compact_vals, x, s0, s1);
+    long long i2 = i * 2;
+    y[i2] = s0;
+    y[i2 + 1] = s1;
+}
+
+/*@
+  context_everywhere n_cells >= 0;
+  requires \pointer(compact_vals, 4 * n_cells, read) && \pointer(diag_inv_f32, 4 * n_cells, write);
+  ensures diag_inv_f32[4*i..+4] contains the inverse of compact diagonal block i narrowed to FP32;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_extract_diag_inv_f32(
+    int n_cells,
+    const double* __restrict__ compact_vals,
+    float* __restrict__ diag_inv_f32) {
+    sp3_compact_extract_diag_inv_body<float>(n_cells, compact_vals, diag_inv_f32);
+}
+
+/*@
+  context_everywhere n_cells >= 0;
+  requires \pointer(compact_vals, 4 * n_cells, read) && \pointer(diag_inv_f64, 4 * n_cells, write);
+  ensures diag_inv_f64[4*i..+4] contains the inverse of compact diagonal block i in FP64;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_extract_diag_inv_f64(
+    int n_cells,
+    const double* __restrict__ compact_vals,
+    double* __restrict__ diag_inv_f64) {
+    sp3_compact_extract_diag_inv_body<double>(n_cells, compact_vals, diag_inv_f64);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(off_ptr, n_cells + 1, read) && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(compact_vals, 4 * n_cells + 2 * off_ptr[n_cells], read)
+        && \pointer(diag_inv_f32, 4 * n_cells, read)
+        && \pointer(b, 2 * n_cells, read) && \pointer(x, 2 * n_cells, write)
+        && \pointer(r, 2 * n_cells, write) && \pointer(z, 2 * n_cells, write)
+        && \pointer(p, 2 * n_cells, write) && \pointer(block_partials_bb_rr_rz, 3 * gridDim.x, write);
+  ensures block_partials_bb_rr_rz holds per-block sums for <b,b>, <r,r>, and <r,z>;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_pcg_init_res_precond_f32_f64(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const float* __restrict__ diag_inv_f32,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    sp3_compact_pcg_init_res_precond_body<float>(
+        n_cells, cold_start, off_ptr, lower_end, off_cols, compact_vals, diag_inv_f32, b, x, r,
+        z, p, block_partials_bb_rr_rz);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(off_ptr, n_cells + 1, read) && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(compact_vals, 4 * n_cells + 2 * off_ptr[n_cells], read)
+        && \pointer(diag_inv_f64, 4 * n_cells, read)
+        && \pointer(b, 2 * n_cells, read) && \pointer(x, 2 * n_cells, write)
+        && \pointer(r, 2 * n_cells, write) && \pointer(z, 2 * n_cells, write)
+        && \pointer(p, 2 * n_cells, write) && \pointer(block_partials_bb_rr_rz, 3 * gridDim.x, write);
+  ensures block_partials_bb_rr_rz holds per-block sums for <b,b>, <r,r>, and <r,z>;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_pcg_init_res_precond_f64_f64(
+    int n_cells,
+    int cold_start,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const double* __restrict__ diag_inv_f64,
+    const double* __restrict__ b,
+    double* __restrict__ x,
+    double* __restrict__ r,
+    double* __restrict__ z,
+    double* __restrict__ p,
+    double* __restrict__ block_partials_bb_rr_rz) {
+    sp3_compact_pcg_init_res_precond_body<double>(
+        n_cells, cold_start, off_ptr, lower_end, off_cols, compact_vals, diag_inv_f64, b, x, r,
+        z, p, block_partials_bb_rr_rz);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256;
+  requires \pointer(off_ptr, n_cells + 1, read) && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(compact_vals, 4 * n_cells + 2 * off_ptr[n_cells], read)
+        && \pointer(x, 2 * n_cells, read)
+        && \pointer(scalars, 8, write) && \pointer(y, 2 * n_cells, write)
+        && \pointer(block_partials, gridDim.x, write) && \pointer(ticket, 1, write) && *ticket == 0;
+  ensures fused compact SpMV + <p,Ap> reduction and alpha update matching BSR variant bit for bit;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_spmv_dot_alpha_f64(
+    int n_cells,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const double* __restrict__ compact_vals,
+    const double* __restrict__ x,
+    double* __restrict__ scalars,
+    double* __restrict__ y,
+    double* __restrict__ block_partials,
+    int* __restrict__ ticket) {
+    pcg_compact_spmv_dot_alpha_body(
+        n_cells, off_ptr, lower_end, off_cols, compact_vals, x, scalars, y, block_partials,
+        ticket);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256 && part_stride >= 3 * gridDim.x;
+  requires \pointer(off_ptr, n_cells + 1, read) && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(vals_ptrs, gridDim.y, read) && \pointer(inv_ptrs, gridDim.y, read)
+        && \pointer(b_ptrs, gridDim.y, read) && \pointer(x_ptrs, gridDim.y, read)
+        && \pointer(r_ptrs, gridDim.y, read) && \pointer(z_ptrs, gridDim.y, read)
+        && \pointer(p_ptrs, gridDim.y, read) && \pointer(lane_on, gridDim.y, read)
+        && \pointer(partials, part_stride * gridDim.y, write);
+  ensures enabled lane l: sp3_compact_pcg_init_res_precond_f32_f64 (warm) on its buffers;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_pcg_init_res_precond_lanes_f32_f64(
+    int n_cells,
+    int part_stride,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const unsigned long long* __restrict__ vals_ptrs,
+    const unsigned long long* __restrict__ inv_ptrs,
+    const unsigned long long* __restrict__ b_ptrs,
+    const unsigned long long* __restrict__ x_ptrs,
+    const unsigned long long* __restrict__ r_ptrs,
+    const unsigned long long* __restrict__ z_ptrs,
+    const unsigned long long* __restrict__ p_ptrs,
+    const int* __restrict__ lane_on,
+    double* __restrict__ partials) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    sp3_compact_pcg_init_res_precond_body<float>(
+        n_cells,
+        0,
+        off_ptr,
+        lower_end,
+        off_cols,
+        reinterpret_cast<const double*>(vals_ptrs[lane]),
+        reinterpret_cast<const float*>(inv_ptrs[lane]),
+        reinterpret_cast<const double*>(b_ptrs[lane]),
+        reinterpret_cast<double*>(x_ptrs[lane]),
+        reinterpret_cast<double*>(r_ptrs[lane]),
+        reinterpret_cast<double*>(z_ptrs[lane]),
+        reinterpret_cast<double*>(p_ptrs[lane]),
+        partials + static_cast<long long>(lane) * part_stride);
+}
+
+/*@
+  context_everywhere n_cells >= 0 && blockDim.x == 256 && part_stride >= 2 * gridDim.x;
+  requires \pointer(off_ptr, n_cells + 1, read) && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(vals_ptrs, gridDim.y, read) && \pointer(p_ptrs, gridDim.y, read)
+        && \pointer(ap_ptrs, gridDim.y, read) && \pointer(lane_on, gridDim.y, read)
+        && \pointer(scalars, 8 * gridDim.y, write)
+        && \pointer(partials, part_stride * gridDim.y, write) && \pointer(tickets, gridDim.y, write);
+  ensures enabled lane l: sp3_compact_spmv_dot_alpha_f64 on its buffers;
+@*/
+extern "C" __global__ __launch_bounds__(256) void sp3_compact_spmv_dot_alpha_lanes_f64(
+    int n_cells,
+    int part_stride,
+    const int* __restrict__ off_ptr,
+    const int* __restrict__ lower_end,
+    const int* __restrict__ off_cols,
+    const unsigned long long* __restrict__ vals_ptrs,
+    const unsigned long long* __restrict__ p_ptrs,
+    const unsigned long long* __restrict__ ap_ptrs,
+    const int* __restrict__ lane_on,
+    double* __restrict__ scalars,
+    double* __restrict__ partials,
+    int* __restrict__ tickets) {
+    int lane = static_cast<int>(blockIdx.y);
+    if (lane_on[lane] == 0) {
+        return;
+    }
+    pcg_compact_spmv_dot_alpha_body(
+        n_cells,
+        off_ptr,
+        lower_end,
+        off_cols,
+        reinterpret_cast<const double*>(vals_ptrs[lane]),
+        reinterpret_cast<const double*>(p_ptrs[lane]),
+        scalars + static_cast<long long>(lane) * 8,
+        reinterpret_cast<double*>(ap_ptrs[lane]),
+        partials + static_cast<long long>(lane) * part_stride,
+        tickets + lane);
+}

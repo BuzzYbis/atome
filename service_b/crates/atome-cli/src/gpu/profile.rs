@@ -16,9 +16,7 @@ use atome_cuda::gpu_bench::{
     query_device_peak_spec, read_micro_bench_csv, stage_rows_from_spx33g,
     write_micro_bench_csv, write_precond_ablation_csv, write_stage_breakdown_csv,
 };
-use atome_cuda::{
-    GpuCram16Engine, GpuSp3Solver, GpuSubchannelEngine, PrecondPrecision,
-};
+use atome_cuda::{GpuCram16Engine, GpuSp3Solver, GpuSubchannelEngine, PrecondPrecision};
 use atome_data::{AssemblyZone, EigenTol, GpuBufferLayout};
 use atome_kernel::axial::axial_zone_layers;
 use atome_kernel::cast::usize_to_f64;

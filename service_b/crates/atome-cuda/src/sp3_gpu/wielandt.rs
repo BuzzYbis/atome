@@ -479,10 +479,10 @@ impl<'a> GpuWielandt<'a> {
             )?;
             let s_g = s.slice(g * dof_g..(g + 1) * dof_g);
             let bsr = cached.prepare_group(self.lib, &self.stream, g, &mut moved)?;
-            self.sp3.launch_bsr_spmv_view(
+            self.sp3.launch_bsr_or_compact_spmv_view(
                 &self.stream,
                 nc,
-                (bsr.rp, bsr.ci, bsr.vals),
+                &bsr,
                 &s_g,
                 &mut ws.ap,
             )?;
@@ -557,10 +557,10 @@ impl<'a> GpuWielandt<'a> {
             )?;
             let x_g = bufs.d_x_all.slice(g * dof_g..(g + 1) * dof_g);
             let bsr = cached.prepare_group(self.lib, &self.stream, g, &mut moved)?;
-            self.sp3.launch_bsr_spmv_view(
+            self.sp3.launch_bsr_or_compact_spmv_view(
                 &self.stream,
                 nc,
-                (bsr.rp, bsr.ci, bsr.vals),
+                &bsr,
                 &x_g,
                 &mut ws.ap,
             )?;

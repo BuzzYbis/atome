@@ -1592,6 +1592,19 @@ fn prepare_m8b_conf1_setup(
     Ok((conf1, mesh_label, eff_nz, t_host.elapsed().as_secs_f64()))
 }
 
+/// Reads `"num_groups": <u64>` from a bundle `manifest.json` without an external JSON crate.
+fn manifest_num_groups(path: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let after_key = text.split("\"num_groups\"").nth(1)?;
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let digits: String = after_colon
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<usize>().ok()
+}
+
 /// Accumulates analytical device-memory traffic and sweep timing from optional forward/adjoint
 /// resident GPU solves into `ctx`.
 fn record_resident_kernel_stats(
@@ -1693,11 +1706,13 @@ fn execute_m8b_gpu_stages(
     );
     let _ = std::io::stdout().flush();
 
-    let spx33g = run_spx_33g_tier2b_scale_bench(
-        ctx,
-        prec,
-        bundle_dir.filter(|_| conf1.n_groups == 33),
-    )?;
+    let bundle_33g = bundle_dir.filter(|dir| {
+        if conf1.n_groups == 33 {
+            return true;
+        }
+        manifest_num_groups(&dir.join("manifest.json")) == Some(33)
+    });
+    let spx33g = run_spx_33g_tier2b_scale_bench(ctx, prec, bundle_33g)?;
     host_setup_s += spx33g.host_setup_s;
     println!(
         "[m8b_bench] 33G Tier2b ({}x33G, {}) OK in {:.2}s k={:.7}",

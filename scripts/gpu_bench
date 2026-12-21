@@ -30,6 +30,8 @@ Options:
   --cram-zones <N>       Independent burnup zones for CRAM-16 benchmark (default: 2048)
   --bundle <dir>         Optional 33-group NuclearDataBundle directory for real XS profiling
   --batch <B>            Replica batch size hook 1..=64 (default: 1)
+  --launch-skip <N>      Number of kernel launches to skip in --mode counters (default: 0)
+  --launch-count <N>     Max kernel launches to profile in --mode counters (default: 20; 0=unlimited)
   --device <ID>          CUDA device ordinal (default: 0)
   --dry-run              Print commands without executing them
   -h, --help             Show this help message
@@ -49,6 +51,8 @@ CRAM_ZONES="2048"
 PRECOND=""
 BUNDLE_DIR=""
 BATCH="1"
+NCU_LAUNCH_SKIP="0"
+NCU_LAUNCH_COUNT=""
 DEVICE="0"
 DRY_RUN=0
 POSITIONAL_SET=0
@@ -117,6 +121,16 @@ while [[ $# -gt 0 ]]; do
     --batch)
       [[ $# -ge 2 ]] || { echo "error: --batch requires an integer" >&2; exit 2; }
       BATCH="$2"
+      shift 2
+      ;;
+    --launch-skip)
+      [[ $# -ge 2 ]] || { echo "error: --launch-skip requires an integer" >&2; exit 2; }
+      NCU_LAUNCH_SKIP="$2"
+      shift 2
+      ;;
+    --launch-count)
+      [[ $# -ge 2 ]] || { echo "error: --launch-count requires an integer" >&2; exit 2; }
+      NCU_LAUNCH_COUNT="$2"
       shift 2
       ;;
     --device)
@@ -268,6 +282,12 @@ if [[ "${MODE}" == "counters" ]]; then
     EFFECTIVE_KERNELS="spmv"
     echo "[gpu_bench] --mode counters narrowed --kernels all -> spmv (pass --kernels <name> to focus another kernel)"
   fi
+  if [[ ",${EFFECTIVE_KERNELS}," == *",spx33g,"* ]]; then
+    echo "[gpu_bench] warning: --kernels includes spx33g under --mode counters (thousands of launches); capping with --launch-count" >&2
+  fi
+  if [[ -z "${NCU_LAUNCH_COUNT}" ]]; then
+    NCU_LAUNCH_COUNT="20"
+  fi
   EFFECTIVE_ITERS=1
   EFFECTIVE_WARMUP=1
 fi
@@ -326,9 +346,16 @@ case "${MODE}" in
       echo "error: Nsight Compute 'ncu' not found on PATH" >&2
       exit 1
     fi
+    NCU_ARGS=(
+      --set full
+      --force-overwrite
+      --launch-skip "${NCU_LAUNCH_SKIP}"
+    )
+    if [[ "${NCU_LAUNCH_COUNT}" -gt 0 ]]; then
+      NCU_ARGS+=(--launch-count "${NCU_LAUNCH_COUNT}")
+    fi
     run_cmd ncu \
-      --set full \
-      --force-overwrite \
+      "${NCU_ARGS[@]}" \
       -o "${OUT_DIR}/ncu_counters" \
       -- "${ATOME_BIN}" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
     ;;

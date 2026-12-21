@@ -301,7 +301,9 @@ mod tests {
         assert!(validate_embedded_kernels_metadata());
         assert!(!is_nvrtc_header_free_clean("double x = NAN;"));
         assert!(!is_nvrtc_header_free_clean("double x = std::sqrt(1.0);"));
-        assert!(is_nvrtc_header_free_clean("// NAN in comment\ndouble x = 0.0;"));
+        assert!(is_nvrtc_header_free_clean(
+            "// NAN in comment\ndouble x = 0.0;"
+        ));
         assert!(is_nvrtc_header_free_clean("double my_NAN_val = 0.0;"));
         assert_eq!(cram_chunk_zones(16, 64).unwrap(), 64);
         assert_eq!(

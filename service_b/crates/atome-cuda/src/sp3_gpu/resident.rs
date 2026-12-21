@@ -415,15 +415,13 @@ impl Kern<'_> {
             .launch(Self::grid(nc)?, BLOCK)
     }
 
-    /// `(a.a, a.b, b.b)`: block partials summed on the host in block order.
-    fn dot3(
+    /// Launches `cmfd_dot3_partials_f64` for `(a.a, a.b, b.b)` and returns the block count `g`.
+    fn launch_dot3_partials(
         &self,
         a: &CudaSlice<f64>,
         b: &CudaSlice<f64>,
         part: &mut CudaSlice<f64>,
-        host_part: &mut [f64],
-        stats: &mut ResidentGpuStats,
-    ) -> Result<[f64; 3], CudaError> {
+    ) -> Result<usize, CudaError> {
         let n = self.c.total;
         let (grid, g) = Self::reduce_grid(n)?;
         CheckedLaunch::new(
@@ -436,14 +434,32 @@ impl Kern<'_> {
         .src_f64(b, n)
         .dst_f64(part, 3 * g)
         .launch(grid, BLOCK)?;
-        self.read(part, &mut host_part[..3 * g], stats)?;
+        Ok(g)
+    }
+
+    /// Sums block-ordered `[a.a, a.b, b.b]` triples downloaded from `cmfd_dot3_partials_f64`.
+    fn sum_dot3_host(host_part: &[f64]) -> [f64; 3] {
         let mut s = [0.0_f64; 3];
-        for blk in host_part[..3 * g].as_chunks::<3>().0 {
+        for blk in host_part.as_chunks::<3>().0 {
             s[0] += blk[0];
             s[1] += blk[1];
             s[2] += blk[2];
         }
-        Ok(s)
+        s
+    }
+
+    /// `(a.a, a.b, b.b)`: block partials summed on the host in block order.
+    fn dot3(
+        &self,
+        a: &CudaSlice<f64>,
+        b: &CudaSlice<f64>,
+        part: &mut CudaSlice<f64>,
+        host_part: &mut [f64],
+        stats: &mut ResidentGpuStats,
+    ) -> Result<[f64; 3], CudaError> {
+        let g = self.launch_dot3_partials(a, b, part)?;
+        self.read(part, &mut host_part[..3 * g], stats)?;
+        Ok(Self::sum_dot3_host(&host_part[..3 * g]))
     }
 
     /// Downloads `out.len()` reduction partials from `part` and updates `stats.bytes_moved`.
@@ -503,13 +519,7 @@ fn device_residual_sq(
         )?;
         let x_g = x.slice(g * dof_g..(g + 1) * dof_g);
         let bsr = cached.prepare_group(k.lib, k.stream, g, &mut moved)?;
-        sp3.launch_bsr_spmv_view(
-            k.stream,
-            nc,
-            (bsr.rp, bsr.ci, bsr.vals),
-            &x_g,
-            &mut ws.ap,
-        )?;
+        sp3.launch_bsr_or_compact_spmv_view(k.stream, nc, &bsr, &x_g, &mut ws.ap)?;
         CheckedLaunch::new(
             k.stream,
             &k.lib.cmfd_sub_sq_partials_f64,
@@ -901,11 +911,11 @@ impl<'a> GpuResidentCmfd<'a> {
         k.scale(inv, q)
     }
 
-    /// Device-only restriction of `phi` into `out` (ignores host views; shared by streaming batched CMFD).
-    pub(crate) fn restrict_device(
+    /// Launches the three device restriction kernels without synchronizing, returning
+    /// `(n_nodes, n_faces, t0)` for [`Self::finish_restrict_device`].
+    pub(super) fn launch_restrict_device_async(
         &mut self,
-        out: &mut CoarseRestriction,
-    ) -> Result<(), CudaError> {
+    ) -> Result<(usize, usize, std::time::Instant), CudaError> {
         let t0 = std::time::Instant::now();
         let (nc, ng, nn) = (self.c.n_cells, self.c.n_groups, self.c.n_nodes);
         let xs_len = nc * ng;
@@ -982,6 +992,18 @@ impl<'a> GpuResidentCmfd<'a> {
         .src_f64(&self.phi, self.c.total)
         .dst_f64(&mut self.j0, n_faces)
         .launch(Kern::grid(n_faces)?, BLOCK)?;
+        Ok((nn, n_faces, t0))
+    }
+
+    /// Downloads node aggregates and coarse-face currents queued by
+    /// [`Self::launch_restrict_device_async`].
+    pub(super) fn finish_restrict_device(
+        &mut self,
+        nn: usize,
+        n_faces: usize,
+        t0: std::time::Instant,
+        out: &mut CoarseRestriction,
+    ) -> Result<(), CudaError> {
         self.stream
             .memcpy_dtoh(&self.node_out.slice(..7 * nn), &mut self.host_node)
             .map_err(|e| dev_err("node download", e))?;
@@ -1009,6 +1031,200 @@ impl<'a> GpuResidentCmfd<'a> {
             .saturating_add((7 * nn + n_faces) * 8);
         self.stats.restrict_ns = self.stats.restrict_ns.saturating_add(elapsed_ns(t0));
         Ok(())
+    }
+
+    /// Device-only restriction of `phi` into `out` (ignores host views; shared by streaming batched CMFD).
+    pub(crate) fn restrict_device(
+        &mut self,
+        out: &mut CoarseRestriction,
+    ) -> Result<(), CudaError> {
+        let (nn, n_faces, t0) = self.launch_restrict_device_async()?;
+        self.finish_restrict_device(nn, n_faces, t0, out)
+    }
+
+    /// Launches prolongation, fission, and norm reduction partials without synchronizing.
+    pub(super) fn launch_prolong_work_async(
+        &mut self,
+        ratio: &[f64],
+    ) -> Result<usize, CudaError> {
+        let t0 = std::time::Instant::now();
+        self.stream
+            .memcpy_htod(ratio, &mut self.ratio)
+            .map_err(|e| dev_err("ratio upload", e))?;
+        self.stats.bytes_moved = self.stats.bytes_moved.saturating_add(ratio.len() * 8);
+        self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
+        let n_pairs = self.c.n_cells * self.c.n_groups;
+        if self.c.var_partition {
+            CheckedLaunch::new(
+                &self.stream,
+                &self.lib.cmfd_prolong_var_f64,
+                "cmfd_prolong_var_f64",
+            )?
+            .int(&self.c.nc)
+            .int(&self.c.ng)
+            .src_i32(&self.t.cell_to_node, self.c.n_cells)
+            .src_f64(&self.ratio, self.c.n_nodes)
+            .src_f64(&self.phi, self.c.total)
+            .dst_f64(&mut self.phi_w, self.c.total)
+            .launch(Kern::grid(n_pairs)?, BLOCK)?;
+        } else {
+            CheckedLaunch::new(
+                &self.stream,
+                &self.lib.cmfd_prolong_f64,
+                "cmfd_prolong_f64",
+            )?
+            .int(&self.c.nc)
+            .int(&self.c.ng)
+            .int(&self.c.block)
+            .src_f64(&self.ratio, self.c.n_nodes)
+            .src_f64(&self.phi, self.c.total)
+            .dst_f64(&mut self.phi_w, self.c.total)
+            .launch(Kern::grid(n_pairs)?, BLOCK)?;
+        }
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        k.fission(&self.phi_w, &mut self.q_w)?;
+        k.launch_dot3_partials(&self.q_w, &self.q_w, &mut self.part)
+    }
+
+    /// Reads the prolongation fission-norm partials queued by [`Self::launch_prolong_work_async`]
+    /// and either normalizes `(phi_w, q_w)` or copies `(phi, q)` into the work pair.
+    pub(super) fn finish_prolong_work(&mut self, g: usize) -> Result<bool, CudaError> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
+        let qn = Kern::sum_dot3_host(&self.host_part[..3 * g])[0].sqrt();
+        if qn > 1.0e-30 && qn.is_finite() {
+            self.scale_pair(true, 1.0 / qn)?;
+            return Ok(true);
+        }
+        self.copy_phi_to_work()?;
+        Ok(false)
+    }
+
+    /// Copies `(phi, q)` into `(phi_w, q_w)` on device.
+    pub(super) fn copy_phi_to_work(&mut self) -> Result<(), CudaError> {
+        self.stream
+            .memcpy_dtod(&self.phi, &mut self.phi_w)
+            .map_err(|e| dev_err("work copy", e))?;
+        self.stream
+            .memcpy_dtod(&self.q, &mut self.q_w)
+            .map_err(|e| dev_err("work copy", e))
+    }
+
+    /// Launches `cmfd_delta_partials_f64` without synchronizing, returning block count `g`.
+    pub(super) fn launch_deltas_async(&mut self) -> Result<usize, CudaError> {
+        let n = self.c.total;
+        let (grid, g) = Kern::reduce_grid(n)?;
+        CheckedLaunch::new(
+            &self.stream,
+            &self.lib.cmfd_delta_partials_f64,
+            "cmfd_delta_partials_f64",
+        )?
+        .long(&self.c.total_l)
+        .src_f64(&self.phi_w, n)
+        .src_f64(&self.phi, n)
+        .src_f64(&self.q_w, n)
+        .src_f64(&self.q, n)
+        .dst_f64(&mut self.part, 3 * g)
+        .launch(grid, BLOCK)?;
+        Ok(g)
+    }
+
+    /// Downloads and reduces deltas queued by [`Self::launch_deltas_async`].
+    pub(super) fn finish_deltas(&mut self, g: usize) -> Result<(f64, f64), CudaError> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
+        // `cmfd_delta_partials_f64` emits `[max|dphi|, max|phi|, sum dq^2]` per block.
+        let (mut md, mut ma, mut sq) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for blk in self.host_part[..3 * g].as_chunks::<3>().0 {
+            md = md.max(blk[0]);
+            ma = ma.max(blk[1]);
+            sq += blk[2];
+        }
+        Ok((md / ma.max(1.0e-30), sq.sqrt()))
+    }
+
+    /// Launches fission-norm partials for `residual` without synchronizing.
+    pub(super) fn launch_residual_fnorm_async(&mut self) -> Result<usize, CudaError> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        k.launch_dot3_partials(&self.q, &self.q, &mut self.part)
+    }
+
+    /// Completes a residual evaluation after [`Self::launch_residual_fnorm_async`].
+    pub(super) fn finish_residual(
+        &mut self,
+        k_eig: f64,
+        g: usize,
+    ) -> Result<f64, atome_neutronics::NeutronicsError> {
+        let k = Kern {
+            lib: self.lib,
+            stream: &self.stream,
+            c: &self.c,
+            t: &self.t,
+        };
+        k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
+        let f_norm = Kern::sum_dot3_host(&self.host_part[..3 * g])[0].sqrt();
+        if f_norm <= 1.0e-30 || !f_norm.is_finite() {
+            return Err(atome_neutronics::NeutronicsError::NonConverged(
+                "fission source F * Phi vanished".to_owned(),
+            ));
+        }
+        let GpuSp3SessionCache {
+            cached,
+            ws,
+            dedup,
+            cmfd_bufs,
+            ..
+        } = &mut *self.cache;
+        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD session buffers".to_owned(),
+            )
+        })?;
+        let cached = cached.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD cached BSR".to_owned(),
+            )
+        })?;
+        let ws = ws.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD PCG workspace".to_owned(),
+            )
+        })?;
+        let dedup = dedup.as_ref().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "resident CMFD scatter".to_owned(),
+            )
+        })?;
+        k.scale_copy(1.0 / k_eig, &self.q, &mut bufs.d_rhs_all)?;
+        let sum = device_residual_sq(
+            &self.sp3,
+            &k,
+            (cached, ws, dedup),
+            (&bufs.d_rhs_all, &self.phi, &mut bufs.d_phi0_cell),
+            (&mut self.part, &mut self.host_part),
+            self.stats,
+        )?;
+        Ok(sum.sqrt() / f_norm)
     }
 }
 
@@ -1094,53 +1310,10 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
         ratio: Option<&[f64]>,
     ) -> Result<bool, atome_neutronics::NeutronicsError> {
         if let Some(ratio) = ratio {
-            let t0 = std::time::Instant::now();
-            self.stream
-                .memcpy_htod(ratio, &mut self.ratio)
-                .map_err(|e| dev_err("ratio upload", e))?;
-            self.stats.bytes_moved =
-                self.stats.bytes_moved.saturating_add(ratio.len() * 8);
-            self.stats.h2d_ns = self.stats.h2d_ns.saturating_add(elapsed_ns(t0));
-            let n_pairs = self.c.n_cells * self.c.n_groups;
-            if self.c.var_partition {
-                CheckedLaunch::new(
-                    &self.stream,
-                    &self.lib.cmfd_prolong_var_f64,
-                    "cmfd_prolong_var_f64",
-                )?
-                .int(&self.c.nc)
-                .int(&self.c.ng)
-                .src_i32(&self.t.cell_to_node, self.c.n_cells)
-                .src_f64(&self.ratio, self.c.n_nodes)
-                .src_f64(&self.phi, self.c.total)
-                .dst_f64(&mut self.phi_w, self.c.total)
-                .launch(Kern::grid(n_pairs)?, BLOCK)?;
-            } else {
-                CheckedLaunch::new(
-                    &self.stream,
-                    &self.lib.cmfd_prolong_f64,
-                    "cmfd_prolong_f64",
-                )?
-                .int(&self.c.nc)
-                .int(&self.c.ng)
-                .int(&self.c.block)
-                .src_f64(&self.ratio, self.c.n_nodes)
-                .src_f64(&self.phi, self.c.total)
-                .dst_f64(&mut self.phi_w, self.c.total)
-                .launch(Kern::grid(n_pairs)?, BLOCK)?;
-            }
-            let qn = self.fission_norm(true)?;
-            if qn > 1.0e-30 && qn.is_finite() {
-                self.scale_pair(true, 1.0 / qn)?;
-                return Ok(true);
-            }
+            let g = self.launch_prolong_work_async(ratio)?;
+            return Ok(self.finish_prolong_work(g)?);
         }
-        self.stream
-            .memcpy_dtod(&self.phi, &mut self.phi_w)
-            .map_err(|e| dev_err("work copy", e))?;
-        self.stream
-            .memcpy_dtod(&self.q, &mut self.q_w)
-            .map_err(|e| dev_err("work copy", e))?;
+        self.copy_phi_to_work()?;
         Ok(false)
     }
 
@@ -1166,35 +1339,8 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
     }
 
     fn deltas(&mut self) -> Result<(f64, f64), atome_neutronics::NeutronicsError> {
-        let n = self.c.total;
-        let (grid, g) = Kern::reduce_grid(n)?;
-        CheckedLaunch::new(
-            &self.stream,
-            &self.lib.cmfd_delta_partials_f64,
-            "cmfd_delta_partials_f64",
-        )?
-        .long(&self.c.total_l)
-        .src_f64(&self.phi_w, n)
-        .src_f64(&self.phi, n)
-        .src_f64(&self.q_w, n)
-        .src_f64(&self.q, n)
-        .dst_f64(&mut self.part, 3 * g)
-        .launch(grid, BLOCK)?;
-        let k = Kern {
-            lib: self.lib,
-            stream: &self.stream,
-            c: &self.c,
-            t: &self.t,
-        };
-        k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
-        // `cmfd_delta_partials_f64` emits `[max|dphi|, max|phi|, sum dq^2]` per block.
-        let (mut md, mut ma, mut sq) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for blk in self.host_part[..3 * g].as_chunks::<3>().0 {
-            md = md.max(blk[0]);
-            ma = ma.max(blk[1]);
-            sq += blk[2];
-        }
-        Ok((md / ma.max(1.0e-30), sq.sqrt()))
+        let g = self.launch_deltas_async()?;
+        Ok(self.finish_deltas(g)?)
     }
 
     fn commit(&mut self) {
@@ -1209,62 +1355,8 @@ impl ResidentCmfdBackend for GpuResidentCmfd<'_> {
     }
 
     fn residual(&mut self, k_eig: f64) -> Result<f64, atome_neutronics::NeutronicsError> {
-        let k = Kern {
-            lib: self.lib,
-            stream: &self.stream,
-            c: &self.c,
-            t: &self.t,
-        };
-        let [qq, _, _] = k.dot3(
-            &self.q,
-            &self.q,
-            &mut self.part,
-            &mut self.host_part,
-            self.stats,
-        )?;
-        let f_norm = qq.sqrt();
-        if f_norm <= 1.0e-30 || !f_norm.is_finite() {
-            return Err(atome_neutronics::NeutronicsError::NonConverged(
-                "fission source F * Phi vanished".to_owned(),
-            ));
-        }
-        let GpuSp3SessionCache {
-            cached,
-            ws,
-            dedup,
-            cmfd_bufs,
-            ..
-        } = &mut *self.cache;
-        let bufs = cmfd_bufs.as_mut().ok_or_else(|| {
-            atome_neutronics::NeutronicsError::InvalidInput(
-                "resident CMFD session buffers".to_owned(),
-            )
-        })?;
-        let cached = cached.as_mut().ok_or_else(|| {
-            atome_neutronics::NeutronicsError::InvalidInput(
-                "resident CMFD cached BSR".to_owned(),
-            )
-        })?;
-        let ws = ws.as_mut().ok_or_else(|| {
-            atome_neutronics::NeutronicsError::InvalidInput(
-                "resident CMFD PCG workspace".to_owned(),
-            )
-        })?;
-        let dedup = dedup.as_ref().ok_or_else(|| {
-            atome_neutronics::NeutronicsError::InvalidInput(
-                "resident CMFD scatter".to_owned(),
-            )
-        })?;
-        k.scale_copy(1.0 / k_eig, &self.q, &mut bufs.d_rhs_all)?;
-        let sum = device_residual_sq(
-            &self.sp3,
-            &k,
-            (cached, ws, dedup),
-            (&bufs.d_rhs_all, &self.phi, &mut bufs.d_phi0_cell),
-            (&mut self.part, &mut self.host_part),
-            self.stats,
-        )?;
-        Ok(sum.sqrt() / f_norm)
+        let g = self.launch_residual_fnorm_async()?;
+        self.finish_residual(k_eig, g)
     }
 
     fn download(

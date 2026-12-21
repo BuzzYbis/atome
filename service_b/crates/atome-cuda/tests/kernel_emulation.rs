@@ -1678,6 +1678,12 @@ fn emulation_covers_every_resident_kernel() {
         "coarse_bicg_xr_f64",
         "coarse_bicg_p_f64",
         "coarse_bicgstab_1block_f64",
+        "coarse_bicg_init_r_f64",
+        "coarse_bicg_p_y_f64",
+        "coarse_bicg_spmv_rv_f64",
+        "coarse_bicg_s_z_f64",
+        "coarse_bicg_spmv_ts_f64",
+        "coarse_bicg_xr_rho_f64",
     ];
     let resident: Vec<&str> = KERNEL_SIGS
         .iter()
@@ -3555,4 +3561,773 @@ fn emulated_group_major_phi0_scatter_matches_cpu_bitwise() {
     eprintln!(
         "[emu] group-major [g][c] phi0_cell init/scatter/update (fwd + adj): bit-identical to CPU"
     );
+}
+
+/// Builds the host-side `C18` compact `SP3` buffers `(off_ptr, lower_end, off_cols, compact_vals)`
+/// from a validated symmetric `Bsr2x2MatrixF64`.
+fn build_compact_sp3_host(
+    bsr: &atome_data::Bsr2x2MatrixF64,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<f64>) {
+    let nc = usize::try_from(bsr.n_cells).unwrap();
+    let mut off_ptr = Vec::with_capacity(nc + 1);
+    let mut lower_end = Vec::with_capacity(nc);
+    let mut off_cols = Vec::new();
+    let mut diag = vec![0.0_f64; 4 * nc];
+    let mut off_vals = Vec::new();
+    off_ptr.push(0_i32);
+    for row in 0..nc {
+        let s = usize::try_from(bsr.indptr[row]).unwrap();
+        let e = usize::try_from(bsr.indptr[row + 1]).unwrap();
+        let mut lower = Vec::new();
+        let mut upper = Vec::new();
+        for p in s..e {
+            let col = usize::try_from(bsr.indices[p]).unwrap();
+            let blk = bsr.blocks[p];
+            if col == row {
+                diag[4 * row..4 * row + 4].copy_from_slice(&blk);
+            } else {
+                assert_eq!(blk[1].to_bits(), 0.0_f64.to_bits());
+                assert_eq!(blk[2].to_bits(), 0.0_f64.to_bits());
+                if col < row {
+                    lower.push((col, [blk[0], blk[3]]));
+                } else {
+                    upper.push((col, [blk[0], blk[3]]));
+                }
+            }
+        }
+        let le = off_cols.len() + lower.len();
+        lower_end.push(i32::try_from(le).unwrap());
+        for (col, v) in lower.into_iter().chain(upper) {
+            off_cols.push(i32::try_from(col).unwrap());
+            off_vals.extend_from_slice(&v);
+        }
+        off_ptr.push(i32::try_from(off_cols.len()).unwrap());
+    }
+    diag.extend_from_slice(&off_vals);
+    (off_ptr, lower_end, off_cols, diag)
+}
+
+/// Verifies all 8 GPU `CompactSp3` (`L6`/`C18`) kernels match their full `Bsr2x2`
+/// counterparts bit for bit in both single-lane (`f32` & `f64` precond) and 2-lane batched modes.
+#[test]
+fn emulated_compact_sp3_matches_bsr_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let (_, _, op, _) = core(false, 4, 1, 6, 2);
+    let bsr = op.within_group_sp3_bsr(1).unwrap();
+    let nc = usize::try_from(bsr.n_cells).unwrap();
+    let ndof = 2 * nc;
+    let rg = pcg_grid(nc);
+    let rp_i: Vec<i32> = bsr
+        .indptr
+        .iter()
+        .map(|&v| i32::try_from(v).unwrap())
+        .collect();
+    let ci_i: Vec<i32> = bsr
+        .indices
+        .iter()
+        .map(|&v| i32::try_from(v).unwrap())
+        .collect();
+    let vals: Vec<f64> = bsr.blocks.as_flattened().to_vec();
+    let (off_ptr, lower_end, off_cols, c_vals) = build_compact_sp3_host(bsr);
+
+    let mut rng = Lcg(0xc01d_5931);
+    let x0: Vec<f64> = (0..ndof).map(|_| rng.next()).collect();
+    let b0: Vec<f64> = (0..ndof).map(|_| rng.next()).collect();
+    let x1: Vec<f64> = (0..ndof).map(|_| rng.next()).collect();
+    let b1: Vec<f64> = (0..ndof).map(|_| rng.next()).collect();
+
+    // 1. Single-lane SpMV, diag inv (f32 + f64), init_res_precond (f32 + f64), spmv_dot_alpha.
+    let run_single = |compact: bool, f64_inv: bool| -> HashMap<String, Vec<f64>> {
+        let mut sc = Script::new(&format!("compact_single_{compact}_{f64_inv}"));
+        let rp = sc.i32s(emu, &rp_i);
+        let ci = sc.i32s(emu, &ci_i);
+        let bv = sc.f64s(emu, &vals);
+        let op_buf = sc.i32s(emu, &off_ptr);
+        let le_buf = sc.i32s(emu, &lower_end);
+        let oc_buf = sc.i32s(emu, &off_cols);
+        let cv = sc.f64s(emu, &c_vals);
+        let inv32 = sc.f32s(emu, &vec![0.0_f32; 4 * nc]);
+        let inv64 = sc.zeros(4 * nc);
+        let x_spmv = sc.f64s(emu, &x0);
+        let y_spmv = sc.zeros(ndof);
+        let bb = sc.f64s(emu, &b0);
+        let x = sc.f64s(emu, &x0);
+        let r = sc.zeros(ndof);
+        let z = sc.zeros(ndof);
+        let p = sc.zeros(ndof);
+        let ap = sc.zeros(ndof);
+        let part = sc.zeros(3 * rg);
+        let scalars = sc.zeros(8);
+        let ticket = sc.i32s(emu, &[0]);
+        let (nc_a, nb_a) = (Arg::I(i32_of(nc)), Arg::I(i32_of(rg)));
+        if compact {
+            sc.launch(
+                "sp3_compact_spmv_f64",
+                grid(nc),
+                256,
+                &[
+                    nc_a,
+                    Arg::B(op_buf),
+                    Arg::B(le_buf),
+                    Arg::B(oc_buf),
+                    Arg::B(cv),
+                    Arg::B(x_spmv),
+                    Arg::B(y_spmv),
+                ],
+            );
+            if f64_inv {
+                sc.launch(
+                    "sp3_compact_extract_diag_inv_f64",
+                    grid(nc),
+                    256,
+                    &[nc_a, Arg::B(cv), Arg::B(inv64)],
+                );
+                sc.launch(
+                    "sp3_compact_pcg_init_res_precond_f64_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::I(0),
+                        Arg::B(op_buf),
+                        Arg::B(le_buf),
+                        Arg::B(oc_buf),
+                        Arg::B(cv),
+                        Arg::B(inv64),
+                        Arg::B(bb),
+                        Arg::B(x),
+                        Arg::B(r),
+                        Arg::B(z),
+                        Arg::B(p),
+                        Arg::B(part),
+                    ],
+                );
+            } else {
+                sc.launch(
+                    "sp3_compact_extract_diag_inv_f32",
+                    grid(nc),
+                    256,
+                    &[nc_a, Arg::B(cv), Arg::B(inv32)],
+                );
+                sc.launch(
+                    "sp3_compact_pcg_init_res_precond_f32_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::I(0),
+                        Arg::B(op_buf),
+                        Arg::B(le_buf),
+                        Arg::B(oc_buf),
+                        Arg::B(cv),
+                        Arg::B(inv32),
+                        Arg::B(bb),
+                        Arg::B(x),
+                        Arg::B(r),
+                        Arg::B(z),
+                        Arg::B(p),
+                        Arg::B(part),
+                    ],
+                );
+            }
+        } else {
+            sc.launch(
+                "sp3_bsr2x2_spmv_f64",
+                grid(nc),
+                256,
+                &[
+                    nc_a,
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(bv),
+                    Arg::B(x_spmv),
+                    Arg::B(y_spmv),
+                ],
+            );
+            if f64_inv {
+                sc.launch(
+                    "sp3_extract_diag_inv_f64",
+                    grid(nc),
+                    256,
+                    &[nc_a, Arg::B(rp), Arg::B(ci), Arg::B(bv), Arg::B(inv64)],
+                );
+                sc.launch(
+                    "sp3_pcg_init_res_precond_f64_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::I(0),
+                        Arg::B(rp),
+                        Arg::B(ci),
+                        Arg::B(bv),
+                        Arg::B(inv64),
+                        Arg::B(bb),
+                        Arg::B(x),
+                        Arg::B(r),
+                        Arg::B(z),
+                        Arg::B(p),
+                        Arg::B(part),
+                    ],
+                );
+            } else {
+                sc.launch(
+                    "sp3_extract_diag_inv_f32",
+                    grid(nc),
+                    256,
+                    &[nc_a, Arg::B(rp), Arg::B(ci), Arg::B(bv), Arg::B(inv32)],
+                );
+                sc.launch(
+                    "sp3_pcg_init_res_precond_f32_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::I(0),
+                        Arg::B(rp),
+                        Arg::B(ci),
+                        Arg::B(bv),
+                        Arg::B(inv32),
+                        Arg::B(bb),
+                        Arg::B(x),
+                        Arg::B(r),
+                        Arg::B(z),
+                        Arg::B(p),
+                        Arg::B(part),
+                    ],
+                );
+            }
+        }
+        sc.launch(
+            "sp3_pcg_init_scalars_tol_f64",
+            1,
+            256,
+            &[nb_a, Arg::D(1.0e-6), Arg::B(part), Arg::B(scalars)],
+        );
+        if compact {
+            sc.launch(
+                "sp3_compact_spmv_dot_alpha_f64",
+                rg,
+                256,
+                &[
+                    nc_a,
+                    Arg::B(op_buf),
+                    Arg::B(le_buf),
+                    Arg::B(oc_buf),
+                    Arg::B(cv),
+                    Arg::B(p),
+                    Arg::B(scalars),
+                    Arg::B(ap),
+                    Arg::B(part),
+                    Arg::B(ticket),
+                ],
+            );
+        } else {
+            sc.launch(
+                "sp3_bsr2x2_spmv_dot_alpha_f64",
+                rg,
+                256,
+                &[
+                    nc_a,
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(bv),
+                    Arg::B(p),
+                    Arg::B(scalars),
+                    Arg::B(ap),
+                    Arg::B(part),
+                    Arg::B(ticket),
+                ],
+            );
+        }
+        for (k, id) in [
+            ("y", y_spmv),
+            ("r", r),
+            ("z", z),
+            ("p", p),
+            ("ap", ap),
+            ("scalars", scalars),
+        ] {
+            sc.dump(emu, k, id);
+        }
+        sc.run(emu)
+    };
+
+    for f64_inv in [false, true] {
+        let want = run_single(false, f64_inv);
+        let got = run_single(true, f64_inv);
+        for key in ["y", "r", "z", "p", "ap", "scalars"] {
+            assert_bits(
+                &format!("compact_single(f64_inv={f64_inv}) {key}"),
+                &got[key],
+                &want[key],
+            );
+        }
+    }
+
+    // 2. Lane-batched compact kernels vs full-BSR lane-batched kernels (2 lanes).
+    let run_lanes = |compact: bool| -> HashMap<String, Vec<f64>> {
+        let mut sc = Script::new(&format!("compact_lanes_{compact}"));
+        let rp = sc.i32s(emu, &rp_i);
+        let ci = sc.i32s(emu, &ci_i);
+        let op_buf = sc.i32s(emu, &off_ptr);
+        let le_buf = sc.i32s(emu, &lower_end);
+        let oc_buf = sc.i32s(emu, &off_cols);
+        let v0 = sc.f64s(emu, if compact { &c_vals } else { &vals });
+        let v1 = sc.f64s(emu, if compact { &c_vals } else { &vals });
+        let inv0 = sc.f32s(emu, &vec![0.0_f32; 4 * nc]);
+        let inv1 = sc.f32s(emu, &vec![0.0_f32; 4 * nc]);
+        let bb0 = sc.f64s(emu, &b0);
+        let bb1 = sc.f64s(emu, &b1);
+        let xx0 = sc.f64s(emu, &x0);
+        let xx1 = sc.f64s(emu, &x1);
+        let (r0, r1) = (sc.zeros(ndof), sc.zeros(ndof));
+        let (z0, z1) = (sc.zeros(ndof), sc.zeros(ndof));
+        let (p0, p1) = (sc.zeros(ndof), sc.zeros(ndof));
+        let (ap0, ap1) = (sc.zeros(ndof), sc.zeros(ndof));
+        let tv = sc.ptrs(&[v0, v1]);
+        let tinv = sc.ptrs(&[inv0, inv1]);
+        let tb = sc.ptrs(&[bb0, bb1]);
+        let tx = sc.ptrs(&[xx0, xx1]);
+        let tr = sc.ptrs(&[r0, r1]);
+        let tz = sc.ptrs(&[z0, z1]);
+        let tp = sc.ptrs(&[p0, p1]);
+        let tap = sc.ptrs(&[ap0, ap1]);
+        let stride = 3 * rg;
+        let part = sc.zeros(2 * stride);
+        let scalars = sc.zeros(16);
+        let tickets = sc.i32s(emu, &[0, 0]);
+        let lane_on = sc.i32s(emu, &[1, 1]);
+        let tols = sc.f64s(emu, &[1.0e-6, 1.0e-5]);
+        let nc_a = Arg::I(i32_of(nc));
+        let st_a = Arg::I(i32_of(stride));
+        if compact {
+            sc.launch(
+                "sp3_compact_extract_diag_inv_f32",
+                grid(nc),
+                256,
+                &[nc_a, Arg::B(v0), Arg::B(inv0)],
+            );
+            sc.launch(
+                "sp3_compact_extract_diag_inv_f32",
+                grid(nc),
+                256,
+                &[nc_a, Arg::B(v1), Arg::B(inv1)],
+            );
+            sc.launch_2d(
+                "sp3_compact_pcg_init_res_precond_lanes_f32_f64",
+                (rg, 2),
+                256,
+                &[
+                    nc_a,
+                    st_a,
+                    Arg::B(op_buf),
+                    Arg::B(le_buf),
+                    Arg::B(oc_buf),
+                    Arg::B(tv),
+                    Arg::B(tinv),
+                    Arg::B(tb),
+                    Arg::B(tx),
+                    Arg::B(tr),
+                    Arg::B(tz),
+                    Arg::B(tp),
+                    Arg::B(lane_on),
+                    Arg::B(part),
+                ],
+            );
+        } else {
+            sc.launch(
+                "sp3_extract_diag_inv_f32",
+                grid(nc),
+                256,
+                &[nc_a, Arg::B(rp), Arg::B(ci), Arg::B(v0), Arg::B(inv0)],
+            );
+            sc.launch(
+                "sp3_extract_diag_inv_f32",
+                grid(nc),
+                256,
+                &[nc_a, Arg::B(rp), Arg::B(ci), Arg::B(v1), Arg::B(inv1)],
+            );
+            sc.launch_2d(
+                "sp3_pcg_init_res_precond_lanes_f32_f64",
+                (rg, 2),
+                256,
+                &[
+                    nc_a,
+                    st_a,
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(tv),
+                    Arg::B(tinv),
+                    Arg::B(tb),
+                    Arg::B(tx),
+                    Arg::B(tr),
+                    Arg::B(tz),
+                    Arg::B(tp),
+                    Arg::B(lane_on),
+                    Arg::B(part),
+                ],
+            );
+        }
+        sc.launch_2d(
+            "sp3_pcg_init_scalars_tol_lanes_f64",
+            (1, 2),
+            256,
+            &[
+                Arg::I(i32_of(rg)),
+                st_a,
+                Arg::B(tols),
+                Arg::B(lane_on),
+                Arg::B(part),
+                Arg::B(scalars),
+            ],
+        );
+        if compact {
+            sc.launch_2d(
+                "sp3_compact_spmv_dot_alpha_lanes_f64",
+                (rg, 2),
+                256,
+                &[
+                    nc_a,
+                    st_a,
+                    Arg::B(op_buf),
+                    Arg::B(le_buf),
+                    Arg::B(oc_buf),
+                    Arg::B(tv),
+                    Arg::B(tp),
+                    Arg::B(tap),
+                    Arg::B(lane_on),
+                    Arg::B(scalars),
+                    Arg::B(part),
+                    Arg::B(tickets),
+                ],
+            );
+        } else {
+            sc.launch_2d(
+                "sp3_bsr2x2_spmv_dot_alpha_lanes_f64",
+                (rg, 2),
+                256,
+                &[
+                    nc_a,
+                    st_a,
+                    Arg::B(rp),
+                    Arg::B(ci),
+                    Arg::B(tv),
+                    Arg::B(tp),
+                    Arg::B(tap),
+                    Arg::B(lane_on),
+                    Arg::B(scalars),
+                    Arg::B(part),
+                    Arg::B(tickets),
+                ],
+            );
+        }
+        for (k, id) in [
+            ("r0", r0),
+            ("r1", r1),
+            ("ap0", ap0),
+            ("ap1", ap1),
+            ("scalars", scalars),
+        ] {
+            sc.dump(emu, k, id);
+        }
+        sc.run(emu)
+    };
+    let want_l = run_lanes(false);
+    let got_l = run_lanes(true);
+    for key in ["r0", "r1", "ap0", "ap1", "scalars"] {
+        assert_bits(&format!("compact_lanes {key}"), &got_l[key], &want_l[key]);
+    }
+    eprintln!(
+        "[emu] compact SP3 (all 8 kernels, f32/f64 single + 2-lane): BIT-EXACT vs full BSR"
+    );
+}
+
+/// Verifies all 6 fused multi-block coarse `BiCGSTAB` kernels (Track G2) match
+/// `coarse_bicgstab_1block_f64` bit for bit across normal multi-block convergence,
+/// `||s|| <= abs_tol` early stop, `b == 0`, and breakdown.
+#[test]
+fn emulated_coarse_bicgstab_multiblock_matches_host_bitwise() {
+    let Some(emu) = emulator() else {
+        return;
+    };
+    let build_tridiag = |n: usize, diag_val: f64, off_val: f64| {
+        let mut ptr = Vec::with_capacity(n + 1);
+        let mut idx = Vec::new();
+        let mut val = Vec::new();
+        let mut diag = vec![diag_val; n];
+        let mut df = vec![0.1; n];
+        ptr.push(0_i32);
+        for i in 0..n {
+            if i > 0 {
+                idx.push(i32_of(i - 1));
+                val.push(off_val);
+            }
+            idx.push(i32_of(i));
+            val.push(diag_val);
+            if i + 1 < n {
+                idx.push(i32_of(i + 1));
+                val.push(off_val);
+            }
+            ptr.push(i32_of(idx.len()));
+            diag[i] = diag_val;
+            df[i] = 0.05 + 0.01 * ((i % 5) as f64);
+        }
+        (ptr, idx, val, diag, df)
+    };
+    let cases = [
+        ("normal_n600", 600_usize, 1.0e-10, 40_usize, false, false),
+        ("s_early_stop", 512_usize, 0.25, 20_usize, false, false),
+        ("zero_b", 300_usize, 1.0e-10, 10_usize, true, false),
+        ("breakdown", 300_usize, 1.0e-12, 10_usize, false, true),
+    ];
+    for (label, n, tol_lin, max_iter, zero_b, force_breakdown) in cases {
+        let (ptr, idx, mut val, mut diag, df) = build_tridiag(n, 4.0, -0.8);
+        if force_breakdown {
+            val.fill(0.0);
+            diag.fill(1.0);
+        }
+        let inv_ks = if force_breakdown { 0.0 } else { 0.9 };
+        let b_vec: Vec<f64> = if zero_b {
+            vec![0.0; n]
+        } else {
+            (0..n).map(|i| 1.0 + 0.3 * ((i % 7) as f64)).collect()
+        };
+        let x0_vec: Vec<f64> = (0..n)
+            .map(|i| if zero_b { 2.0 } else { 0.05 * ((i % 3) as f64) })
+            .collect();
+        let rg = coarse_reduce_grid(n);
+        let run_1block = || -> HashMap<String, Vec<f64>> {
+            let mut sc = Script::new(&format!("coarse_mb_ref_{label}"));
+            let b_ptr = sc.i32s(emu, &ptr);
+            let b_idx = sc.i32s(emu, &idx);
+            let b_val = sc.f64s(emu, &val);
+            let b_diag = sc.f64s(emu, &diag);
+            let b_df = sc.f64s(emu, &df);
+            let bb = sc.f64s(emu, &b_vec);
+            let bx0 = sc.f64s(emu, &x0_vec);
+            let (phit, r, r0, p, y, v, s, z, t) = (
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+            );
+            let status = sc.i32s(emu, &[0, 0]);
+            sc.launch(
+                "coarse_bicgstab_1block_f64",
+                1,
+                256,
+                &[
+                    Arg::I(i32_of(n)),
+                    Arg::I(i32_of(rg)),
+                    Arg::D(inv_ks),
+                    Arg::D(tol_lin),
+                    Arg::I(i32_of(max_iter)),
+                    Arg::B(b_ptr),
+                    Arg::B(b_idx),
+                    Arg::B(b_val),
+                    Arg::B(b_diag),
+                    Arg::B(b_df),
+                    Arg::B(bb),
+                    Arg::B(bx0),
+                    Arg::B(phit),
+                    Arg::B(r),
+                    Arg::B(r0),
+                    Arg::B(p),
+                    Arg::B(y),
+                    Arg::B(v),
+                    Arg::B(s),
+                    Arg::B(z),
+                    Arg::B(t),
+                    Arg::B(status),
+                ],
+            );
+            sc.dump(emu, "phit", phit);
+            sc.dump(emu, "r", r);
+            sc.run(emu)
+        };
+        let run_multiblock = || -> HashMap<String, Vec<f64>> {
+            let mut sc = Script::new(&format!("coarse_mb_got_{label}"));
+            let b_ptr = sc.i32s(emu, &ptr);
+            let b_idx = sc.i32s(emu, &idx);
+            let b_val = sc.f64s(emu, &val);
+            let b_diag = sc.f64s(emu, &diag);
+            let b_df = sc.f64s(emu, &df);
+            let bb = sc.f64s(emu, &b_vec);
+            let bx0 = sc.f64s(emu, &x0_vec);
+            let (phit, r, r0, p, y, v, s, z, t) = (
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+                sc.zeros(n),
+            );
+            let scalars = sc.zeros(10);
+            let part = sc.zeros(3 * rg);
+            let ticket = sc.i32s(emu, &[0]);
+            let nc_a = Arg::I(i32_of(n));
+            sc.launch(
+                "cmfd_scale_copy_f64",
+                grid(n),
+                256,
+                &[Arg::L(n as i64), Arg::D(1.0), Arg::B(bx0), Arg::B(phit)],
+            );
+            sc.launch(
+                "coarse_spmv_f64",
+                grid(n),
+                256,
+                &[
+                    nc_a,
+                    Arg::B(b_ptr),
+                    Arg::B(b_idx),
+                    Arg::B(b_val),
+                    Arg::B(b_df),
+                    Arg::D(inv_ks),
+                    Arg::B(phit),
+                    Arg::B(v),
+                ],
+            );
+            sc.launch(
+                "coarse_bicg_init_r_f64",
+                rg,
+                256,
+                &[
+                    nc_a,
+                    Arg::D(tol_lin),
+                    Arg::B(bb),
+                    Arg::B(v),
+                    Arg::B(phit),
+                    Arg::B(r),
+                    Arg::B(r0),
+                    Arg::B(p),
+                    Arg::B(scalars),
+                    Arg::B(part),
+                    Arg::B(ticket),
+                ],
+            );
+            for _ in 0..max_iter {
+                sc.launch(
+                    "coarse_bicg_p_y_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::D(inv_ks),
+                        Arg::B(b_diag),
+                        Arg::B(b_df),
+                        Arg::B(r),
+                        Arg::B(v),
+                        Arg::B(scalars),
+                        Arg::B(p),
+                        Arg::B(y),
+                    ],
+                );
+                sc.launch(
+                    "coarse_bicg_spmv_rv_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::D(inv_ks),
+                        Arg::B(b_ptr),
+                        Arg::B(b_idx),
+                        Arg::B(b_val),
+                        Arg::B(b_df),
+                        Arg::B(y),
+                        Arg::B(r0),
+                        Arg::B(v),
+                        Arg::B(scalars),
+                        Arg::B(part),
+                        Arg::B(ticket),
+                    ],
+                );
+                sc.launch(
+                    "coarse_bicg_s_z_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::D(inv_ks),
+                        Arg::B(b_diag),
+                        Arg::B(b_df),
+                        Arg::B(r),
+                        Arg::B(v),
+                        Arg::B(scalars),
+                        Arg::B(s),
+                        Arg::B(z),
+                    ],
+                );
+                sc.launch(
+                    "coarse_bicg_spmv_ts_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::D(inv_ks),
+                        Arg::B(b_ptr),
+                        Arg::B(b_idx),
+                        Arg::B(b_val),
+                        Arg::B(b_df),
+                        Arg::B(z),
+                        Arg::B(s),
+                        Arg::B(t),
+                        Arg::B(scalars),
+                        Arg::B(part),
+                        Arg::B(ticket),
+                    ],
+                );
+                sc.launch(
+                    "coarse_bicg_xr_rho_f64",
+                    rg,
+                    256,
+                    &[
+                        nc_a,
+                        Arg::B(y),
+                        Arg::B(z),
+                        Arg::B(s),
+                        Arg::B(t),
+                        Arg::B(r0),
+                        Arg::B(phit),
+                        Arg::B(r),
+                        Arg::B(scalars),
+                        Arg::B(part),
+                        Arg::B(ticket),
+                    ],
+                );
+            }
+            sc.dump(emu, "phit", phit);
+            sc.dump(emu, "r", r);
+            sc.dump(emu, "scalars", scalars);
+            sc.run(emu)
+        };
+        let want = run_1block();
+        let got = run_multiblock();
+        assert_bits(
+            &format!("coarse_mb({label}) phi_t"),
+            &got["phit"][..n],
+            &want["phit"][..n],
+        );
+        if !zero_b {
+            assert_bits(
+                &format!("coarse_mb({label}) r"),
+                &got["r"][..n],
+                &want["r"][..n],
+            );
+        }
+        eprintln!(
+            "[emu] coarse_bicgstab_multiblock({label}) n={n} (blocks={rg}, state={}, iters={}): BIT-EXACT vs 1block",
+            got["scalars"][5], got["scalars"][6]
+        );
+    }
 }
