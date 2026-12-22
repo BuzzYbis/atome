@@ -27,6 +27,7 @@ use std::time::Instant;
 
 use atome_data::{DecayHeatMetadata, KgPerS, ThField};
 use atome_kernel::cast::usize_to_f64;
+use atome_neutronics::atg::compress_flux_trajectory_atg;
 use atome_neutronics::{
     BondarenkoXsProvider, EigenConfig, FvmNeutronicsSolver, FvmTransientSolver,
     IrradiationHistory, TransientConfig, TransientSolver, TransientState, TransportMode,
@@ -677,6 +678,31 @@ fn write_transient_outputs(
                 upper: &hi,
             },
         )?;
+    }
+    // Insight 5: Archive full [replica, quantity, time] ensemble trajectory in .atgtt.
+    if series.len() >= 2 && n_t >= 2 {
+        let n_q = SERIES.len();
+        let n_r = series.len();
+        let mut flat = Vec::with_capacity(n_r * n_q * n_t);
+        for rep in series {
+            for q in 0..n_q {
+                if let Some(col) = rep.get(q) {
+                    flat.extend_from_slice(&col[..n_t]);
+                } else {
+                    flat.extend(std::iter::repeat_n(0.0_f64, n_t));
+                }
+            }
+        }
+        if let Ok(comp) =
+            compress_flux_trajectory_atg(&flat, &[n_r, n_q, n_t], 1.0e-6, Some(23))
+        {
+            fs::write(out_dir.join("transient_trajectory.atgtt"), comp.to_bytes())
+                .map_err(|e| format!("write transient_trajectory.atgtt: {e}"))?;
+            w(
+                "transient_trajectory_atg_manifest.csv",
+                comp.format_manifest_csv(),
+            )?;
+        }
     }
     Ok(time.last().copied().unwrap_or(0.0))
 }

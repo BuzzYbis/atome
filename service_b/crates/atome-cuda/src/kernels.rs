@@ -265,6 +265,8 @@ pub struct GpuKernelLibrary {
     pub coarse_bicg_xr_rho_f64: cudarc::driver::CudaFunction,
     /// ATG multi-slice signed `INT8 -> i64 -> FP64` batched GEMM (`C = A * B^T`).
     pub atg_ozaki_gemm_batched_s8_f64: cudarc::driver::CudaFunction,
+    /// ATG shared-memory tiled + `mma.sync.m16n8k32` `INT8 -> i64 -> FP64` batched GEMM.
+    pub atg_ozaki_gemm_tiled_s8_f64: cudarc::driver::CudaFunction,
     /// Matched FP64 reference batched GEMM (`C = A * B^T`).
     pub atg_fp64_gemm_batched_ref: cudarc::driver::CudaFunction,
     /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
@@ -562,6 +564,7 @@ impl GpuKernelLibrary {
                 &m_atg,
                 "atg_ozaki_gemm_batched_s8_f64",
             )?,
+            atg_ozaki_gemm_tiled_s8_f64: load_fn(&m_atg, "atg_ozaki_gemm_tiled_s8_f64")?,
             atg_fp64_gemm_batched_ref: load_fn(&m_atg, "atg_fp64_gemm_batched_ref")?,
             nvrtc_init_s: t_init.elapsed().as_secs_f64(),
             ptx_cache_hits: hits,

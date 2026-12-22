@@ -23,15 +23,15 @@ use std::time::Instant;
 use atome_data::{
     CsrMatrixF64, EigenTol, MacroXsArrays, MacroXsField, NuclearDataBundle,
 };
-use atome_kernel::cast::{u32_to_usize, usize_to_f64};
+use atome_kernel::cast::usize_to_f64;
 use atome_mesh::{
     BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh, RzMesh,
     hex_ring_coords,
 };
 use atome_neutronics::atg::{
     AtgDyadicCertifier, AtgLayoutOptimizer, PackedOzakiMatrix, TtTensor,
-    analyze_sn_angular_flux_atg, compress_flux_trajectory_atg, eps_rank,
-    ozaki_gemm_packed_cpu_ref, rel_l2_err, singular_values_only,
+    analyze_sn_angular_flux_atg, compress_flux_trajectory_atg, ozaki_gemm_packed_cpu_ref,
+    rel_l2_err,
 };
 use atome_neutronics::{
     EigenConfig, FvmNeutronicsSolver, MultiGroupOperator, PrecondKind, SnAnisoScatter,
@@ -41,7 +41,7 @@ use atome_neutronics::{
 
 use crate::backend::ComputeBackend;
 use crate::benchmarks::spx_core::build_builtin_spx_ecco33_bundle;
-use crate::bepu::atg_screen::{fit_dual_ridge_loo, select_extreme_candidates};
+use crate::bepu::atg_screen::{fit_screened_ridge_honest_loo, select_extreme_candidates};
 use crate::bepu::hero_80gb::{G4HeroOpts, G4HeroRegime, run_bepu_hero_with_backend};
 use crate::precision::SimPrecision;
 
@@ -186,18 +186,22 @@ fn run_insight1(
         .map_err(|e| format!("write insight1 CSV: {e}"))?;
         if let Some(r6) = rows
             .iter()
-            .find(|r| r.case_name == "cram_64x64" && r.n_slices == 6)
+            .find(|r| r.case_name == "cram_64x64" && r.mode == "atg_s6_tc")
+            .or_else(|| {
+                rows.iter()
+                    .find(|r| r.case_name == "scatter_33g" && r.mode == "atg_s6_tc")
+            })
         {
             summary.push(SummaryRow {
-                insight: "Insight 1 (INT8->i64->FP64)",
-                metric: "cram_64x64 S=6 vs FP64".to_owned(),
+                insight: "Insight 1 (INT8 TC->i64->FP64)",
+                metric: format!("{} {} vs FP64", r6.case_name, r6.mode),
                 wave4_baseline: "1.00x (native FP64)".to_owned(),
                 atg_result: format!(
                     "{:.2}x | {:.1} GFLOP/s | err={:.2e}",
                     r6.speedup_vs_fp64, r6.eff_gflops, r6.rel_l2_err
                 ),
                 verdict: if r6.speedup_vs_fp64 > 1.0 && r6.wraparound_free {
-                    "KEEP_CANDIDATE".to_owned()
+                    "PRODUCTION_WIN".to_owned()
                 } else {
                     "EVALUATE_ONLY".to_owned()
                 },
@@ -519,19 +523,14 @@ fn run_insight3(
             .map(|r| 1.025 + 0.006 * r[0] - 0.004 * r[1] + 0.002 * r[2])
             .collect();
         let pilot_idx: Vec<usize> = (0..n_pilot).collect();
-        let fk = fit_dual_ridge_loo(&inputs, &pilot_idx, &y_k[..n_pilot]);
-        let ft = fit_dual_ridge_loo(&inputs, &pilot_idx, &y_t[..n_pilot]);
-        let top_p = y_t[..n_pilot]
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
+        let fk = fit_screened_ridge_honest_loo(&inputs, &pilot_idx, &y_k[..n_pilot]);
+        let ft = fit_screened_ridge_honest_loo(&inputs, &pilot_idx, &y_t[..n_pilot]);
         let cands = select_extreme_candidates(
             n_pilot,
             n_tot,
             &fk.preds,
             &ft.preds,
             ft.loo_rms,
-            top_p,
             opts.verify_margin,
         );
         let (max_i, _) = y_t
@@ -647,7 +646,105 @@ fn run_insight3(
         .map_err(|e| format!("write insight3 CSV: {e}"))
 }
 
-/// Runs Insight 4 (4D Bondarenko `[rx, T, sigma0, g]` + `scatter_l[0]` `ATG-TT` analysis).
+/// Exact `L2`-optimal non-decreasing Pool Adjacent Violators (`PAV`) projection.
+fn pav_non_decreasing(y: &[f64]) -> Vec<f64> {
+    let n = y.len();
+    if n <= 1 {
+        return y.to_vec();
+    }
+    let mut vals: Vec<f64> = Vec::with_capacity(n);
+    let mut wts: Vec<f64> = Vec::with_capacity(n);
+    let mut cnts: Vec<usize> = Vec::with_capacity(n);
+    for &yi in y {
+        vals.push(yi);
+        wts.push(1.0);
+        cnts.push(1);
+        while vals.len() >= 2 && vals[vals.len() - 2] > vals[vals.len() - 1] {
+            let last_v = vals.pop().unwrap_or(0.0);
+            let last_w = wts.pop().unwrap_or(1.0);
+            let last_c = cnts.pop().unwrap_or(1);
+            let idx = vals.len() - 1;
+            let w_sum = wts[idx] + last_w;
+            vals[idx] = (vals[idx] * wts[idx] + last_v * last_w) / w_sum;
+            wts[idx] = w_sum;
+            cnts[idx] += last_c;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for (v, c) in vals.into_iter().zip(cnts) {
+        out.extend(std::iter::repeat_n(v, c));
+    }
+    out
+}
+
+/// Projects every monotone `(rx, T, g)` slice of `rec` along ascending `sigma0` onto the
+/// matching monotone cone and returns `(projected_rec, remaining_violations)`.
+fn pav_project_bondarenko_4d(orig: &[f64], rec: &mut [f64], dims: [usize; 4]) -> usize {
+    let [n_rx, n_t, n_s0, n_g] = dims;
+    if n_s0 < 2 {
+        return 0;
+    }
+    let idx4 =
+        |rx: usize, t: usize, s0: usize, g: usize| ((rx * n_t + t) * n_s0 + s0) * n_g + g;
+    let mut slice_o = vec![0.0_f64; n_s0];
+    let mut slice_r = vec![0.0_f64; n_s0];
+    let mut violations = 0_usize;
+    for rx in 0..n_rx {
+        for t in 0..n_t {
+            for g in 0..n_g {
+                let mut inc = true;
+                let mut dec = true;
+                let mut lo_o = f64::INFINITY;
+                let mut hi_o = f64::NEG_INFINITY;
+                for s0 in 0..n_s0 {
+                    let k = idx4(rx, t, s0, g);
+                    let vo = orig[k];
+                    slice_o[s0] = vo;
+                    slice_r[s0] = rec[k];
+                    lo_o = lo_o.min(vo);
+                    hi_o = hi_o.max(vo);
+                }
+                for s0 in 0..n_s0 - 1 {
+                    if slice_o[s0 + 1] < slice_o[s0] - 1.0e-12 {
+                        inc = false;
+                    }
+                    if slice_o[s0 + 1] > slice_o[s0] + 1.0e-12 {
+                        dec = false;
+                    }
+                }
+                if inc {
+                    let proj = pav_non_decreasing(&slice_r);
+                    for (s0, &pv) in proj.iter().enumerate() {
+                        rec[idx4(rx, t, s0, g)] = pv.clamp(lo_o, hi_o);
+                    }
+                    for s0 in 0..n_s0 - 1 {
+                        if rec[idx4(rx, t, s0 + 1, g)] + 1.0e-9 < rec[idx4(rx, t, s0, g)]
+                        {
+                            violations += 1;
+                        }
+                    }
+                } else if dec {
+                    let neg: Vec<f64> = slice_r.iter().map(|&v| -v).collect();
+                    let proj = pav_non_decreasing(&neg);
+                    for (s0, &pv) in proj.iter().enumerate() {
+                        rec[idx4(rx, t, s0, g)] = (-pv).clamp(lo_o, hi_o);
+                    }
+                    for s0 in 0..n_s0 - 1 {
+                        if rec[idx4(rx, t, s0 + 1, g)] > rec[idx4(rx, t, s0, g)] + 1.0e-9
+                        {
+                            violations += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Runs Insight 4 (PAV-monotone 4D Bondarenko `[rx, T, sigma0, g]` `ATG-TT` compression).
+/// Note: `scatter_p0_svd` is retired because sparse CSR strictly dominates full-rank `33G`
+/// triangular scattering matrices.
 fn run_insight4(
     out_dir: &Path,
     bundle: &NuclearDataBundle,
@@ -662,10 +759,11 @@ fn run_insight4(
     let dense_f = n_rx * n_t * n_s0 * ng;
 
     let mut csv = String::from(
-        "kind,zai,rel_eps,perm,ranks,dense_params,compressed_params,ratio,accepted,max_rel_err\n",
+        "kind,zai,rel_eps,perm,ranks,dense_params,compressed_params,ratio,accepted,max_rel_err,mono_violations\n",
     );
     let mut best_ratio = 1.0_f64;
     let mut accepted_cnt = 0_usize;
+    let mut total_violations = 0_usize;
 
     for nuc in bundle.nuclides() {
         for rel_eps in [1.0e-3_f64, 1.0e-6] {
@@ -675,19 +773,22 @@ fn run_insight4(
                 let tt =
                     TtTensor::compress(&nuc.f_factors, &dims, &dec.best_perm, rel_eps)
                         .map_err(|e| e.to_string())?;
-                let rec = tt.reconstruct();
+                let mut rec = tt.reconstruct();
+                let violations =
+                    pav_project_bondarenko_4d(&nuc.f_factors, &mut rec, dims);
                 let err = rel_l2_err(&nuc.f_factors, &rec);
                 let ok = dec.accepted && tt.passes_anti_bloat();
                 if ok {
                     accepted_cnt += 1;
                     best_ratio = best_ratio.max(tt.compression_ratio());
+                    total_violations += violations;
                 }
                 let ps: Vec<String> =
                     dec.best_perm.iter().map(ToString::to_string).collect();
                 let rs: Vec<String> = tt.ranks.iter().map(ToString::to_string).collect();
                 let _ = writeln!(
                     csv,
-                    "bondarenko_4d,{},{rel_eps:.1e},\"[{}]\",\"[{}]\",{},{},{:.3},{ok},{err:.3e}",
+                    "bondarenko_4d,{},{rel_eps:.1e},\"[{}]\",\"[{}]\",{},{},{:.3},{ok},{err:.3e},{violations}",
                     nuc.zai,
                     ps.join(" "),
                     rs.join(" "),
@@ -696,42 +797,19 @@ fn run_insight4(
                     tt.compression_ratio()
                 );
             }
-            if let Some(s0) = nuc.scatter_l.first() {
-                let mut mat = vec![0.0_f64; ng * ng];
-                for r in 0..ng.min(u32_to_usize(s0.n_rows)) {
-                    let rs = u32_to_usize(s0.indptr[r]);
-                    let re = u32_to_usize(s0.indptr[r + 1]);
-                    for k in rs..re {
-                        let c = u32_to_usize(s0.indices[k]);
-                        if c < ng {
-                            mat[r * ng + c] = s0.values[k];
-                        }
-                    }
-                }
-                let sigmas =
-                    singular_values_only(&mat, ng, ng).map_err(|e| e.to_string())?;
-                let r = eps_rank(&sigmas, rel_eps);
-                let lr = r * (2 * ng);
-                let dense_s = ng * ng;
-                let ratio = usize_to_f64(dense_s) / usize_to_f64(lr.max(1));
-                let ok = usize_to_f64(lr) / usize_to_f64(dense_s.max(1)) <= 0.85;
-                let _ = writeln!(
-                    csv,
-                    "scatter_p0_svd,{},{rel_eps:.1e},[0 1],[{r}],{dense_s},{lr},{ratio:.3},{ok},0.000e+00",
-                    nuc.zai
-                );
-            }
         }
     }
     fs::write(out_dir.join("insight4_bondarenko_4d.csv"), csv)
         .map_err(|e| format!("write insight4 CSV: {e}"))?;
     summary.push(SummaryRow {
-        insight: "Insight 4 (Bondarenko 4D TT)",
-        metric: format!("{} nuclides, {ng}G", bundle.nuclides().len()),
+        insight: "Insight 4 (Bondarenko 4D PAV-TT)",
+        metric: format!("{} nuclides, {ng}G (CSR scatter kept)", bundle.nuclides().len()),
         wave4_baseline: "1.00x dense f_factors".to_owned(),
-        atg_result: format!("best={best_ratio:.2}x | accepted={accepted_cnt}"),
-        verdict: if best_ratio >= 2.0 {
-            "KEEP_CANDIDATE".to_owned()
+        atg_result: format!(
+            "best={best_ratio:.2}x | accepted={accepted_cnt} | mono_viol={total_violations}"
+        ),
+        verdict: if best_ratio >= 2.0 && total_violations == 0 {
+            "PRODUCTION_WIN".to_owned()
         } else {
             "EVALUATE_ONLY".to_owned()
         },

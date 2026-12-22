@@ -26,6 +26,8 @@ impl GpuArch {
         major: 12,
         minor: 0,
     };
+    /// Canonical Hopper datacenter compute capability (`sm_90`).
+    pub const HOPPER: Self = Self { major: 9, minor: 0 };
 
     // functions
     /// Formats the target `sm_{major}{minor}` identifier (e.g. `"sm_120"`).
@@ -44,6 +46,14 @@ impl GpuArch {
     #[must_use]
     pub fn is_blackwell_rtx(self) -> bool {
         self.major == 12 && self.minor == 0
+    }
+
+    /// Returns `true` on `1:64`-FP64 consumer/workstation architectures (`sm_75`, `sm_89`,
+    /// `sm_120`) where multi-slice `INT8` Tensor-Core/`IDP4A` Ozaki emulation outperforms
+    /// native FP64; returns `false` on `1:2`-FP64 datacenter GPUs (`sm_80`, `sm_90`, `sm_100`).
+    #[must_use]
+    pub fn prefers_ozaki_int8(self) -> bool {
+        matches!((self.major, self.minor), (7, 5) | (8, 6 | 9) | (12, 0 | 1))
     }
 }
 

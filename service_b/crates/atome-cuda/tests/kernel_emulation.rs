@@ -4477,3 +4477,115 @@ fn emulated_atg_ozaki_int8_gemm_matches_fp64_and_host_bitwise() {
         );
     }
 }
+
+#[test]
+fn emulated_atg_ozaki_tiled_gemm_matches_fp64_and_host_bitwise() {
+    use atome_cuda::build_deterministic_gemm_inputs;
+    use atome_neutronics::atg::{
+        PackedOzakiMatrix, ozaki_gemm_packed_cpu_ref, rel_l2_err,
+    };
+
+    let Some(emu) = emulator() else { return };
+    // Non-multiple-of-32 multi-tile shape covering k_tile > 1 and partial boundary warps.
+    let (batch, m, n, k) = (2_usize, 37_usize, 35_usize, 41_usize);
+    let k_words = k.div_ceil(4);
+    let total = batch * m * n;
+    let (a_host, b_t_host) = build_deterministic_gemm_inputs(batch, m, n, k);
+    let grid_tiles = batch * m.div_ceil(32) * n.div_ceil(32);
+
+    let mut sc_ref = Script::new("atg_ozaki_tiled_ref");
+    let ba_f = sc_ref.f64s(emu, &a_host);
+    let bb_f = sc_ref.f64s(emu, &b_t_host);
+    let bc_ref = sc_ref.zeros(total);
+    sc_ref.launch(
+        "atg_fp64_gemm_batched_ref",
+        total.div_ceil(64),
+        64,
+        &[
+            Arg::I(i32::try_from(batch).unwrap()),
+            Arg::I(i32::try_from(m).unwrap()),
+            Arg::I(i32::try_from(n).unwrap()),
+            Arg::I(i32::try_from(k).unwrap()),
+            Arg::B(ba_f),
+            Arg::B(bb_f),
+            Arg::B(bc_ref),
+        ],
+    );
+    sc_ref.dump(emu, "c_ref", bc_ref);
+    let ref_out = &sc_ref.run(emu)["c_ref"];
+
+    for (n_slices, tol) in [(4_usize, 1.0e-7), (6, 1.0e-11), (8, 1.0e-14)] {
+        let mut a_packed = Vec::new();
+        let mut b_packed = Vec::new();
+        let mut exp_a = Vec::new();
+        let mut exp_b = Vec::new();
+        let mut host_c = Vec::with_capacity(total);
+        let mut host_max_acc = 0_i64;
+        for b in 0..batch {
+            let pa = PackedOzakiMatrix::from_row_major_f64(
+                &a_host[b * m * k..(b + 1) * m * k],
+                m,
+                k,
+                n_slices,
+            )
+            .unwrap();
+            let pb = PackedOzakiMatrix::from_row_major_f64(
+                &b_t_host[b * n * k..(b + 1) * n * k],
+                n,
+                k,
+                n_slices,
+            )
+            .unwrap();
+            let (hc, hacc) = ozaki_gemm_packed_cpu_ref(&pa, &pb, n_slices).unwrap();
+            host_c.extend_from_slice(&hc);
+            host_max_acc = host_max_acc.max(hacc);
+            a_packed.extend_from_slice(&pa.packed_s8x4);
+            b_packed.extend_from_slice(&pb.packed_s8x4);
+            exp_a.extend_from_slice(&pa.row_exps);
+            exp_b.extend_from_slice(&pb.row_exps);
+        }
+
+        let mut sc = Script::new(&format!("atg_ozaki_tiled_s{n_slices}"));
+        let ba_p = sc.i32s(emu, &a_packed);
+        let bb_p = sc.i32s(emu, &b_packed);
+        let bea = sc.i32s(emu, &exp_a);
+        let beb = sc.i32s(emu, &exp_b);
+        let bc = sc.zeros(total);
+        let bacc = sc.zeros_i64(total);
+        sc.launch(
+            "atg_ozaki_gemm_tiled_s8_f64",
+            grid_tiles,
+            256,
+            &[
+                Arg::I(i32::try_from(batch).unwrap()),
+                Arg::I(i32::try_from(m).unwrap()),
+                Arg::I(i32::try_from(n).unwrap()),
+                Arg::I(i32::try_from(k_words).unwrap()),
+                Arg::I(i32::try_from(n_slices).unwrap()),
+                Arg::B(ba_p),
+                Arg::B(bb_p),
+                Arg::B(bea),
+                Arg::B(beb),
+                Arg::B(bc),
+                Arg::B(bacc),
+            ],
+        );
+        sc.dump(emu, "c", bc);
+        sc.dump(emu, "acc", bacc);
+        let got = sc.run(emu);
+        assert_bits(&format!("atg_ozaki_tiled_s{n_slices}"), &got["c"], &host_c);
+        let err = rel_l2_err(ref_out, &got["c"]);
+        assert!(
+            err < tol,
+            "atg_ozaki_tiled S={n_slices} err={err:.3e} >= {tol:.1e}"
+        );
+        let max_acc: i64 = got["acc"]
+            .iter()
+            .map(|&v| i64::from_ne_bytes(v.to_ne_bytes()))
+            .fold(0_i64, i64::max);
+        assert_eq!(max_acc, host_max_acc, "tiled max_abs_i64_acc mismatch");
+        eprintln!(
+            "[emu] atg_ozaki_gemm_tiled_s8_f64 S={n_slices}: BIT-EXACT vs host | rel_err vs fp64 = {err:.3e} | max|i64_acc| = {max_acc}"
+        );
+    }
+}

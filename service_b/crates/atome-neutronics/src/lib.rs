@@ -29,8 +29,9 @@ pub use atg::{
     ANTI_BLOAT_RATIO_CAP, AtgCompressedTrajectory, AtgDyadicCertifier, AtgLayoutDecision,
     AtgLayoutOptimizer, AtgTrajectoryManifest, BipartitionRank, OZAKI_GUARD_BITS_MIN,
     OZAKI_MAX_SLICES, OZAKI_SCALE_F64, OZAKI_SLICE_BITS, PackedOzakiMatrix,
-    SnAtgCompressionRow, ThinSvd, TtTensor, TwoErrorBudget, analyze_sn_angular_flux_atg,
-    bipartition_eps_rank, compress_flux_trajectory_atg, dp4a_packed_ref,
+    SnAtgCompressionRow, SnAtgManifest, SnCompressedAngularFlux, ThinSvd, TtTensor,
+    TwoErrorBudget, analyze_sn_angular_flux_atg, bipartition_eps_rank,
+    compress_flux_trajectory_atg, compress_sn_angular_flux_atg, dp4a_packed_ref,
     ozaki_gemm_packed_cpu_ref, quantize_dyadic,
 };
 pub use cmfd::coarse_iter::{

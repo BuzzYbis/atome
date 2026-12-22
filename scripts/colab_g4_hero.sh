@@ -19,6 +19,9 @@ Options:
   --backend <gpu|cpu>  Atome solver backend (default: gpu)
   --no-strict-g4       Disable >= 85 GiB total / >= 80 GB peak VRAM guard
   --no-parity          Skip single-lane replica-0 resident CMFD parity check
+  --atg-screen         Enable opt-in ATG-screened zero-surrogate high-N BEPU
+  --atg-pilot <N>      Pilot exact replica count for --atg-screen
+  --atg-verify-margin <K>  Tail verification safety margin for --atg-screen
   --dry-run            Print planned commands without executing
   -h, --help           Show this help message
 EOF
@@ -34,6 +37,9 @@ OUT_DIR=""
 BACKEND="gpu"
 STRICT_G4=1
 PARITY=1
+ATG_SCREEN=0
+ATG_PILOT=""
+ATG_VERIFY_MARGIN=""
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -49,6 +55,9 @@ while [[ $# -gt 0 ]]; do
     --backend) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; BACKEND="$2"; shift 2 ;;
     --no-strict-g4) STRICT_G4=0; shift ;;
     --no-parity) PARITY=0; shift ;;
+    --atg-screen) ATG_SCREEN=1; shift ;;
+    --atg-pilot) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; ATG_PILOT="$2"; shift 2 ;;
+    --atg-verify-margin) [[ $# -ge 2 ]] || { echo "error: $1 requires a value" >&2; exit 2; }; ATG_VERIFY_MARGIN="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
   esac
@@ -123,6 +132,11 @@ if [[ "${BACKEND}" == "gpu" ]]; then
   fi
 fi
 [[ "${PARITY}" -eq 0 ]] && EXTRA_ARGS+=(--no-parity)
+if [[ "${ATG_SCREEN}" -eq 1 ]]; then
+  EXTRA_ARGS+=(--atg-screen)
+  [[ -n "${ATG_PILOT}" ]] && EXTRA_ARGS+=(--atg-pilot "${ATG_PILOT}")
+  [[ -n "${ATG_VERIFY_MARGIN}" ]] && EXTRA_ARGS+=(--atg-verify-margin "${ATG_VERIFY_MARGIN}")
+fi
 
 run_cmd mkdir -p "${OUT_DIR}"
 run_cmd "${ATOME_BIN}" bepu-hero "${OUT_DIR}" "${EXTRA_ARGS[@]}"
@@ -136,7 +150,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 else
   run_cmd mkdir -p "${ROOT_DIR}/export"
   (cd "${OUT_PARENT}" && find "${OUT_NAME}" \
-    \( -name '*.csv' -o -name '*.svg' -o -name '*.txt' -o -name '*.json' \) \
+    \( -name '*.csv' -o -name '*.svg' -o -name '*.txt' -o -name '*.json' -o -name '*.atgtt' \) \
     -print0 | COPYFILE_DISABLE=1 tar --null -czf "${TAR_OUT}" -T -)
   if [[ -d "/content" ]]; then
     cp "${TAR_OUT}" "/content/$(basename "${TAR_OUT}")"

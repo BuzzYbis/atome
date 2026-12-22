@@ -37,6 +37,7 @@ use atome_mesh::{
     AxialZoneKind, GeometryEngine, HexSubdivision, HexZMesh, SpxRegionIndices,
     hex::build_core_rod_weights_3d,
 };
+use atome_neutronics::atg::compress_flux_trajectory_atg;
 use atome_neutronics::{
     BondarenkoXsProvider, CmfdConfig, CrossSectionProvider, EigenConfig,
     FvmNeutronicsSolver, FvmTransientSolver, IrradiationHistory, MeshSparsityPattern,
@@ -1748,6 +1749,33 @@ pub(crate) fn run_deplete_3d_bench(
     let mut br_last = br_boc;
     let mut fissile_pu_last = fissile_pu_boc_kg;
     let mut max_atom_bal_err = 0.0_f64;
+    let n_bins = 16_usize.min(n_hex.max(1));
+    let bin_sz = n_hex.max(1).div_ceil(n_bins);
+    let nc = mesh.num_cells();
+    let n_steps_tot = opts.n_steps + 1;
+    let mut flux_traj = vec![0.0_f64; n_bins * nz * ng * n_steps_tot];
+    let record_flux_step = |traj: &mut [f64], step_idx: usize, flux: &FluxVec| {
+        let dof_per_g = 2 * nc;
+        for iz in 0..nz {
+            for sa in 0..n_hex {
+                let b = (sa / bin_sz).min(n_bins - 1);
+                let cell =
+                    prism_cell_index(iz, sa, 0, n_hex, mesh.base_2d().cells_per_hex());
+                if let Some(c) = cell {
+                    for g in 0..ng {
+                        let g_off = g * dof_per_g;
+                        let p0 = if g_off + 2 * c + 1 < flux.0.len() {
+                            flux.0[g_off + 2 * c] - 2.0 * flux.0[g_off + 2 * c + 1]
+                        } else {
+                            0.0
+                        };
+                        traj[((b * nz + iz) * ng + g) * n_steps_tot + step_idx] += p0;
+                    }
+                }
+            }
+        }
+    };
+    record_flux_step(&mut flux_traj, 0, &phi_bos);
 
     for step in 1..=opts.n_steps {
         let t_step = Instant::now();
@@ -1862,6 +1890,7 @@ pub(crate) fn run_deplete_3d_bench(
         mats_bos = mats_next;
         rates_bos = rates_next;
         k_last = k_eoc;
+        record_flux_step(&mut flux_traj, step, &phi_eoc);
 
         let efpd = usize_to_f64(step) * dt_efpd;
         let bu_gwd_thm = power_gw * efpd / hm_boc_thm.max(1.0e-12);
@@ -1906,7 +1935,7 @@ pub(crate) fn run_deplete_3d_bench(
     );
 
     let conv_tier = convergence_label(opts);
-    let report = format!(
+    let mut report = format!(
         "ATOME M10 Feat 2: 3D 33-Group Coupled Superphénix Depletion Benchmark\n\
          ======================================================================\n\
          Library        : {library_id} ({ng}G)\n\
@@ -1933,6 +1962,33 @@ pub(crate) fn run_deplete_3d_bench(
         .map_err(|e| format!("write deplete_3d_history.csv: {e}"))?;
     fs::write(out_dir.join("deplete_3d_summary.csv"), sum_csv)
         .map_err(|e| format!("write deplete_3d_summary.csv: {e}"))?;
+    // Insight 5: Archive pooled multigroup burnup flux trajectory in binary .atgtt format.
+    if n_steps_tot >= 2
+        && let Ok(comp) = compress_flux_trajectory_atg(
+            &flux_traj,
+            &[n_bins, nz, ng, n_steps_tot],
+            1.0e-6,
+            Some(23),
+        )
+    {
+        let m = comp.manifest();
+        fs::write(out_dir.join("flux_trajectory.atgtt"), comp.to_bytes())
+            .map_err(|e| format!("write flux_trajectory.atgtt: {e}"))?;
+        fs::write(
+            out_dir.join("flux_trajectory_atg_manifest.csv"),
+            comp.format_manifest_csv(),
+        )
+        .map_err(|e| format!("write flux_trajectory_atg_manifest.csv: {e}"))?;
+        let _ = writeln!(
+            report,
+            "ATG Trajectory : accepted_tt={} ratio={:.2}x flux_rel_err={:.3e} ({} -> {} B)",
+            m.accepted_tt,
+            m.compression_ratio,
+            m.flux_rel_l2_err,
+            m.dense_bytes,
+            m.compressed_bytes
+        );
+    }
     fs::write(out_dir.join("deplete_3d_report.txt"), report)
         .map_err(|e| format!("write deplete_3d_report.txt: {e}"))?;
     backend.write_stage_run_meta(
@@ -3305,6 +3361,8 @@ mod tests {
         assert!(dir.join("deplete_3d_history.csv").exists());
         assert!(dir.join("deplete_3d_summary.csv").exists());
         assert!(dir.join("deplete_3d_report.txt").exists());
+        assert!(dir.join("flux_trajectory.atgtt").exists());
+        assert!(dir.join("flux_trajectory_atg_manifest.csv").exists());
         assert!(dir.join("run_meta.csv").exists());
         fs::remove_dir_all(&dir).expect("cleanup deplete-3d smoke dir");
     }

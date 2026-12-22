@@ -37,8 +37,14 @@ static_assert(sizeof(f32) == 4U && sizeof(f64) == 8U);
 
 namespace atome::atg_int8 {
 
-constexpr atome::int32_t k_slice_bits = 7;
-constexpr atome::f64     k_inv_127_sq = 1.0 / (127.0 * 127.0);
+constexpr atome::int32_t k_slice_bits   = 7;
+constexpr atome::int32_t k_max_slices   = 8;
+constexpr atome::int32_t k_tile_m       = 32;
+constexpr atome::int32_t k_tile_n       = 32;
+constexpr atome::int32_t k_tile_kw      = 8;
+constexpr atome::int32_t k_tile_stride  = 9;
+constexpr atome::int32_t k_tile_threads = 256;
+constexpr atome::f64     k_inv_127_sq   = 1.0 / (127.0 * 127.0);
 
 
 // - device helpers section                                                - //
@@ -64,6 +70,75 @@ constexpr atome::f64     k_inv_127_sq = 1.0 / (127.0 * 127.0);
                * static_cast<atome::int32_t>(bi);
     }
     return sum;
+#endif
+}
+
+// Warp-level 16x8x32 signed INT8 matrix multiply-accumulate:
+//   D[warp_m..+16, warp_n..+8] = A[sa][warp_m..+16, 0..32]
+//                              * B[sb][warp_n..+8,  0..32]^T
+// On sm_80+ (Ampere/Ada/Hopper/Blackwell) executes inline PTX
+// mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 directly on INT8 Tensor
+// Cores. On sm_75 and C++20 host emulation computes the exact same 4 outputs
+// per lane via dev_dp4a_packed (bit-identical to Tensor Cores).
+__device__ __forceinline__ void
+dev_mma_m16n8k32_s8(const atome::int32_t* __restrict__ sh_a_slice,
+                    const atome::int32_t* __restrict__ sh_b_slice,
+                    const atome::int32_t warp_m,
+                    const atome::int32_t warp_n,
+                    const atome::int32_t group_id,
+                    const atome::int32_t tid_in_group,
+                    atome::int32_t&      d0,
+                    atome::int32_t&      d1,
+                    atome::int32_t&      d2,
+                    atome::int32_t&      d3)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const atome::int32_t r0 = warp_m + group_id;
+    const atome::int32_t r1 = r0 + 8;
+    const atome::int32_t a0 = sh_a_slice[r0 * k_tile_stride + tid_in_group];
+    const atome::int32_t a1 = sh_a_slice[r1 * k_tile_stride + tid_in_group];
+    const atome::int32_t a2 =
+        sh_a_slice[r0 * k_tile_stride + tid_in_group + 4];
+    const atome::int32_t a3 =
+        sh_a_slice[r1 * k_tile_stride + tid_in_group + 4];
+
+    const atome::int32_t bc = warp_n + group_id;
+    const atome::int32_t b0 = sh_b_slice[bc * k_tile_stride + tid_in_group];
+    const atome::int32_t b1 =
+        sh_b_slice[bc * k_tile_stride + tid_in_group + 4];
+
+    d0 = 0;
+    d1 = 0;
+    d2 = 0;
+    d3 = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    const atome::int32_t r0 = warp_m + group_id;
+    const atome::int32_t r1 = r0 + 8;
+    const atome::int32_t c0 = warp_n + 2 * tid_in_group;
+    const atome::int32_t c1 = c0 + 1;
+    atome::int32_t       a0 = 0;
+    atome::int32_t       a1 = 0;
+    atome::int32_t       a2 = 0;
+    atome::int32_t       a3 = 0;
+    for (atome::int32_t kw = 0; kw < k_tile_kw; ++kw) {
+        const atome::int32_t va0 = sh_a_slice[r0 * k_tile_stride + kw];
+        const atome::int32_t va1 = sh_a_slice[r1 * k_tile_stride + kw];
+        const atome::int32_t vb0 = sh_b_slice[c0 * k_tile_stride + kw];
+        const atome::int32_t vb1 = sh_b_slice[c1 * k_tile_stride + kw];
+        a0                       = dev_dp4a_packed(va0, vb0, a0);
+        a1                       = dev_dp4a_packed(va0, vb1, a1);
+        a2                       = dev_dp4a_packed(va1, vb0, a2);
+        a3                       = dev_dp4a_packed(va1, vb1, a3);
+    }
+    d0 = a0;
+    d1 = a1;
+    d2 = a2;
+    d3 = a3;
 #endif
 }
 
@@ -157,6 +232,186 @@ atg_ozaki_gemm_batched_s8_f64(const atome::int32_t batch,
 
     c_out[idx]       = sum;
     max_acc_out[idx] = max_acc;
+}
+
+// Shared-memory tiled (32x32x32) multi-slice signed INT8 -> i64 -> FP64
+// batched GEMM (C_b = A_b * B_b^T) using warp-level INT8 Tensor Cores
+// (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32) on sm_80+ and bit-exact
+// dev_dp4a_packed on sm_75 / C++20 host emulation.
+// Grid: batch * ceil(m / 32) * ceil(n / 32) blocks of 256 threads (8 warps).
+/*@
+  requires batch >= 0 && m >= 0 && n >= 0 && k_words >= 0
+        && n_slices >= 1 && n_slices <= 8;
+  \pointer(a_packed, batch * n_slices * m * k_words, read);
+  \pointer(b_packed, batch * n_slices * n * k_words, read);
+  \pointer(exp_a, batch * m, read);
+  \pointer(exp_b, batch * n, read);
+  \pointer(c_out, batch * m * n, write);
+  \pointer(max_acc_out, batch * m * n, write);
+  ensures data_race_free(c_out) && data_race_free(max_acc_out);
+@*/
+extern "C" __global__ __launch_bounds__(256) void atg_ozaki_gemm_tiled_s8_f64(
+    const atome::int32_t batch,
+    const atome::int32_t m,
+    const atome::int32_t n,
+    const atome::int32_t k_words,
+    const atome::int32_t n_slices,
+    const atome::int32_t* __restrict__ a_packed,
+    const atome::int32_t* __restrict__ b_packed,
+    const atome::int32_t* __restrict__ exp_a,
+    const atome::int32_t* __restrict__ exp_b,
+    atome::f64* __restrict__ c_out,
+    atome::int64_t* __restrict__ max_acc_out)
+{
+    if (blockDim.x != atome::atg_int8::k_tile_threads || batch <= 0 || m <= 0
+        || n <= 0 || n_slices <= 0
+        || n_slices > atome::atg_int8::k_max_slices) {
+        return;
+    }
+
+    const atome::int32_t tiles_m         = (m + atome::atg_int8::k_tile_m - 1)
+                                           / atome::atg_int8::k_tile_m;
+    const atome::int32_t tiles_n         = (n + atome::atg_int8::k_tile_n - 1)
+                                           / atome::atg_int8::k_tile_n;
+    const atome::int32_t tiles_per_batch = tiles_m * tiles_n;
+    const atome::int32_t blk = static_cast<atome::int32_t>(blockIdx.x);
+    const atome::int32_t b   = blk / tiles_per_batch;
+    if (b >= batch) {
+        return;
+    }
+
+    const atome::int32_t rem    = blk - b * tiles_per_batch;
+    const atome::int32_t tile_m = (rem / tiles_n) * atome::atg_int8::k_tile_m;
+    const atome::int32_t tile_n = (rem % tiles_n) * atome::atg_int8::k_tile_n;
+
+    const atome::int32_t tid      = static_cast<atome::int32_t>(threadIdx.x);
+    const atome::int32_t warp_id  = tid >> 5;
+    const atome::int32_t lane     = tid & 31;
+    const atome::int32_t group_id = lane >> 2;
+    const atome::int32_t tid_in_group = lane & 3;
+    const atome::int32_t warp_m       = (warp_id >> 2) * 16;
+    const atome::int32_t warp_n       = (warp_id & 3) * 8;
+
+    const atome::int32_t ld_r  = tid >> 3;
+    const atome::int32_t ld_kw = tid & 7;
+
+    constexpr atome::int32_t k_slice_elems_a =
+        atome::atg_int8::k_tile_m * atome::atg_int8::k_tile_stride;
+    constexpr atome::int32_t k_slice_elems_b =
+        atome::atg_int8::k_tile_n * atome::atg_int8::k_tile_stride;
+    __shared__ atome::int32_t
+               sh_a[atome::atg_int8::k_max_slices * k_slice_elems_a];
+    __shared__ atome::int32_t
+               sh_b[atome::atg_int8::k_max_slices * k_slice_elems_b];
+
+    atome::int64_t diag_acc[atome::atg_int8::k_max_slices][4] = {};
+
+    const atome::int64_t a_batch_off = static_cast<atome::int64_t>(b)
+                                       * n_slices * m * k_words;
+    const atome::int64_t b_batch_off = static_cast<atome::int64_t>(b)
+                                       * n_slices * n * k_words;
+
+    for (atome::int32_t k_tile = 0; k_tile < k_words;
+         k_tile += atome::atg_int8::k_tile_kw) {
+        const atome::int32_t g_kw   = k_tile + ld_kw;
+        const atome::int32_t g_r    = tile_m + ld_r;
+        const atome::int32_t g_c    = tile_n + ld_r;
+        const bool           a_ok   = (g_r < m) && (g_kw < k_words);
+        const bool           b_ok   = (g_c < n) && (g_kw < k_words);
+        const atome::int32_t sh_off = ld_r * atome::atg_int8::k_tile_stride
+                                      + ld_kw;
+
+        for (atome::int32_t s = 0; s < n_slices; ++s) {
+            atome::int32_t av = 0;
+            if (a_ok) {
+                const atome::int64_t a_idx =
+                    a_batch_off
+                    + (static_cast<atome::int64_t>(s) * m + g_r) * k_words
+                    + g_kw;
+                av = a_packed[a_idx];
+            }
+            sh_a[s * k_slice_elems_a + sh_off] = av;
+
+            atome::int32_t bv = 0;
+            if (b_ok) {
+                const atome::int64_t b_idx =
+                    b_batch_off
+                    + (static_cast<atome::int64_t>(s) * n + g_c) * k_words
+                    + g_kw;
+                bv = b_packed[b_idx];
+            }
+            sh_b[s * k_slice_elems_b + sh_off] = bv;
+        }
+        __syncthreads();
+
+        for (atome::int32_t diag = 0; diag < n_slices; ++diag) {
+            for (atome::int32_t sa = 0; sa <= diag; ++sa) {
+                const atome::int32_t sb = diag - sa;
+                atome::int32_t       d0 = 0;
+                atome::int32_t       d1 = 0;
+                atome::int32_t       d2 = 0;
+                atome::int32_t       d3 = 0;
+                atome::atg_int8::dev_mma_m16n8k32_s8(
+                    sh_a + sa * k_slice_elems_a,
+                    sh_b + sb * k_slice_elems_b,
+                    warp_m,
+                    warp_n,
+                    group_id,
+                    tid_in_group,
+                    d0,
+                    d1,
+                    d2,
+                    d3);
+                diag_acc[diag][0] += static_cast<atome::int64_t>(d0);
+                diag_acc[diag][1] += static_cast<atome::int64_t>(d1);
+                diag_acc[diag][2] += static_cast<atome::int64_t>(d2);
+                diag_acc[diag][3] += static_cast<atome::int64_t>(d3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const atome::int32_t out_r[4] = {
+        tile_m + warp_m + group_id,
+        tile_m + warp_m + group_id,
+        tile_m + warp_m + group_id + 8,
+        tile_m + warp_m + group_id + 8,
+    };
+    const atome::int32_t out_c[4] = {
+        tile_n + warp_n + 2 * tid_in_group,
+        tile_n + warp_n + 2 * tid_in_group + 1,
+        tile_n + warp_n + 2 * tid_in_group,
+        tile_n + warp_n + 2 * tid_in_group + 1,
+    };
+
+    const atome::int64_t out_batch_off = static_cast<atome::int64_t>(b) * m
+                                         * n;
+    for (atome::int32_t e = 0; e < 4; ++e) {
+        const atome::int32_t rr = out_r[e];
+        const atome::int32_t cc = out_c[e];
+        if (rr < m && cc < n) {
+            const atome::int32_t ea      = exp_a[b * m + rr];
+            const atome::int32_t eb      = exp_b[b * n + cc];
+            atome::f64           sum     = 0.0;
+            atome::int64_t       max_acc = 0;
+            for (atome::int32_t diag = n_slices - 1; diag >= 0; --diag) {
+                const atome::int64_t acc     = diag_acc[diag][e];
+                const atome::int64_t abs_acc = (acc < 0) ? -acc : acc;
+                if (abs_acc > max_acc) {
+                    max_acc = abs_acc;
+                }
+                const atome::int32_t shift = ea + eb
+                                             - atome::atg_int8::k_slice_bits
+                                                   * diag;
+                const atome::f64 scale = ldexp(atome::atg_int8::k_inv_127_sq,
+                                               shift);
+                sum += static_cast<atome::f64>(acc) * scale;
+            }
+            const atome::int64_t out_idx = out_batch_off + rr * n + cc;
+            c_out[out_idx]               = sum;
+            max_acc_out[out_idx]         = max_acc;
+        }
+    }
 }
 
 // Matched batched FP64 reference GEMM: C_b = A_b * B_b^T.

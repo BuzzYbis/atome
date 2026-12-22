@@ -291,6 +291,45 @@ impl SnPrismSolver {
         })?;
         Ok((sol, psi, angles))
     }
+
+    /// Solves the 3D multigroup `k`-eigenvalue transport problem and returns the exact
+    /// full-rank [`SnEigenSolution`] alongside its certified `ATG-TT`
+    /// [`crate::atg::SnCompressedAngularFlux`] (with automatic `0.85x` anti-bloat fallback).
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] on invalid geometry, cyclic BCs, missing anisotropic
+    /// tables, non-converged linear solves, or invalid compression tolerance.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards solve parameters plus ATG-TT tolerance and weighting toggle"
+    )]
+    pub fn solve_eigenvalue_compressed(
+        &self,
+        mesh: &HexZMesh,
+        xs: &MacroXsField,
+        aniso: Option<&SnAnisoScatter>,
+        tol: &EigenTol,
+        init_guess: Option<(&[f64], f64)>,
+        rel_eps: f64,
+        importance_weighted: bool,
+    ) -> Result<(SnEigenSolution, crate::atg::SnCompressedAngularFlux), NeutronicsError>
+    {
+        let state = SnProblem::build(mesh, xs, aniso, &self.config)?;
+        let (sol, psi_opt, angles) = state.solve_impl(tol, init_guess, true)?;
+        let psi = psi_opt.ok_or_else(|| {
+            NeutronicsError::InvalidInput("missing captured S_N angular flux".to_owned())
+        })?;
+        let compressed = crate::atg::compress_sn_angular_flux_atg(
+            mesh,
+            xs,
+            &sol,
+            &psi,
+            &angles,
+            rel_eps,
+            importance_weighted,
+        )?;
+        Ok((sol, compressed))
+    }
 }
 
 // Discrete ordinates quadrature & Schmidt semi-normalized real spherical harmonics
@@ -1469,7 +1508,7 @@ impl<'a> SnProblem<'a> {
         fiss_dofs: &mut [[f64; 4]],
         lat_j0: Option<&mut [f64]>,
         ax_j0: Option<&mut [f64]>,
-    ) {
+    ) -> f64 {
         self.compute_fission_dofs(phi_lm, fiss_dofs);
         let tot_f: f64 = fiss_dofs
             .iter()
@@ -1496,7 +1535,9 @@ impl<'a> SnProblem<'a> {
                 }
             }
             self.compute_fission_dofs(phi_lm, fiss_dofs);
+            return inv;
         }
+        1.0
     }
 
     /// Computes max floored relative cell-mean scalar-flux and fission-source differences plus the
@@ -1704,12 +1745,17 @@ impl<'a> SnProblem<'a> {
             let sweep_s = t_sw.elapsed().as_secs_f64();
 
             // Linearly rescale post-sweep flux and currents together before balance & CMFD.
-            self.normalize_phi_and_currents(
+            let norm_inv = self.normalize_phi_and_currents(
                 &mut phi_lm,
                 &mut fiss_dofs,
                 Some(&mut lat_j0),
                 Some(&mut ax_j0),
             );
+            if let Some(psi) = psi_cap.as_deref_mut() {
+                for v in psi.iter_mut() {
+                    *v *= norm_inv;
+                }
+            }
             let (k_bal, _) =
                 self.global_balance_keff(&phi_lm, &fiss_dofs, &lat_j0, &ax_j0);
             keff = k_bal;

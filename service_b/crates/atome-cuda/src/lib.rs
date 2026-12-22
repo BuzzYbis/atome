@@ -28,8 +28,8 @@ pub use error::{CudaError, Result as CudaResult};
 #[cfg(feature = "cuda")]
 pub use atg_gpu::GpuAtgInt8Engine;
 pub use atg_gpu::{
-    AtgInt8BenchRow, build_deterministic_gemm_inputs, format_atg_int8_csv,
-    write_atg_int8_csv,
+    AtgGemmCert, AtgGemmMode, AtgInt8BenchRow, build_deterministic_gemm_inputs,
+    format_atg_int8_csv, write_atg_int8_csv,
 };
 #[cfg(feature = "cuda")]
 pub use context::CudaRuntime;

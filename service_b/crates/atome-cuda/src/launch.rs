@@ -202,6 +202,7 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_spmv_ts_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutI32] },
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_xr_rho_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
     KernelSig { module: "atg_int8_kernels", name: "atg_ozaki_gemm_batched_s8_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, I32, ConstI32, ConstI32, ConstI32, ConstI32, MutF64, MutI64] },
+    KernelSig { module: "atg_int8_kernels", name: "atg_ozaki_gemm_tiled_s8_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, I32, I32, I32, I32, ConstI32, ConstI32, ConstI32, ConstI32, MutF64, MutI64] },
     KernelSig { module: "atg_int8_kernels", name: "atg_fp64_gemm_batched_ref", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, ConstF64, ConstF64, MutF64] },
 ];
 
@@ -439,6 +440,12 @@ fn infer_block_rule(name: &str, expanded: &str) -> Result<BlockRule, String> {
             ));
         }
         return Ok(BlockRule::Pow2AtMost(256));
+    }
+    if compact.contains("blockDim.x!=atome::atg_int8::k_tile_threads")
+        && compact.contains("sh_a[")
+        && compact.contains("sh_b[")
+    {
+        return Ok(BlockRule::Exact(256));
     }
     if uses_sync_or_shmem {
         return Err(format!(

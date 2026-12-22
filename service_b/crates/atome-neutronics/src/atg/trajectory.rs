@@ -80,6 +80,276 @@ impl AtgCompressedTrajectory {
             Self::DenseFallback { data, .. } => data.clone(),
         }
     }
+
+    /// Formats a single-row manifest CSV (`*_atg_manifest.csv`) for production audits.
+    #[must_use]
+    pub fn format_manifest_csv(&self) -> String {
+        use std::fmt::Write as _;
+        let m = self.manifest();
+        let dims_s: Vec<String> = m.dims.iter().map(ToString::to_string).collect();
+        let perm_s: Vec<String> = m.perm.iter().map(ToString::to_string).collect();
+        let rank_s: Vec<String> = m.ranks.iter().map(ToString::to_string).collect();
+        let bits_s = m
+            .dyadic_bits
+            .map_or_else(|| "f64".to_owned(), |b| b.to_string());
+        let mut out = String::from(
+            "dims,perm,ranks,rel_eps,dyadic_bits,accepted_tt,dense_bytes,compressed_bytes,ratio,ey_bound,dyadic_err_bound,flux_rel_l2_err,peak_rel_err\n",
+        );
+        let _ = writeln!(
+            out,
+            "\"[{}]\",\"[{}]\",\"[{}]\",{:.1e},{bits_s},{},{},{},{:.3},{:.3e},{:.3e},{:.3e},{:.3e}",
+            dims_s.join(" "),
+            perm_s.join(" "),
+            rank_s.join(" "),
+            m.rel_eps,
+            m.accepted_tt,
+            m.dense_bytes,
+            m.compressed_bytes,
+            m.compression_ratio,
+            m.eckart_young_bound,
+            m.dyadic_err_bound,
+            m.flux_rel_l2_err,
+            m.peak_rel_err
+        );
+        out
+    }
+
+    /// Serializes this trajectory (manifest + TT cores or dense `f64` fallback) into a
+    /// deterministic little-endian `.atgtt` binary payload.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        let m = self.manifest();
+        buf.extend_from_slice(ATG_TT_MAGIC);
+        push_u32(&mut buf, ATG_TT_VERSION);
+        buf.push(u8::from(matches!(self, Self::Tt { .. })));
+        push_u32(&mut buf, u32::try_from(m.dims.len()).unwrap_or(0));
+        for &d in &m.dims {
+            push_u64(&mut buf, u64::try_from(d).unwrap_or(0));
+        }
+        push_u32(&mut buf, u32::try_from(m.perm.len()).unwrap_or(0));
+        for &p in &m.perm {
+            push_u32(&mut buf, u32::try_from(p).unwrap_or(0));
+        }
+        push_u32(&mut buf, u32::try_from(m.ranks.len()).unwrap_or(0));
+        for &r in &m.ranks {
+            push_u32(&mut buf, u32::try_from(r).unwrap_or(0));
+        }
+        push_f64(&mut buf, m.rel_eps);
+        push_u32(&mut buf, m.dyadic_bits.unwrap_or(u32::MAX));
+        push_f64(&mut buf, m.eckart_young_bound);
+        push_f64(&mut buf, m.dyadic_err_bound);
+        buf.push(u8::from(m.accepted_tt));
+        push_u64(&mut buf, u64::try_from(m.dense_bytes).unwrap_or(0));
+        push_u64(&mut buf, u64::try_from(m.compressed_bytes).unwrap_or(0));
+        push_f64(&mut buf, m.compression_ratio);
+        push_f64(&mut buf, m.flux_rel_l2_err);
+        push_f64(&mut buf, m.peak_rel_err);
+        match self {
+            Self::Tt { tensor, .. } => {
+                push_u32(&mut buf, u32::try_from(tensor.cores.len()).unwrap_or(0));
+                for core in &tensor.cores {
+                    push_u64(&mut buf, u64::try_from(core.len()).unwrap_or(0));
+                    for &v in core {
+                        push_f64(&mut buf, v);
+                    }
+                }
+            }
+            Self::DenseFallback { data, .. } => {
+                push_u64(&mut buf, u64::try_from(data.len()).unwrap_or(0));
+                for &v in data {
+                    push_f64(&mut buf, v);
+                }
+            }
+        }
+        buf
+    }
+
+    /// Deserializes a `.atgtt` binary payload written by [`Self::to_bytes`].
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError::InvalidInput`] on bad magic, unsupported version, truncated
+    /// bytes, or inconsistent tensor dimensions.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates header, manifest fields, and TT/dense payload sequentially with bounds checks"
+    )]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, NeutronicsError> {
+        let mut r = ByteReader::new(bytes);
+        let magic = r.take(ATG_TT_MAGIC.len())?;
+        if magic != ATG_TT_MAGIC {
+            return Err(NeutronicsError::InvalidInput(
+                "invalid .atgtt magic header".to_owned(),
+            ));
+        }
+        let version = r.read_u32()?;
+        if version != ATG_TT_VERSION {
+            return Err(NeutronicsError::InvalidInput(format!(
+                "unsupported .atgtt version {version}"
+            )));
+        }
+        let is_tt = r.read_u8()? == 1;
+        let ndims = r.read_usize_u32()?;
+        let mut dims = Vec::with_capacity(ndims);
+        for _ in 0..ndims {
+            dims.push(r.read_usize_u64()?);
+        }
+        let nperm = r.read_usize_u32()?;
+        let mut perm = Vec::with_capacity(nperm);
+        for _ in 0..nperm {
+            perm.push(r.read_usize_u32()?);
+        }
+        let nranks = r.read_usize_u32()?;
+        let mut ranks = Vec::with_capacity(nranks);
+        for _ in 0..nranks {
+            ranks.push(r.read_usize_u32()?);
+        }
+        let rel_eps = r.read_f64()?;
+        let bits_raw = r.read_u32()?;
+        let dyadic_bits = (bits_raw != u32::MAX).then_some(bits_raw);
+        let eckart_young_bound = r.read_f64()?;
+        let dyadic_err_bound = r.read_f64()?;
+        let accepted_tt = r.read_u8()? != 0;
+        let dense_bytes = r.read_usize_u64()?;
+        let compressed_bytes = r.read_usize_u64()?;
+        let compression_ratio = r.read_f64()?;
+        let flux_rel_l2_err = r.read_f64()?;
+        let peak_rel_err = r.read_f64()?;
+        let manifest = AtgTrajectoryManifest {
+            dims: dims.clone(),
+            perm: perm.clone(),
+            ranks: ranks.clone(),
+            rel_eps,
+            dyadic_bits,
+            eckart_young_bound,
+            dyadic_err_bound,
+            accepted_tt,
+            dense_bytes,
+            compressed_bytes,
+            compression_ratio,
+            flux_rel_l2_err,
+            peak_rel_err,
+        };
+        if is_tt {
+            let ncores = r.read_usize_u32()?;
+            let mut cores = Vec::with_capacity(ncores);
+            for _ in 0..ncores {
+                let clen = r.read_usize_u64()?;
+                let mut core = Vec::with_capacity(clen);
+                for _ in 0..clen {
+                    core.push(r.read_f64()?);
+                }
+                cores.push(core);
+            }
+            if perm.len() != dims.len() || cores.len() != dims.len() {
+                return Err(NeutronicsError::InvalidInput(
+                    "inconsistent .atgtt TT core/perm/dims count".to_owned(),
+                ));
+            }
+            let perm_dims: Vec<usize> = perm
+                .iter()
+                .map(|&ax| {
+                    dims.get(ax).copied().ok_or_else(|| {
+                        NeutronicsError::InvalidInput(
+                            "out-of-range axis in .atgtt perm".to_owned(),
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let tensor = TtTensor {
+                dims_orig: dims,
+                perm,
+                dims_p: perm_dims,
+                ranks,
+                cores,
+                rel_eps,
+                eckart_young_bound,
+            };
+            Ok(Self::Tt { tensor, manifest })
+        } else {
+            let dlen = r.read_usize_u64()?;
+            let mut data = Vec::with_capacity(dlen);
+            for _ in 0..dlen {
+                data.push(r.read_f64()?);
+            }
+            Ok(Self::DenseFallback { data, manifest })
+        }
+    }
+}
+
+/// Magic bytes prefixing every binary `.atgtt` trajectory archive.
+const ATG_TT_MAGIC: &[u8; 8] = b"ATOMEATG";
+/// Binary schema version of `.atgtt` trajectory archives.
+const ATG_TT_VERSION: u32 = 1;
+
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_f64(buf: &mut Vec<u8>, v: f64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Bounds-checked sequential little-endian byte reader for `.atgtt` deserialization.
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], NeutronicsError> {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            NeutronicsError::InvalidInput(".atgtt offset overflow".to_owned())
+        })?;
+        let slice = self.data.get(self.pos..end).ok_or_else(|| {
+            NeutronicsError::InvalidInput("truncated .atgtt payload".to_owned())
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, NeutronicsError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, NeutronicsError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, NeutronicsError> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, NeutronicsError> {
+        let b = self.take(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_usize_u32(&mut self) -> Result<usize, NeutronicsError> {
+        usize::try_from(self.read_u32()?).map_err(|_| {
+            NeutronicsError::InvalidInput(".atgtt u32 length overflow".to_owned())
+        })
+    }
+
+    fn read_usize_u64(&mut self) -> Result<usize, NeutronicsError> {
+        usize::try_from(self.read_u64()?).map_err(|_| {
+            NeutronicsError::InvalidInput(".atgtt u64 length overflow".to_owned())
+        })
+    }
 }
 
 // - functions section                                                                - //

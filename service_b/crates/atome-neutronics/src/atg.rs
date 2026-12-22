@@ -25,7 +25,8 @@ pub use linalg::{
 };
 pub use sn_tt::{
     FULL_CORE_ANGLES, FULL_CORE_CELLS, FULL_CORE_GROUPS, SnAtgCompressionRow,
-    analyze_sn_angular_flux_atg,
+    SnAtgManifest, SnCompressedAngularFlux, analyze_sn_angular_flux_atg,
+    compress_sn_angular_flux_atg,
 };
 pub use trajectory::{
     AtgCompressedTrajectory, AtgTrajectoryManifest, compress_flux_trajectory_atg,
@@ -172,5 +173,127 @@ mod tests {
         let fb = compress_flux_trajectory_atg(&noisy, &dims, 1.0e-9, None).unwrap();
         assert!(!fb.manifest().accepted_tt);
         assert!((fb.manifest().compression_ratio - 1.0).abs() < 1.0e-12);
+
+        // Verify deterministic binary .atgtt round-trip for both TT and dense fallback.
+        let dec_tt = AtgCompressedTrajectory::from_bytes(&comp.to_bytes()).unwrap();
+        assert_eq!(dec_tt.manifest().dims, comp.manifest().dims);
+        assert_eq!(dec_tt.manifest().ranks, comp.manifest().ranks);
+        assert_eq!(dec_tt.reconstruct(), comp.reconstruct());
+        assert!(dec_tt.format_manifest_csv().contains("accepted_tt"));
+
+        let dec_fb = AtgCompressedTrajectory::from_bytes(&fb.to_bytes()).unwrap();
+        assert!(!dec_fb.manifest().accepted_tt);
+        assert_eq!(dec_fb.reconstruct(), noisy);
+        assert!(AtgCompressedTrajectory::from_bytes(b"BADMAGIC").is_err());
+    }
+
+    #[test]
+    fn sn_compressed_angular_flux_roundtrips_and_gates_anti_bloat() {
+        use std::sync::Arc;
+
+        use atome_data::{CsrMatrixF64, EigenTol, MacroXsArrays, MacroXsField};
+        use atome_mesh::{
+            BoundaryCond, GeometryEngine, Hex2dMesh, HexSubdivision, HexZMesh,
+            hex_ring_coords,
+        };
+
+        use crate::sn::{
+            SnConfig, SnPrismSolver, SnQuadrature, SnScatterOrder, build_quadrature,
+        };
+
+        let coords = hex_ring_coords(1);
+        let hex2d = Hex2dMesh::new(
+            &coords,
+            &vec![0_usize; coords.len()],
+            16.0,
+            HexSubdivision::Hex1,
+            None,
+            BoundaryCond::Vacuum,
+        )
+        .unwrap();
+        let mesh =
+            HexZMesh::new(hex2d, vec![0.0, 25.0, 50.0], None, BoundaryCond::Vacuum)
+                .unwrap();
+        let nc = mesh.num_cells();
+        let ng = 2_usize;
+        let mut sig_s0 = Vec::with_capacity(nc);
+        for _ in 0..nc {
+            sig_s0.push(Arc::new(CsrMatrixF64 {
+                n_rows: 2,
+                n_cols: 2,
+                indptr: vec![0, 1, 3],
+                indices: vec![0, 0, 1],
+                values: vec![0.12, 0.04, 0.18],
+            }));
+        }
+        let sig_t = [0.18, 0.22].repeat(nc);
+        let sig_tr = sig_t.iter().map(|v| 0.85 * v).collect::<Vec<_>>();
+        let sig_t2 = sig_t.iter().map(|v| 1.05 * v).collect::<Vec<_>>();
+        let d0 = sig_tr.iter().map(|v| 1.0 / (3.0 * v)).collect();
+        let d2 = sig_t2.iter().map(|v| 9.0 / (35.0 * v)).collect();
+        let xs = MacroXsField::from_cell_arrays(
+            nc,
+            ng,
+            1,
+            MacroXsArrays {
+                sig_t,
+                sig_tr,
+                sig_t2,
+                d0,
+                d2,
+                sig_a: [0.02, 0.04].repeat(nc),
+                nu_sig_f: [0.035, 0.055].repeat(nc),
+                kappa_prompt_sig_f: [1.0e-12, 1.0e-12].repeat(nc),
+                kappa_decay_sig_f: [1.0e-13, 1.0e-13].repeat(nc),
+                chi: [0.75, 0.25].repeat(nc),
+                chi_p: [0.75, 0.25].repeat(nc),
+                chi_d: [0.75, 0.25].repeat(nc),
+                beta_i: vec![0.0035; nc],
+                inv_vel: vec![1.0e-9; nc * ng],
+                sig_s0,
+            },
+        )
+        .unwrap();
+        let quad = SnQuadrature::ChebyshevLegendre {
+            n_polar_half: 1,
+            n_azim: 6,
+        };
+        let angles = build_quadrature(quad).unwrap();
+        let solver = SnPrismSolver::new(SnConfig {
+            quadrature: quad,
+            scatter_order: SnScatterOrder::P0Transport,
+            use_cmfd: false,
+            sweeps_per_outer: 1,
+            max_outer: 30,
+            d_hat_damping: 0.85,
+            od_cmfd_theta: 0.25,
+            verbose: false,
+        });
+        let tol = EigenTol {
+            k_tol: 1.0e-5,
+            flux_tol: 1.0e-4,
+            fiss_tol: 1.0e-4,
+            inner_floor: 1.0e-6,
+        };
+
+        let (sol_lo, comp_lo) = solver
+            .solve_eigenvalue_compressed(&mesh, &xs, None, &tol, None, 1.0e-3, true)
+            .unwrap();
+        let phi_lo = comp_lo.reconstruct_phi0(&angles);
+        assert!(
+            rel_l2_err(&sol_lo.phi0, &phi_lo) < 5.0e-3,
+            "compressed S_N phi0 drift too large: {}",
+            rel_l2_err(&sol_lo.phi0, &phi_lo)
+        );
+
+        let (sol_hi, comp_hi) = solver
+            .solve_eigenvalue_compressed(&mesh, &xs, None, &tol, None, 1.0e-9, false)
+            .unwrap();
+        assert!(
+            !comp_hi.manifest().accepted,
+            "expected anti-bloat DenseFallback at rel_eps=1e-9"
+        );
+        let phi_hi = comp_hi.reconstruct_phi0(&angles);
+        assert!(rel_l2_err(&sol_hi.phi0, &phi_hi) < 1.0e-12);
     }
 }

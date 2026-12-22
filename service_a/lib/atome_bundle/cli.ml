@@ -774,9 +774,8 @@ let run () =
        let rep = Atg_compress.analyze_bundle ~tolerances:[| 1.0e-3; 1.0e-6; 1.0e-9 |] b in
        Atg_compress.write_csv ~path:out_csv rep;
        Printf.printf
-         "wrote ATG bundle analysis (%d bondarenko, %d scatter) to %s\n"
+         "wrote ATG PAV-monotone Bondarenko analysis (%d entries) to %s\n"
          (List.length rep.bondarenko)
-         (List.length rep.scatter)
          out_csv)
   | _ ->
     Printf.eprintf

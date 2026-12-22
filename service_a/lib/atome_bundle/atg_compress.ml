@@ -1,7 +1,8 @@
 (* SPDX-License-Identifier: MIT *)
 
-(** Insight 4: Arithmetic Tensor Geometry (ATG) 4D Bondarenko [(rx, T, sigma0, g)] and
-    [P0] scattering low-rank analyzer with [0.85x] anti-bloat gating. *)
+(** Insight 4: Arithmetic Tensor Geometry (ATG) 4D Bondarenko [(rx, T, sigma0, g)] TT-SVD
+    compression with exact L2-optimal PAV [sigma0] monotonicity projection and hard
+    [0.85x] anti-bloat gating. *)
 
 open Atome_units
 
@@ -27,21 +28,22 @@ type bondarenko_atg_report =
   ; mono_violations : int
   }
 
-type scatter_atg_report =
-  { zai : int
-  ; rel_eps : float
-  ; n_groups : int
-  ; eps_rank : int
-  ; dense_params : int
-  ; low_rank_params : int
-  ; compression_ratio : float
-  ; accepted : bool
-  }
+type bondarenko_atg_compressed =
+  | Tt of
+      { cores : float array * float array * float array * float array
+      ; ranks : int array
+      ; perm : int array
+      ; dims : int array
+      ; report : bondarenko_atg_report
+      }
+  | Dense_fallback of
+      { data : float array
+      ; report : bondarenko_atg_report
+      }
 
 type bundle_atg_report =
   { library_id : string
   ; bondarenko : bondarenko_atg_report list
-  ; scatter : scatter_atg_report list
   }
 
 (* - internal helpers section - *)
@@ -521,7 +523,101 @@ let count_mono_violations dims s0_order orig rec_f =
 
 (* - public functions section - *)
 
-let analyze_bondarenko_4d ~rel_eps (b : Types.bundle) (nuc : Types.nuclide_data) =
+let pav_increasing y =
+  let n = Array.length y in
+  if n <= 1
+  then Array.copy y
+  else (
+    let vals = Array.make n 0.0 in
+    let wts = Array.make n 0.0 in
+    let cnts = Array.make n 0 in
+    let mutable top = -1 in
+    for i = 0 to n - 1 do
+      top <- top + 1;
+      vals.(top) <- y.(i);
+      wts.(top) <- 1.0;
+      cnts.(top) <- 1;
+      while top > 0 && vals.(top - 1) > vals.(top) do
+        let w_sum = wts.(top - 1) +. wts.(top) in
+        vals.(top - 1)
+        <- ((vals.(top - 1) *. wts.(top - 1)) +. (vals.(top) *. wts.(top))) /. w_sum;
+        wts.(top - 1) <- w_sum;
+        cnts.(top - 1) <- cnts.(top - 1) + cnts.(top);
+        top <- top - 1
+      done
+    done;
+    let out = Array.make n 0.0 in
+    let mutable pos = 0 in
+    for b = 0 to top do
+      let v = vals.(b) in
+      for _ = 1 to cnts.(b) do
+        out.(pos) <- v;
+        pos <- pos + 1
+      done
+    done;
+    out)
+;;
+
+let pav_decreasing y =
+  let neg = Array.map (fun x -> -.x) y in
+  Array.map (fun x -> -.x) (pav_increasing neg)
+;;
+
+let project_monotone_sigma0 dims s0_order orig rec_f =
+  let n_rx, n_t, n_s0, n_g = dims.(0), dims.(1), dims.(2), dims.(3) in
+  let out = Array.copy rec_f in
+  if n_s0 < 2
+  then out
+  else (
+    let slice_orig = Array.make n_s0 0.0 in
+    let slice_rec = Array.make n_s0 0.0 in
+    for rx = 0 to n_rx - 1 do
+      for t = 0 to n_t - 1 do
+        for g = 0 to n_g - 1 do
+          let mutable inc = true in
+          let mutable dec = true in
+          let mutable lo_o = Float.infinity in
+          let mutable hi_o = Float.neg_infinity in
+          for k = 0 to n_s0 - 1 do
+            let idx = idx4 dims rx t s0_order.(k) g in
+            let vo = orig.(idx) in
+            slice_orig.(k) <- vo;
+            slice_rec.(k) <- out.(idx);
+            if vo < lo_o then lo_o <- vo;
+            if vo > hi_o then hi_o <- vo
+          done;
+          for k = 0 to n_s0 - 2 do
+            if slice_orig.(k + 1) < slice_orig.(k) -. 1.0e-12 then inc <- false;
+            if slice_orig.(k + 1) > slice_orig.(k) +. 1.0e-12 then dec <- false
+          done;
+          let projected =
+            if inc
+            then Some (pav_increasing slice_rec)
+            else if dec
+            then Some (pav_decreasing slice_rec)
+            else None
+          in
+          match projected with
+          | None -> ()
+          | Some p ->
+            for k = 0 to n_s0 - 1 do
+              let v = Float.max lo_o (Float.min hi_o p.(k)) in
+              out.(idx4 dims rx t s0_order.(k) g) <- v
+            done
+        done
+      done
+    done;
+    out)
+;;
+
+let sorted_sigma0_order (b : Types.bundle) =
+  let n_s0 = Int.max 1 (Array.length b.meta.sigma0_grid_b) in
+  let pairs = Array.init n_s0 (fun i -> Units.to_float b.meta.sigma0_grid_b.(i), i) in
+  Array.sort (fun (a, _) (c, _) -> Float.compare a c) pairs;
+  Array.map snd pairs
+;;
+
+let compress_bondarenko_4d ~rel_eps (b : Types.bundle) (nuc : Types.nuclide_data) =
   let n_rx = Int.max 1 (Array.length b.meta.rx_ss_names) in
   let n_t = Int.max 1 (Array.length b.meta.temperature_grid_k) in
   let n_s0 = Int.max 1 (Array.length b.meta.sigma0_grid_b) in
@@ -530,19 +626,22 @@ let analyze_bondarenko_4d ~rel_eps (b : Types.bundle) (nuc : Types.nuclide_data)
   let dense = n_rx * n_t * n_s0 * n_g in
   let zai = Nuclide_id.to_int nuc.zai in
   if Array.length nuc.f_factors <> dense || dense = 0
-  then
-    { zai
-    ; rel_eps
-    ; dims
-    ; best_perm = [| 0; 1; 2; 3 |]
-    ; ranks = [||]
-    ; dense_params = dense
-    ; compressed_params = dense
-    ; compression_ratio = 1.0
-    ; accepted = false
-    ; max_rel_err = 0.0
-    ; mono_violations = 0
-    }
+  then (
+    let report =
+      { zai
+      ; rel_eps
+      ; dims
+      ; best_perm = [| 0; 1; 2; 3 |]
+      ; ranks = [||]
+      ; dense_params = dense
+      ; compressed_params = dense
+      ; compression_ratio = 1.0
+      ; accepted = false
+      ; max_rel_err = 0.0
+      ; mono_violations = 0
+      }
+    in
+    Dense_fallback { data = Array.copy nuc.f_factors; report })
   else (
     let rank_tbl = Array.make 16 1 in
     let masks =
@@ -583,91 +682,62 @@ let analyze_bondarenko_4d ~rel_eps (b : Types.bundle) (nuc : Types.nuclide_data)
     let accepted =
       Float.of_int actual_params /. Float.of_int (Int.max 1 dense) <= anti_bloat_ratio_cap
     in
-    let rec_f = reconstruct_tt_4d cores ranks best_perm dims dp in
+    let s0_order = sorted_sigma0_order b in
+    let rec_raw = reconstruct_tt_4d cores ranks best_perm dims dp in
+    let rec_f = project_monotone_sigma0 dims s0_order nuc.f_factors rec_raw in
     let mutable max_rel_err = 0.0 in
     for i = 0 to dense - 1 do
       let orig = nuc.f_factors.(i) in
       let rel = Float.abs (rec_f.(i) -. orig) /. Float.max (Float.abs orig) 1.0e-30 in
       if rel > max_rel_err then max_rel_err <- rel
     done;
-    let s0_pairs =
-      Array.init n_s0 (fun i -> Units.to_float b.meta.sigma0_grid_b.(i), i)
-    in
-    Array.sort (fun (a, _) (c, _) -> Float.compare a c) s0_pairs;
-    let s0_order = Array.map snd s0_pairs in
     let mono_violations = count_mono_violations dims s0_order nuc.f_factors rec_f in
-    { zai
-    ; rel_eps
-    ; dims
-    ; best_perm
-    ; ranks
-    ; dense_params = dense
-    ; compressed_params = actual_params
-    ; compression_ratio = ratio
-    ; accepted
-    ; max_rel_err
-    ; mono_violations
-    })
+    let report =
+      { zai
+      ; rel_eps
+      ; dims
+      ; best_perm
+      ; ranks
+      ; dense_params = dense
+      ; compressed_params = (if accepted then actual_params else dense)
+      ; compression_ratio = (if accepted then ratio else 1.0)
+      ; accepted
+      ; max_rel_err = (if accepted then max_rel_err else 0.0)
+      ; mono_violations = (if accepted then mono_violations else 0)
+      }
+    in
+    if accepted
+    then Tt { cores; ranks; perm = best_perm; dims; report }
+    else Dense_fallback { data = Array.copy nuc.f_factors; report })
 ;;
 
-let analyze_scatter_svd ~rel_eps (b : Types.bundle) (nuc : Types.nuclide_data) =
-  let ng = Int.max 1 (Array.length b.meta.energy_bounds_ev - 1) in
-  let zai = Nuclide_id.to_int nuc.zai in
-  let dense = ng * ng in
-  if Array.length nuc.scatter_l = 0
-  then
-    { zai
-    ; rel_eps
-    ; n_groups = ng
-    ; eps_rank = 1
-    ; dense_params = dense
-    ; low_rank_params = dense
-    ; compression_ratio = 1.0
-    ; accepted = false
-    }
-  else (
-    let csr = nuc.scatter_l.(0) in
-    let mat = Array.make dense 0.0 in
-    for r = 0 to Int.min ng csr.n_rows - 1 do
-      let s0 = csr.indptr.(r) in
-      let s1 = csr.indptr.(r + 1) in
-      for k = s0 to s1 - 1 do
-        let c = csr.indices.(k) in
-        if c >= 0 && c < ng then mat.((r * ng) + c) <- csr.values.(k)
-      done
-    done;
-    let _, sigmas, _, _ = svd_thin mat ~m:ng ~n:ng in
-    let r = eps_rank sigmas rel_eps in
-    let lr = r * (ng + ng) in
-    let accepted =
-      Float.of_int lr /. Float.of_int (Int.max 1 dense) <= anti_bloat_ratio_cap
-    in
-    { zai
-    ; rel_eps
-    ; n_groups = ng
-    ; eps_rank = r
-    ; dense_params = dense
-    ; low_rank_params = lr
-    ; compression_ratio = Float.of_int dense /. Float.of_int (Int.max 1 lr)
-    ; accepted
-    })
+let reconstruct_bondarenko_4d ~sigma0_grid_b orig = function
+  | Dense_fallback { data; _ } -> Array.copy data
+  | Tt { cores; ranks; perm; dims; _ } ->
+    let dp = [| dims.(perm.(0)); dims.(perm.(1)); dims.(perm.(2)); dims.(perm.(3)) |] in
+    let rec_raw = reconstruct_tt_4d cores ranks perm dims dp in
+    let n_s0 = Int.max 1 (Array.length sigma0_grid_b) in
+    let pairs = Array.init n_s0 (fun i -> Units.to_float sigma0_grid_b.(i), i) in
+    Array.sort (fun (a, _) (c, _) -> Float.compare a c) pairs;
+    let s0_order = Array.map snd pairs in
+    project_monotone_sigma0 dims s0_order orig rec_raw
+;;
+
+let analyze_bondarenko_4d ~rel_eps (b : Types.bundle) (nuc : Types.nuclide_data) =
+  match compress_bondarenko_4d ~rel_eps b nuc with
+  | Tt { report; _ } | Dense_fallback { report; _ } -> report
 ;;
 
 let analyze_bundle ~tolerances (b : Types.bundle) =
   let bond = ref [] in
-  let scat = ref [] in
   for ti = 0 to Array.length tolerances - 1 do
     let rel_eps = tolerances.(ti) in
     for ni = 0 to Array.length b.nuclides - 1 do
       let nuc = b.nuclides.(ni) in
-      bond := analyze_bondarenko_4d ~rel_eps b nuc :: !bond;
-      scat := analyze_scatter_svd ~rel_eps b nuc :: !scat
+      bond := analyze_bondarenko_4d ~rel_eps b nuc :: !bond
     done
   done;
-  { library_id = b.meta.library_id
-  ; bondarenko = List.rev !bond
-  ; scatter = List.rev !scat
-  }
+  { library_id = b.meta.library_id; bondarenko = List.rev !bond }
 ;;
 
 let format_csv (rep : bundle_atg_report) =
@@ -696,20 +766,6 @@ let format_csv (rep : bundle_atg_report) =
            r.max_rel_err
            r.mono_violations))
     rep.bondarenko;
-  List.iter
-    (fun r ->
-      Buffer.add_string
-        buf
-        (Printf.sprintf
-           "scatter_p0_svd,%d,%.1e,[0 1],[%d],%d,%d,%.3f,%b,0.000e+00,0\n"
-           r.zai
-           r.rel_eps
-           r.eps_rank
-           r.dense_params
-           r.low_rank_params
-           r.compression_ratio
-           r.accepted))
-    rep.scatter;
   Buffer.contents buf
 ;;
 

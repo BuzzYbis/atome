@@ -422,15 +422,27 @@ fn solve_sn_mode(
         verbose: true,
     });
     let t0 = Instant::now();
-    let sol = solver
-        .solve_eigenvalue_with_guess(
+    let (sol, psi_atg) = solver
+        .solve_eigenvalue_compressed(
             mesh,
             xs,
             aniso,
             &opts.tol.eigen_tol(),
             effective_guess,
+            1.0e-5,
+            true,
         )
         .map_err(|e| format!("accuracy-pass SN: {e:?}"))?;
+    let m_atg = psi_atg.manifest();
+    tracing::info!(
+        accepted = m_atg.accepted,
+        ratio = m_atg.compression_ratio,
+        phi0_rel_err = m_atg.phi0_rel_l2_err,
+        delta_keff_pcm = m_atg.delta_keff_pcm,
+        proj_dense_gib = m_atg.proj_220k_96ang_33g_dense_gib,
+        proj_tt_gib = m_atg.proj_220k_96ang_33g_tt_gib,
+        "S_N angular flux ATG-TT compression summary"
+    );
     let secs = t0.elapsed().as_secs_f64();
     if !sol.converged {
         return Err(format!(

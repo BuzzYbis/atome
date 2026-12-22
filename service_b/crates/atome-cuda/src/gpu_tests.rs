@@ -2321,3 +2321,87 @@ fn gpu_batched_lanes_match_single_lane_device_solves() {
         1.0e3 * t_single
     );
 }
+
+#[test]
+fn gpu_atg_ozaki_tiled_matches_fp64_and_host_bitwise() {
+    use crate::{AtgGemmMode, GpuAtgInt8Engine, build_deterministic_gemm_inputs};
+    use atome_neutronics::atg::{
+        PackedOzakiMatrix, ozaki_gemm_packed_cpu_ref, rel_l2_err,
+    };
+
+    let Some(g) = gpu("gpu_atg_ozaki_tiled_matches_fp64_and_host_bitwise") else {
+        return;
+    };
+    let eng = GpuAtgInt8Engine::new(&g.rt, &g.lib);
+    for (batch, m, n, k) in [(2_usize, 33, 33, 33), (2, 64, 64, 64), (2, 37, 29, 51)] {
+        let (a_host, b_t_host) = build_deterministic_gemm_inputs(batch, m, n, k);
+        let (fp64_c, fp64_cert) = eng
+            .gemm_batched_f64(
+                batch,
+                m,
+                n,
+                k,
+                &a_host,
+                &b_t_host,
+                1.0e-15,
+                AtgGemmMode::NativeFp64,
+            )
+            .unwrap();
+        assert_eq!(fp64_cert.mode, AtgGemmMode::NativeFp64);
+
+        for (target_tol, expected_s, max_err) in [
+            (1.0e-8, 4_usize, 1.0e-7),
+            (1.0e-12, 6, 1.0e-11),
+            (1.0e-15, 8, 1.0e-14),
+        ] {
+            let (dev_c, cert) = eng
+                .gemm_batched_f64(
+                    batch,
+                    m,
+                    n,
+                    k,
+                    &a_host,
+                    &b_t_host,
+                    target_tol,
+                    AtgGemmMode::OzakiTiled,
+                )
+                .unwrap();
+            assert_eq!(cert.mode, AtgGemmMode::OzakiTiled);
+            assert_eq!(cert.n_slices, expected_s);
+            assert!(cert.wraparound_free);
+
+            let mut host_c = Vec::with_capacity(batch * m * n);
+            let mut host_max_acc = 0_i64;
+            for b in 0..batch {
+                let pa = PackedOzakiMatrix::from_row_major_f64(
+                    &a_host[b * m * k..(b + 1) * m * k],
+                    m,
+                    k,
+                    expected_s,
+                )
+                .unwrap();
+                let pb = PackedOzakiMatrix::from_row_major_f64(
+                    &b_t_host[b * n * k..(b + 1) * n * k],
+                    n,
+                    k,
+                    expected_s,
+                )
+                .unwrap();
+                let (hc, hacc) = ozaki_gemm_packed_cpu_ref(&pa, &pb, expected_s).unwrap();
+                host_c.extend_from_slice(&hc);
+                host_max_acc = host_max_acc.max(hacc);
+            }
+            assert_bits(
+                &format!("gpu_atg_tiled_{m}x{n}x{k}_s{expected_s}"),
+                &dev_c,
+                &host_c,
+            );
+            assert_eq!(cert.max_abs_i64_acc, host_max_acc);
+            let err = rel_l2_err(&fp64_c, &dev_c);
+            assert!(err < max_err, "{m}x{n}x{k} S={expected_s}: err={err:.3e}");
+            eprintln!(
+                "[gpu-test] atg_ozaki_tiled {m}x{n}x{k} S={expected_s}: BIT-EXACT vs host | err vs fp64 = {err:.3e}"
+            );
+        }
+    }
+}

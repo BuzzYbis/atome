@@ -23,6 +23,7 @@ use atome_data::{
 use atome_kernel::cast::usize_to_f64;
 use atome_kernel::hexgeom::prism_cell_index;
 use atome_mesh::{GeometryEngine, HexSubdivision, HexZMesh, SpxRegionIndices};
+use atome_neutronics::atg::compress_flux_trajectory_atg;
 #[cfg(feature = "cuda")]
 use atome_neutronics::solve_eigenvalue_cmfd_resident_batched_streaming_pipelined;
 use atome_neutronics::{
@@ -2309,6 +2310,7 @@ fn run_single_regime(
         neutronics_s,
         th_s,
         parity,
+        captured_powers,
     ) = {
         let mut solver = G4HeroBatchSolver {
             core: &core,
@@ -2326,11 +2328,12 @@ fn run_single_regime(
             neutronics_s: 0.0,
             th_s: 0.0,
             parity_abs_dk: None,
-            capture_nodal_powers: None,
+            capture_nodal_powers: Some(vec![Vec::new(); opts.replicas]),
         };
         let mut run = run_ensemble(&design.names, design.inputs, &mut solver)
             .map_err(|e| e.to_string())?;
         let failed = run.summarize_finite();
+        let captured_powers = solver.capture_nodal_powers.unwrap_or_default();
         (
             run,
             failed,
@@ -2341,6 +2344,7 @@ fn run_single_regime(
             solver.neutronics_s,
             solver.th_s,
             solver.parity_abs_dk,
+            captured_powers,
         )
     };
     let nominal_out = if regime == G4HeroRegime::RegimeA && backend.is_cuda() {
@@ -2350,6 +2354,42 @@ fn run_single_regime(
     };
     write_bepu_inputs_spec_csv(out_dir, &design.model, opts.replicas, opts.seed)?;
     write_steady_outputs(out_dir, opts.seed, &run, &nominal_out, &failed_list)?;
+    // Insight 5: Archive pooled ensemble nodal power tensor in binary .atgtt format.
+    if captured_powers.len() >= 2 && captured_powers.iter().any(|p| !p.is_empty()) {
+        let n_hex = core.map.assemblies.len();
+        let nz = core.mesh.nz();
+        let n_r = captured_powers.len();
+        if n_hex > 0 && nz > 0 {
+            let n_bins = 16_usize.min(n_hex);
+            let bin_sz = n_hex.div_ceil(n_bins);
+            let mut tensor = vec![0.0_f64; n_bins * nz * n_r];
+            for (s, p_vec) in captured_powers.iter().enumerate() {
+                for sa in 0..n_hex {
+                    let b = (sa / bin_sz).min(n_bins - 1);
+                    for iz in 0..nz {
+                        let src = sa * nz + iz;
+                        if src < p_vec.len() {
+                            tensor[(b * nz + iz) * n_r + s] += p_vec[src];
+                        }
+                    }
+                }
+            }
+            if let Ok(comp) = compress_flux_trajectory_atg(
+                &tensor,
+                &[n_bins, nz, n_r],
+                1.0e-4,
+                Some(23),
+            ) {
+                fs::write(out_dir.join("nodal_power.atgtt"), comp.to_bytes())
+                    .map_err(|e| format!("write nodal_power.atgtt: {e}"))?;
+                fs::write(
+                    out_dir.join("nodal_power_atg_manifest.csv"),
+                    comp.format_manifest_csv(),
+                )
+                .map_err(|e| format!("write nodal_power_atg_manifest.csv: {e}"))?;
+            }
+        }
+    }
     if let Some((kb, kr, dk)) = parity {
         write_parity_csv(out_dir, regime, kb, kr, dk)?;
     }

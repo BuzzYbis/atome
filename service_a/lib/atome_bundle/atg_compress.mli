@@ -1,12 +1,16 @@
 (* SPDX-License-Identifier: MIT *)
 
 (** Insight 4: Arithmetic Tensor Geometry (ATG) 4D Bondarenko self-shielding
-    [(rx, T, sigma0, g)] and [sigma_s0] low-rank compression analyzer with hard [0.85x]
-    anti-bloat gating and [sigma0] monotonicity verification. *)
+    [(rx, T, sigma0, g)] TT-SVD compression with exact L2-optimal Pool Adjacent Violators
+    (PAV) [sigma0] monotonicity projection and hard [0.85x] anti-bloat gating.
+
+    Note: [P0] scattering SVD ([scatter_p0_svd]) was retired after live 33G JEFF-3.3
+    benchmarks showed full-rank triangular matrices (0.50x bloat vs. sparse CSR); sparse
+    CSR remains the production scattering representation. *)
 
 (* - constants section - *)
 
-(** Hard anti-bloat ratio cap: reject TT/SVD whenever params > 0.85 * dense. *)
+(** Hard anti-bloat ratio cap: reject TT whenever params > 0.85 * dense. *)
 val anti_bloat_ratio_cap : float
 
 (* - types section - *)
@@ -25,21 +29,23 @@ type bondarenko_atg_report =
   ; mono_violations : int
   }
 
-type scatter_atg_report =
-  { zai : int
-  ; rel_eps : float
-  ; n_groups : int
-  ; eps_rank : int
-  ; dense_params : int
-  ; low_rank_params : int
-  ; compression_ratio : float
-  ; accepted : bool
-  }
+(** Compressed 4D Bondarenko table or lossless dense fallback (anti-bloat gated). *)
+type bondarenko_atg_compressed =
+  | Tt of
+      { cores : float array * float array * float array * float array
+      ; ranks : int array
+      ; perm : int array
+      ; dims : int array
+      ; report : bondarenko_atg_report
+      }
+  | Dense_fallback of
+      { data : float array
+      ; report : bondarenko_atg_report
+      }
 
 type bundle_atg_report =
   { library_id : string
   ; bondarenko : bondarenko_atg_report list
-  ; scatter : scatter_atg_report list
   }
 
 (* - functions section - *)
@@ -65,22 +71,45 @@ val total_crofton_price_4d : float array -> int array -> float -> float
 (** Applies a local [d x d] linear map along mode [axis] of a 4D tensor. *)
 val mode_mul_4d : float array -> int array -> axis:int -> float array -> float array
 
-(** Analyzes 4D Bondarenko [f_factors] [(rx, T, sigma0, g)] compression and [sigma0]
-    monotonicity preservation for one nuclide. *)
+(** Exact L2-optimal non-decreasing Pool Adjacent Violators (PAV) projection. *)
+val pav_increasing : float array -> float array
+
+(** Exact L2-optimal non-increasing Pool Adjacent Violators (PAV) projection. *)
+val pav_decreasing : float array -> float array
+
+(** Projects every monotone [(rx, T, g)] slice of [rec_f] along sorted [sigma0] onto the
+    monotone cone matching [orig], guaranteeing [mono_violations = 0]. *)
+val project_monotone_sigma0
+  :  int array
+  -> int array
+  -> float array
+  -> float array
+  -> float array
+
+(** Compresses 4D Bondarenko [f_factors] [(rx, T, sigma0, g)] with PAV monotonicity
+    projection and automatic [0.85x] anti-bloat fallback to dense storage. *)
+val compress_bondarenko_4d
+  :  rel_eps:float
+  -> Types.bundle
+  -> Types.nuclide_data
+  -> bondarenko_atg_compressed
+
+(** Reconstructs a [bondarenko_atg_compressed] table with PAV monotonicity applied. *)
+val reconstruct_bondarenko_4d
+  :  sigma0_grid_b:Atome_units.Units.barn Atome_units.Units.qty array
+  -> float array
+  -> bondarenko_atg_compressed
+  -> float array
+
+(** Analyzes 4D Bondarenko [f_factors] [(rx, T, sigma0, g)] compression after PAV [sigma0]
+    monotonicity projection for one nuclide. *)
 val analyze_bondarenko_4d
   :  rel_eps:float
   -> Types.bundle
   -> Types.nuclide_data
   -> bondarenko_atg_report
 
-(** Analyzes [P0] scattering matrix [scatter_l.(0)] low-rank structure. *)
-val analyze_scatter_svd
-  :  rel_eps:float
-  -> Types.bundle
-  -> Types.nuclide_data
-  -> scatter_atg_report
-
-(** Runs both Bondarenko and scattering ATG analyses across all nuclides and [tolerances]. *)
+(** Runs PAV-projected Bondarenko ATG analysis across all nuclides and [tolerances]. *)
 val analyze_bundle : tolerances:float array -> Types.bundle -> bundle_atg_report
 
 (** Formats a [bundle_atg_report] as CSV. *)

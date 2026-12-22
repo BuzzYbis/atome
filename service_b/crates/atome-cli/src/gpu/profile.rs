@@ -74,7 +74,7 @@ impl KernelSelection {
             pcie: true,
             spx33g: true,
             precond_ablation: false,
-            atg_int8: false,
+            atg_int8: true,
         }
     }
 

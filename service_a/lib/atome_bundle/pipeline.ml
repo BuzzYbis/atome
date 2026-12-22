@@ -613,6 +613,30 @@ let build_bundle ?(log = Atome_log.noop) ~(out_dir : string) (cfg : build_config
         (fun e -> Atome_error.App.Writer e)
         (Writer.write_bundle ~out_dir final_bundle)
     in
+    let atg_report =
+      Atg_compress.analyze_bundle ~tolerances:[| 1.0e-3; 1.0e-6 |] final_bundle
+    in
+    let atg_csv_path = Filename.concat out_dir "atg_bondarenko_audit.csv" in
+    Atg_compress.write_csv ~path:atg_csv_path atg_report;
+    let atg_accepted =
+      List.fold_left
+        (fun acc (r : Atg_compress.bondarenko_atg_report) ->
+          if r.accepted then acc + 1 else acc)
+        0
+        atg_report.bondarenko
+    in
+    let atg_violations =
+      List.fold_left
+        (fun acc (r : Atg_compress.bondarenko_atg_report) -> acc + r.mono_violations)
+        0
+        atg_report.bondarenko
+    in
+    [%log.t.info
+      write_log
+        "ATG Bondarenko PAV audit written"
+        ~accepted:(atg_accepted : int)
+        ~mono_violations:(atg_violations : int)
+        ~path:(atg_csv_path : string)];
     [%log.t.info
       write_log
         "bundle written"
