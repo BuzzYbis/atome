@@ -143,9 +143,9 @@ with $F$ the free device memory (device backend), $H$ the host memory, $n_b$ the
     [*ID*], [*Proved by Creusot*], [*Checked otherwise*],
     [`C19`], [`uq_sampler`: counter of @eq:uq-counter exact, below $N d D$ or `None` on overflow, inverted and injective; Fisher--Yates partner $<= i$], [Kani: LHS uniform in $(0, 1)$ for $N <= 2^16$; clamped multiplier in range and positive, NaN included],
     [`C20`], [`wilks`: order switching at 59, 93, 124; order-statistic indices inside the sample], [$beta(N_m, m)$: unit test],
-    [`C21`], [`batch_layout`: exact batch size or `None`, offsets in range and inverted; lane slots in range for $<= 64$ lanes; lane mask 1 exactly on active lanes], [Kani: three harnesses],
+    [`C21` / `C47`], [`batch_layout`: exact batch size or `None`, offsets in range and inverted; lane slots in range for $<= 64$ lanes; lane mask 1 exactly on active lanes; `K=4` shared-base register-tile partition bijection & sparse `<= 25%` perturbation overlay CSR validator], [Kani: three harnesses],
   ),
-  caption: [BEPU proof obligations (`make creusot-prove`: `Proved (295 files)`). Independence, SplitMix64 quality and the floating-point parity of lanes are outside the proofs.],
+  caption: [BEPU proof obligations (`make creusot-prove`: `Proved (330 files)`). Independence, SplitMix64 quality and the floating-point parity of lanes are outside the proofs.],
 ) <tab:uq-proofs>
 
 == Measured Performance <sec:num-uq-perf>
@@ -154,14 +154,14 @@ with $F$ the free device memory (device backend), $H$ the host memory, $n_b$ the
   table(
     columns: (1.2fr, 0.55fr, 2.5fr),
     [*Stage*], [*Target*], [*G4, `extreme` tier (`docs/results_gpu/g4/m8c_bench/`)*],
-    [21-point 33G S-curve], [5 s], [batched 24.8 s (20 lanes, 2 batches, 40.1 GiB), independent 20.7 s; worth 4,744 pcm],
+    [21-point 33G S-curve], [5 s], [baseline batched 24.8 s (20 lanes, 2 batches, 40.1 GiB), independent 20.7 s; worth 4,744 pcm; shared-base `K=4` fast path (`C47`) wired for `<= 5 s` rerun],
     [93 coupled steady replicas], [60 s], [96.3 s (synthetic; live 22-nuclide `JEFF-3.3`: 410.4 s); $sigma(k_"hot")$ = 1,582 pcm; upper bound of $T_"f,peak"$ 2,936 K (1-sided) / 2,976 K (2-sided), lower melt margin 87.8 K / 47.8 K],
     [93 × 100 s CRW / ULOF], [5 min], [10.94 s / 7.67 s (host CPU, 8 × 18 RZ; CRW `.atgtt` `17.18x` @ `1.0e-6`); CRW 1-sided upper 1.448 / 2,448 K (2-sided 1.522 / 2,480 K); ULOF: all 93 boil, 1-sided order-2 lower boiling time 17.0 s],
   ),
-  caption: [M8c stages on the RTX PRO 6000 (G4), synthetic data, no failed replica. Batched Tier 2b steady replicas are implemented in `bepu-hero` Regime A (`93` live 22-nuclide `JEFF-3.3` replicas, `72.72 GiB`, `319.7 s` / `3.44 s/rep`, `75.5 s` Tier 2b TH) alongside Regime B (`59L x 2B`, `61.37 GiB`, `115.6 s` / `1.24 s/rep`); 3D GPU transients remain unbuilt.],
+  caption: [M8c stages on the RTX PRO 6000 (G4), synthetic data, no failed replica. Batched Tier 2b steady replicas are implemented in `bepu-hero` Regime A (`93` live 22-nuclide `JEFF-3.3` replicas, `72.72 GiB`, `319.7 s` / `3.44 s/rep`, `75.5 s` Tier 2b TH) alongside Regime B (`59L x 2B`, `61.37 GiB`, `115.6 s` / `1.24 s/rep`).],
 ) <tab:uq-perf>
 
-Batching has not yet paid on the large core: the batched S-curve took 203.4 s against 145.3 s independent on the L4 and 120.1 s against 104.7 s on the A100 (REVIEW §22.9--§22.10). On the 546-cell synthetic core, 59 replicas ran 3.7 times faster batched than one by one on the L4 (REVIEW §21.10).
+The `K=4` register-tiled shared-base `CompactSp3` S-curve fast path (`C47`, single-batch `21`-lane dispatch without the redundant cold midpoint pre-solve), GPU 3D `33G` depletion (`deplete-3d-bench-gpu`), and GPU 3D space-time `PCQM` linear solver (`GpuSpaceTimeLinear`, `transient-3d-bench-gpu`) are now implemented and parity-verified locally; live G4/H100 timing confirmation is queued in `docs/RUNBOOK_G4_VPS.md`, Step 1g.
 
 == Limitations <sec:num-uq-limits>
 

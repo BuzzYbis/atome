@@ -1,0 +1,17 @@
+parameter,category,zai,mt,n_groups,distribution,sampling_scheme,rel_std_min,rel_std_max,correlation_source,replicas,seed
+u238_capture,nuclear_data,922380,102,1,normal_independent,srs,3.000000e-2,3.000000e-2,synthetic_sfr,59,1592592402
+u238_fission,nuclear_data,922380,18,1,normal_independent,srs,5.000000e-2,5.000000e-2,synthetic_sfr,59,1592592402
+pu239_fission,nuclear_data,942390,18,1,normal_independent,srs,2.000000e-2,2.000000e-2,synthetic_sfr,59,1592592402
+pu239_capture,nuclear_data,942390,102,1,normal_independent,srs,8.000000e-2,8.000000e-2,synthetic_sfr,59,1592592402
+pu239_nubar,nuclear_data,942390,452,1,normal_independent,srs,5.000000e-3,5.000000e-3,synthetic_sfr,59,1592592402
+pu240_capture,nuclear_data,942400,102,1,normal_independent,srs,1.000000e-1,1.000000e-1,synthetic_sfr,59,1592592402
+pu240_fission,nuclear_data,942400,18,1,normal_independent,srs,5.000000e-2,5.000000e-2,synthetic_sfr,59,1592592402
+pu241_fission,nuclear_data,942410,18,1,normal_independent,srs,3.000000e-2,3.000000e-2,synthetic_sfr,59,1592592402
+na23_elastic,nuclear_data,110230,2,1,normal_independent,srs,4.000000e-2,4.000000e-2,synthetic_sfr,59,1592592402
+na23_capture,nuclear_data,110230,102,1,normal_independent,srs,1.000000e-1,1.000000e-1,synthetic_sfr,59,1592592402
+fe56_elastic,nuclear_data,260560,2,1,normal_independent,srs,4.000000e-2,4.000000e-2,synthetic_sfr,59,1592592402
+fe56_capture,nuclear_data,260560,102,1,normal_independent,srs,8.000000e-2,8.000000e-2,synthetic_sfr,59,1592592402
+fuel_conductivity,thermal_hydraulics,0,0,1,normal_independent,srs,5.000000e-2,5.000000e-2,sfr_bepu_literature,59,1592592402
+gap_conductance,thermal_hydraulics,0,0,1,normal_independent,srs,1.500000e-1,1.500000e-1,sfr_bepu_literature,59,1592592402
+wall_heat_transfer,thermal_hydraulics,0,0,1,normal_independent,srs,1.000000e-1,1.000000e-1,sfr_bepu_literature,59,1592592402
+bundle_friction,thermal_hydraulics,0,0,1,normal_independent,srs,1.000000e-1,1.000000e-1,sfr_bepu_literature,59,1592592402

@@ -25,5 +25,5 @@ Items that cannot be closed locally until external simulations, hardware runs, o
 - [ ] Propagate 7-assembly conformal Voronoi cutouts through the 93-replica BEPU ensemble (prioritizing worst-draw replica `#87`, `−25.7 K` homogenized single-channel solidus margin) to quantify whether pin-resolved local peaking recovers positive margin across all 93 draws.
 
 ## 5. Minor Companion-Monograph Sync (Non-Blocking)
-- [ ] Update `docs/main_benchmarks.typ` §6.1 final `ncu` bullet (`"1,591.6 GB/s (99.7% of pin peak)"` → sweep-level effective algorithmic bandwidth phrasing matching Paper 1 Table 6).
-- [ ] Tighten Chapter 7 validity box spacing in `docs/main_numerics.typ` so the final bullet does not orphan onto page 47.
+- [x] Update `docs/main_benchmarks.typ` §6.1 final `ncu` bullet (`"1,591.6 GB/s (99.7% of pin peak)"` → sweep-level effective algorithmic bandwidth phrasing matching Paper 1 Table 6).
+- [x] Tighten Chapter 7 validity box spacing in `docs/main_numerics.typ` so the final bullet does not orphan onto page 47.

@@ -13,14 +13,14 @@
 
 ---
 
-## M10 — Full-Inventory Verification & Depletion Chain Expansion (In Current Repo)
+## M10 — Full-Inventory Verification & Depletion Chain Scope (In Current Repo)
 
-- **Objectives:** Build and lock the full 23-nuclide `JEFF-3.3` + OpenMC `SPH` bundle (`Schema 2.0.0`) and extend ingestion to full `150–300` burnup nuclide chains.
+- **Objectives:** Build and lock the full 22-nuclide `JEFF-3.3` + OpenMC `SPH` bundle (`Schema 2.0.0`); **150–300 real-ENDF NJOY2016 burnup bundle generation and `--schema-v21` are deferred to post-split `atome-project/ndgen` (`M15`/`M25`)**.
 - **Technical Scope:**
-  1. Verify end-to-end build & `inspect-bundle` of the **23-nuclide** `JEFF-3.3-ECCO33-SPX-V20-COV` library (`8` actinides, `¹⁶O`, `²³Na`, `10` `316Ti` steel isotopes, `¹⁰B`/`¹¹B`/`C`, `"inelastic"`, and color-set Selengut `SPH` factors).
-  2. Expand `ENDF-6` decay (`MF=8/MT=457`), fission-product yield (`MF=8/MT=454,459`), and activation (`MF=9/MT=10`) ingestion to `150–300` actinides, fission products, and burnable absorbers with `JEFF-3.3` + `ENDF/B-VIII.1` checksummed manifest builds.
-  3. Add `--schema-v21` covariance metadata tagging (`inelastic` `MT=4` vs `elastic` `MT=2` transfer ratios) consumed cleanly by `core::atome-uq`.
-- **Exit Gates:** 23-nuclide + `SPH` bundle passes all `validate.ml` & `cross_language` HDF5 tests; full 200+ nuclide depletion bundle builds deterministically from raw ENDF-6 tapes with identical SHA-256 provenance across macOS and Linux.
+  1. Verify end-to-end build & `inspect-bundle` of the **22-nuclide** `JEFF-3.3-ECCO33-SPX-V20-COV` library (`8` actinides, `¹⁶O`, `²³Na`, `10` `316Ti` steel isotopes, `¹⁰B`/`¹¹B`/`C`, `"inelastic"`, and color-set Selengut `SPH` factors). *(Done in current repo.)*
+  2. *(Deferred to post-split `M15`/`M25`)* Expand `ENDF-6` decay (`MF=8/MT=457`), fission-product yield (`MF=8/MT=454,459`), and activation (`MF=9/MT=10`) ingestion to `150–300` actinides, fission products, and burnable absorbers with `JEFF-3.3` + `ENDF/B-VIII.1` checksummed manifest builds.
+  3. *(Deferred to post-split `M15`/`M25`)* Add `--schema-v21` covariance metadata tagging (`inelastic` `MT=4` vs `elastic` `MT=2` transfer ratios) consumed cleanly by `core::atome-uq`.
+- **Exit Gates:** 22-nuclide + `SPH` bundle passes all `validate.ml` & `cross_language` HDF5 tests *(M10 closed)*; full 200+ nuclide depletion bundle and `--schema-v21` move to `atome-project/ndgen` (`M15`/`M25`).
 
 ---
 

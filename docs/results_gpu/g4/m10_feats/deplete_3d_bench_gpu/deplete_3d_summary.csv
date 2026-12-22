@@ -1,0 +1,2 @@
+library_id,preset,solver,n_groups,n_cells,n_zones,n_nuclides,n_steps,n_flux_solves,total_efpd,k_boc,k_eoc,drho_swing_pcm,burnup_eoc_gwd_thm,br_eoc,fissile_pu_boc_kg,fissile_pu_eoc_kg,t_fuel_max_eoc_k,t_clad_max_eoc_k,t_na_out_max_eoc_k,max_atom_bal_err,wall_time_s,xs_time_s,neut_time_s,th_time_s,cram_time_s,gate_le_300s
+JEFF-3.3-ECCO1968-SPX-V15+LOCAL33-PCHIP+CM-superphenix_919+COV,cmp,fvm,33,16542,583,200,20,41,300.000,1.03329376,1.02555145,-730.616,11.894859,1.027818,4368.998,4394.990,2579.32,867.81,863.40,6.085e-16,17.764,6.958,8.441,0.887,0.291,true

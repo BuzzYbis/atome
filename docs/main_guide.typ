@@ -758,7 +758,8 @@ make viz-demo PRECISION=fast OUT_DIR=export/sim_out  # the Section 2 diagrams at
 
 - `PRECISION=fast|standard|fine|ultra|extreme` sets the meshes, step counts and tolerances of the CPU targets (default `standard`); `GPU_PRECISION` does the same for the CUDA targets (default `ultra`), and `FAST=1` is shorthand for `fast`. The report suites record the preset in `precision_config.csv`. The CPU figures of `docs/results/` were made at `extreme`, which is why several diagram descriptions quote finer meshes than the `standard` defaults.
 - `OUT_DIR=<dir>`; `BUNDLE=<dir>`, an external `NuclearDataBundle` such as the `JEFF-3.3` one below, in place of the builtin synthetic data; `SKIP_VTK=1` to skip the ParaView files; and mesh overrides (`SUBDIVISION=hex1|tri1|tri2`, `NZ`, `RZ_NR`, `RZ_NZ`, `PIN_SHELLS=NF,NC`, `NHOT`, `CRAM_ZONES`, …).
-- `M8C_STAGES=scurve,steady,transient` and `M8C_LANES=1..64` (default `32`) select the `M8c` stages and batched lanes. `atome-cli m8c-bench <out_dir>` also takes `--points`, `--replicas` (default 59), `--seed`, `--covariance <csv>`, `--bundle <dir>` and `--backend cpu|gpu`.
+- `M8C_STAGES=scurve,steady,transient` and `M8C_LANES=1..64` (default `32`) select the `M8c` stages and batched lanes. `atome-cli m8c-bench <out_dir>` also takes `--points`, `--replicas` (default 93 for simultaneous two-sided 95/95 Wilks), `--seed`, `--covariance <csv>`, `--bundle <dir>` and `--backend cpu|gpu`.
+- New M10 GPU and SQA targets: `make deplete-3d-bench-gpu`, `make transient-3d-bench-gpu`, and `make m10-scorecard` (runs `scripts/check_m10_scorecard.sh`).
 - On macOS the long targets keep the machine awake with `caffeinate -is`.
 
 == Regenerating the Report Figures and PDFs
@@ -770,7 +771,7 @@ make viz-demo PRECISION=fast OUT_DIR=export/sim_out  # the Section 2 diagrams at
     table.header([*Command*], [*What it writes*]),
     [`make report-assets PRECISION=extreme`], [The `M0`--`M7b` CPU figures and tables of `docs/results/` with their `precision_config.csv` (default tier `standard`; the committed set is `extreme`).],
     [`make m8a-bench PRECISION=extreme OUT_DIR=docs/results_gpu`], [The CPU `M8a` figures of Section 9 in `docs/results_gpu/m8a_bench/`.],
-    [`make report-assets-gpu GPU_SLOT=<slot> GPU_PRECISION=<tier>`], [The CUDA `M0`--`M8c` suite in `docs/results_gpu/<slot>/` (`GPU_SLOT` defaults to `g4`): `m0_m8_suite.csv`, `precision_config.csv`, `run_meta.csv`, `m8b_summary.csv`, `m8b_oracle_parity.csv`, the `M8b` charts and `m8c_bench/`. `GPU_PHASE=m0-m6|m7-m8a|m8b|m8c` runs one phase; `M8C_REPORT_STAGES=scurve,steady,transient|none` and `M8C_REPORT_REPLICAS=<N>` trim the `M8c` stage (default: every stage, 59 replicas).],
+    [`make report-assets-gpu GPU_SLOT=<slot> GPU_PRECISION=<tier>`], [The CUDA `M0`--`M8c` suite in `docs/results_gpu/<slot>/` (`GPU_SLOT` defaults to `g4`): `m0_m8_suite.csv`, `precision_config.csv`, `run_meta.csv`, `m8b_summary.csv`, `m8b_oracle_parity.csv`, the `M8b` charts and `m8c_bench/`. `GPU_PHASE=m0-m6|m7-m8a|m8b|m8c` runs one phase; `M8C_REPORT_STAGES=scurve,steady,transient|none` and `M8C_REPORT_REPLICAS=<N>` trim the `M8c` stage (default: every stage, 93 replicas).],
     [`make pack-gpu-results GPU_SLOT=<slot>`], [`export/atome_gpu_<slot>.tar.gz`, unpacked with `tar -xzf atome_gpu_<slot>.tar.gz -C docs/results_gpu`.],
     [`make docs`], [The five PDFs in `export/`, after the `docs-lint` check.],
     [`make docs-bench`], [`export/main_results.pdf` and `export/main_benchmarks.pdf`.],

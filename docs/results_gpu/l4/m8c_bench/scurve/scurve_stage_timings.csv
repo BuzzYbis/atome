@@ -1,0 +1,6 @@
+phase,lanes,wall_s,tables_s,backend_setup_s,init_s,coarse_s,fine_s
+base_asm,1,0.2352,0,0,0,0,0
+b1_4anchor,4,9.1095,0.3676,0.6231,0.6511,1.9335,5.4644
+interp,17,0.1896,0,0,0,0,0
+b2_warm,17,31.2173,0.6820,1.6527,0.6625,6.3483,21.5871
+peaking,21,0.2397,0,0,0,0,0

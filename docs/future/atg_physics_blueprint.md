@@ -161,17 +161,18 @@ Real `6G` `SP3` operator ($k_{\text{ref}} = 1.08780020$).
 ## 6. Formal Verification Reflection — Rust (`atome-kernel` / Creusot / Kani) & Rocq (`Flocq` / `VCFloat2` / `LAProof`)
 
 > **Date Logged:** `2026-12-22`  
-> **Production Status:** All five ATG insights—including Option 1B shared-memory tiled `INT8` Tensor-Core GEMM (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` + bit-exact `__dp4a` fallback), `SnPrismSolver::solve_eigenvalue_compressed`, honest-LOO `atg_screen` with Stage-3b closure, PAV-monotone 4D Bondarenko (`mono_violations = 0`, retired `scatter_p0_svd`), and binary `.atgtt` trajectory archives (`ATOMEATG` v1)—are now integrated in production across `atome-neutronics`, `atome-cuda`, `atome-cli`, and `service_a`. `service_b/crates/atome-kernel/` (`295` Creusot proofs, `35` Kani harnesses) remains deliberately frozen until the dedicated proof pass below.
+> **Production Status:** All five ATG insights—including Option 1B shared-memory tiled `INT8` Tensor-Core GEMM (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` + bit-exact `__dp4a` fallback), `SnPrismSolver::solve_eigenvalue_compressed`, honest-LOO `atg_screen` with Stage-3b closure, PAV-monotone 4D Bondarenko (`mono_violations = 0`, retired `scatter_p0_svd`), and binary `.atgtt` trajectory archives (`ATOMEATG` v1)—are integrated in production across `atome-neutronics`, `atome-cuda`, `atome-cli`, and `service_a`. Rust verification obligations **`C42`–`C46`** (plus `C47` shared-base `K=4` overlay) are now **DISCHARGED** inside `service_b/crates/atome-kernel/` (**`Proved (330 files)`**, **`39` Kani harnesses**: `37` `atome-kernel` + `2` `atome-data`). The four Rocq Layer 1 theorems in §6.2 remain planned.
 
-### 6.1 Rust Layer — Planned `atome-kernel` Creusot (`C42`–`C46`) & Kani Obligations
+### 6.1 Rust Layer — Discharged `atome-kernel` Creusot (`C42`–`C47`) & Kani Obligations
 
-| ID | Candidate Module | Proof Obligation (Creusot / Why3 + Kani `f64`) |
+| ID | Module | Proof Obligation (Creusot / Why3 + Kani `f64`) — **DISCHARGED** |
 | :--- | :--- | :--- |
-| **C42** | `atg_layout` | Overflow-checked `N`-D tensor shape products, mode permutation bijection (`perm` over `0..d`), exact TT-core stride/offset bounds, and the hard `<= 0.85x` anti-bloat gate predicate (`ANTI_BLOAT_RATIO_CAP`). |
-| **C43** | `atg_dyadic` | Two-Error `(b, q, S)` budget arithmetic (`b = 7S - 1`, `q >= b + 2`, `1 <= S <= 8`), separate per-slice `i32` dot bound `k * 127^2 <= i32::MAX` and cross-slice `i64` non-overflow (`S * k * 127^2 < i64::MAX / 2`), and packed `s8x4` word count `ceil(k / 4)`; Kani symbolic `f64` harnesses for `quantize_dyadic` and `AtgDyadicCertifier::plan`. |
-| **C44** | `atg_pav` | Pool Adjacent Violators (`PAV`) stack bounds, block-count conservation (`sum cnts == n`), and ghost `Real` monotonicity plus `[min_orig, max_orig]` clamp preservation (`mono_violations == 0`). |
+| **C42** | `atg_layout` | Overflow-checked `N`-D tensor shape products, mode permutation bijection (`perm` over `0..d`), exact TT-core stride/offset bounds, and exact rational `17/20 = 0.85x` anti-bloat gate predicate (`passes_anti_bloat_ratio`). |
+| **C43** | `atg_dyadic` | Two-Error `(b, q, S)` budget arithmetic (`b_eff = 7S - 1`, `q >= b_eff + 2`, `1 <= S <= 8`), separate per-slice `i32` dot bound `k * 127^2 <= i32::MAX` (`k <= 133,144`) and cross-slice `i64` non-overflow (`S * k * 127^2 < i64::MAX / 2`), and packed `s8x4` word count `ceil(k / 4)`; 2 Kani symbolic `f64` harnesses (`ozaki_plan_slices_f64`, `quantize_dyadic_scalar_f64`). |
+| **C44** | `atg_pav` | Pool Adjacent Violators (`PAV`) stack bounds, block-count conservation (`sum cnts == n`), and ghost `Real` monotonicity plus `[min_orig, max_orig]` clamp preservation (`mono_violations == 0`); 2 Kani scalar `f64` harnesses (`pav_clamp_monotone_f64`, `pav_merge_step_f64`). |
 | **C45** | `atg_codec` | Deterministic `.atgtt` (`ATOMEATG` v1) header, magic, version, length, and slice-bounds parser panic-freedom (matching `C38` HDF5 FFI boundary discipline). |
-| **C46** | `atg_screen` | Unconditional Wilks order-statistic containment (`m1`, `m2`) and disjoint `exact_pilot` / `exact_verified` / `screened_interior` partition invariants; conditional `wilks_bound_exact` certificate soundness. |
+| **C46** | `atg_screen` | Unconditional Wilks order-statistic containment (`m1`, `m2`), disjoint `exact_pilot` / `exact_verified` / `screened_interior` partition invariants, and conditional `wilks_bound_exact` certificate soundness. |
+| **C47** | `batch_layout` | Shared-base `K=4` register-tile partition bijection (`shared_base_tile_count`, `shared_base_tile_bounds`) and sparse `<= 25%` perturbation overlay CSR validator (`validate_shared_base_pert_map`). |
 
 ### 6.2 Rocq Layer 1 — `Flocq` / `VCFloat2` / `LAProof` Theorems to Prove
 

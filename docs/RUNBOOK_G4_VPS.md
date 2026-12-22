@@ -323,6 +323,34 @@ scripts/colab "$SLOT" --precision extreme --mode gpu --replicas 93 --skip-pull -
 cp "export/atome_colab_${SLOT}.tar.gz" "$DRIVE_OUT/atome_${SLOT}_full_${TS}.tar.gz"
 ```
 
+### Step 1g — M10 Pinnacle GPU Feature Verification (`m8c_scurve <= 5 s`, `deplete-3d-bench-gpu`, `transient-3d-bench-gpu`)
+
+Verifies the three newly wired M10 GPU feats (shared-base `K=4` register-tiled `CompactSp3` S-curve fast path proved by `C47`, GPU 3D `33G` depletion, and `GpuSpaceTimeLinear` 3D `33G` `PCQM` transient) on **G4 Blackwell (`sm_120`)** or **H100 Hopper (`sm_90`)**:
+
+```bash
+# Assumes repo pulled, scripts/blackwell_bootstrap.sh run, SLOT auto-detected (g4|h100),
+# BUNDLE staged on local NVMe, and DRIVE_OUT="/content/drive/MyDrive/atome/tmp/${SLOT}".
+TS="$(date +%Y%m%d_%H%M)"
+mkdir -p "$DRIVE_OUT" "export/${SLOT}_m10_feats"
+
+# 1. Live GPU tests (incl. gpu_shared_base_batched_matches_single_lane & gpu_space_time_linear_matches_cpu)
+scripts/gpu_bench "$SLOT" --mode tests && \
+
+# 2. Shared-base K=4 21-point 33G S-curve (target: <= 5 s)
+make bepu-bench-gpu GPU_PRECISION=extreme BEPU_STAGES=scurve \
+  BUNDLE="$BUNDLE" OUT_DIR="export/${SLOT}_m10_feats/scurve" && \
+
+# 3. 3D 33G coupled CRAM-16 depletion on GPU (target: <= 120 s)
+make deplete-3d-bench-gpu BUNDLE="$BUNDLE" OUT_DIR="export/${SLOT}_m10_feats" && \
+
+# 4. 3D 33G coupled PCQM transient on GPU (target: < RT)
+make transient-3d-bench-gpu BUNDLE="$BUNDLE" OUT_DIR="export/${SLOT}_m10_feats" && \
+
+# 5. Archive tarball to Drive
+COPYFILE_DISABLE=1 tar -czf "$DRIVE_OUT/atome_${SLOT}_m10_feats_${TS}.tar.gz" \
+  "export/gpu_bench/${SLOT}/tests" "export/${SLOT}_m10_feats"
+```
+
 ### Step 2 — Optional full G4 suite (benchmark Wave 3–4 optimizations end-to-end)
 
 ```bash

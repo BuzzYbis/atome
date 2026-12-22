@@ -1,0 +1,265 @@
+   Compiling atome-cuda v0.1.0 (/content/atome/service_b/crates/atome-cuda)
+    Finished `release` profile [optimized] target(s) in 7.37s
+     Running unittests src/lib.rs (/root/.cache/atome/cargo_target/release/build/atome-cuda/f2eddebd20f1149f/out/atome_cuda-f2eddebd20f1149f)
+
+running 46 tests
+test cram_gpu::tests::unpack_cram_chunk_rejects_nan_singular_pivot ... ok
+test cram_gpu::tests::validate_cram_csr_rejects_bad_indices_and_zero_m_sub ... ok
+test gpu_bench::tests::peak_bw_lookup_covers_colab_gpus ... ok
+test gpu_bench::tests::timing_stats_and_csv_roundtrip_and_compare ... ok
+test gpu_tests::gpu_atg_ozaki_tiled_matches_fp64_and_host_bitwise ... [gpu-test] atg_ozaki_tiled 33x33x33 S=4: BIT-EXACT vs host | err vs fp64 = 3.058e-9
+[gpu-test] atg_ozaki_tiled 33x33x33 S=6: BIT-EXACT vs host | err vs fp64 = 1.301e-13
+[gpu-test] atg_ozaki_tiled 33x33x33 S=8: BIT-EXACT vs host | err vs fp64 = 2.349e-16
+[gpu-test] atg_ozaki_tiled 64x64x64 S=4: BIT-EXACT vs host | err vs fp64 = 3.141e-9
+[gpu-test] atg_ozaki_tiled 64x64x64 S=6: BIT-EXACT vs host | err vs fp64 = 1.295e-13
+[gpu-test] atg_ozaki_tiled 64x64x64 S=8: BIT-EXACT vs host | err vs fp64 = 3.009e-16
+[gpu-test] atg_ozaki_tiled 37x29x51 S=4: BIT-EXACT vs host | err vs fp64 = 3.155e-9
+[gpu-test] atg_ozaki_tiled 37x29x51 S=6: BIT-EXACT vs host | err vs fp64 = 1.391e-13
+[gpu-test] atg_ozaki_tiled 37x29x51 S=8: BIT-EXACT vs host | err vs fp64 = 2.846e-16
+ok
+test gpu_tests::gpu_batched_lanes_match_single_lane_device_solves ... [gpu-test] batched lane 0 (cold): k 1.124215813849 cycles 26 vs 26 | vs single device |dk| 0.00e0 flux 0.00e0 bit-identical true | vs CPU batched |dk| 2.22e-16
+[gpu-test] batched lane 1 (warm): k 1.119758542314 cycles 20 vs 20 | vs single device |dk| 0.00e0 flux 0.00e0 bit-identical true | vs CPU batched |dk| 8.88e-16
+[gpu-test] batched lane 2 (cold): k 1.115301308557 cycles 26 vs 26 | vs single device |dk| 0.00e0 flux 0.00e0 bit-identical true | vs CPU batched |dk| 1.55e-15
+[gpu-test] batched lane 3 (warm): k 1.110844113101 cycles 23 vs 23 | vs single device |dk| 0.00e0 flux 0.00e0 bit-identical true | vs CPU batched |dk| 2.22e-15
+[gpu-test] batched lane 4 (cold): k 1.106386956465 cycles 26 vs 26 | vs single device |dk| 0.00e0 flux 0.00e0 bit-identical true | vs CPU batched |dk| 6.66e-16
+[gpu-test] batched lane 5 (warm): k 1.101929839209 cycles 23 vs 23 | vs single device |dk| 0.00e0 flux 0.00e0 bit-identical true | vs CPU batched |dk| 1.55e-15
+[gpu-test] batched 6 lanes in 118.2 ms vs 246.6 ms one by one
+ok
+test gpu_tests::gpu_checked_launch_refuses_misuse ... ok
+test gpu_tests::gpu_coarse_eigensolve_matches_host_mirror_bitwise ... [gpu-test] coarse solve synthetic n=1 tol=1e-3: Solved { k: 0.6486984185652359, outers: 2, inner_iters: 1 }
+[gpu-test] coarse solve synthetic n=1 tol=1e-9: Solved { k: 0.648698418565236, outers: 2, inner_iters: 1 }
+[gpu-test] coarse solve synthetic n=300 tol=1e-3: Solved { k: 1.3653715252141752, outers: 6, inner_iters: 79 }
+[gpu-test] coarse solve synthetic n=300 tol=1e-9: Solved { k: 1.3653704069414876, outers: 15, inner_iters: 227 }
+[gpu-test] coarse solve synthetic n=4097 tol=1e-3: Solved { k: 1.391500243232832, outers: 8, inner_iters: 185 }
+[gpu-test] coarse solve synthetic n=4097 tol=1e-9: Solved { k: 1.3919262729356252, outers: 57, inner_iters: 958 }
+[gpu-test] coarse solve synthetic n=140000 tol=1e-3: Solved { k: 1.429625349090094, outers: 8, inner_iters: 272 }
+[gpu-test] coarse solve synthetic n=140000 tol=1e-9: Solved { k: 1.4323164911010733, outers: 95, inner_iters: 1753 }
+[gpu-test] coarse solve sector=false rings=2 Tri(1) nz=4 ng=2 up=false: 12 captured node systems bit-identical
+[gpu-test] coarse solve sector=true rings=2 Tri(2) nz=4 ng=3 up=false: 12 captured node systems bit-identical
+[gpu-test] coarse solve sector=false rings=3 Tri(1) nz=6 ng=5 up=false: 12 captured node systems bit-identical
+[gpu-test] coarse solve sector=false rings=3 Tri(1) nz=6 ng=4 up=true: 12 captured node systems bit-identical
+[gpu-test] coarse solve sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell: 10 captured node systems bit-identical
+ok
+test gpu_tests::gpu_coarse_primitives_match_host_mirror_bitwise ... [gpu-test] coarse primitives n=1: 18 ops bit-identical
+[gpu-test] coarse primitives n=7: 18 ops bit-identical
+[gpu-test] coarse primitives n=255: 18 ops bit-identical
+[gpu-test] coarse primitives n=256: 18 ops bit-identical
+[gpu-test] coarse primitives n=257: 18 ops bit-identical
+[gpu-test] coarse primitives n=4097: 18 ops bit-identical
+[gpu-test] coarse primitives n=140000: 18 ops bit-identical
+ok
+test gpu_tests::gpu_coarse_solver_rejects_bad_inputs ... ok
+test gpu_tests::gpu_nem_coarse_offload_matches_host_mirror_bitwise ... [gpu-test] nem offload sector=false rings=2 Tri(1) nz=6 ng=2 up=false: k 0.806701242721 |dk| vs cpu 2.59e-13 flux 3.56e-12 outers 39 | device solves 17 solved 17 failed 0 bicgstab 322
+[gpu-test] nem offload sector=false rings=3 Tri(2) nz=8 ng=2 up=false: k 1.010995229542 |dk| vs cpu 1.67e-14 flux 1.84e-12 outers 30 | device solves 16 solved 16 failed 0 bicgstab 676
+[gpu-test] nem offload sector=false rings=4 Tri(1) nz=10 ng=3 up=false: k 1.084199371768 |dk| vs cpu 3.11e-15 flux 4.76e-12 outers 35 | device solves 15 solved 15 failed 0 bicgstab 357
+ok
+test gpu_tests::gpu_resident_lockstep_matches_cpu_backend ... [gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false adjoint=false device_coarse=false: k=0.803716336416 LockstepStats { restrict: 19, prolong: 19, sweeps: 19, deltas: 19, residual: 1, coarse: 0, worst_sweep: 7.539143645802597e-6 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false adjoint=true device_coarse=false: k=0.803716336414 LockstepStats { restrict: 19, prolong: 19, sweeps: 19, deltas: 19, residual: 1, coarse: 0, worst_sweep: 5.443758133969759e-6 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false adjoint=false device_coarse=true: k=0.803716336415 LockstepStats { restrict: 18, prolong: 18, sweeps: 18, deltas: 18, residual: 1, coarse: 18, worst_sweep: 5.904447117791875e-6 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false adjoint=true device_coarse=true: k=0.803716336414 LockstepStats { restrict: 19, prolong: 19, sweeps: 19, deltas: 19, residual: 1, coarse: 19, worst_sweep: 4.673251642944853e-6 }
+[gpu-test] lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false adjoint=false device_coarse=false: k=0.799443374245 LockstepStats { restrict: 32, prolong: 32, sweeps: 32, deltas: 32, residual: 1, coarse: 0, worst_sweep: 1.6502589109229676e-5 }
+[gpu-test] lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false adjoint=true device_coarse=false: k=0.799443374249 LockstepStats { restrict: 28, prolong: 28, sweeps: 28, deltas: 28, residual: 1, coarse: 0, worst_sweep: 1.7210617693346863e-5 }
+[gpu-test] lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false adjoint=false device_coarse=true: k=0.799443374245 LockstepStats { restrict: 32, prolong: 32, sweeps: 32, deltas: 32, residual: 1, coarse: 32, worst_sweep: 2.618299817351449e-5 }
+[gpu-test] lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false adjoint=true device_coarse=true: k=0.799443374249 LockstepStats { restrict: 28, prolong: 28, sweeps: 28, deltas: 28, residual: 1, coarse: 28, worst_sweep: 2.2266559199722582e-5 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false adjoint=false device_coarse=false: k=0.980867741841 LockstepStats { restrict: 20, prolong: 20, sweeps: 20, deltas: 20, residual: 1, coarse: 0, worst_sweep: 4.735600582338599e-6 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false adjoint=true device_coarse=false: k=0.980867741845 LockstepStats { restrict: 25, prolong: 25, sweeps: 25, deltas: 25, residual: 1, coarse: 0, worst_sweep: 6.011053161086983e-6 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false adjoint=false device_coarse=true: k=0.980867741841 LockstepStats { restrict: 20, prolong: 20, sweeps: 20, deltas: 20, residual: 1, coarse: 20, worst_sweep: 5.713063286998502e-6 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false adjoint=true device_coarse=true: k=0.980867741845 LockstepStats { restrict: 25, prolong: 25, sweeps: 25, deltas: 25, residual: 1, coarse: 25, worst_sweep: 6.954611703436817e-6 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true adjoint=false device_coarse=false: k=0.985535428702 LockstepStats { restrict: 20, prolong: 20, sweeps: 20, deltas: 20, residual: 1, coarse: 0, worst_sweep: 7.672421100780358e-6 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true adjoint=true device_coarse=false: k=0.985535428703 LockstepStats { restrict: 21, prolong: 21, sweeps: 21, deltas: 21, residual: 1, coarse: 0, worst_sweep: 7.872962773552494e-6 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true adjoint=false device_coarse=true: k=0.985535428702 LockstepStats { restrict: 20, prolong: 20, sweeps: 20, deltas: 20, residual: 1, coarse: 20, worst_sweep: 2.107276955788911e-5 }
+[gpu-test] lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true adjoint=true device_coarse=true: k=0.985535428703 LockstepStats { restrict: 21, prolong: 21, sweeps: 21, deltas: 21, residual: 1, coarse: 21, worst_sweep: 8.966022200032604e-6 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell adjoint=false device_coarse=false: k=0.807629923052 LockstepStats { restrict: 11, prolong: 11, sweeps: 11, deltas: 11, residual: 1, coarse: 0, worst_sweep: 7.050093652598437e-6 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell adjoint=true device_coarse=false: k=0.807629923051 LockstepStats { restrict: 12, prolong: 12, sweeps: 12, deltas: 12, residual: 1, coarse: 0, worst_sweep: 3.831558560746768e-6 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell adjoint=false device_coarse=true: k=0.807629923052 LockstepStats { restrict: 10, prolong: 10, sweeps: 10, deltas: 10, residual: 1, coarse: 10, worst_sweep: 3.364477838357878e-7 }
+[gpu-test] lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell adjoint=true device_coarse=true: k=0.807629923051 LockstepStats { restrict: 12, prolong: 12, sweeps: 12, deltas: 12, residual: 1, coarse: 12, worst_sweep: 2.12794262862195e-6 }
+ok
+test gpu_tests::gpu_resident_solves_match_cpu_cmfd ... [gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false device_coarse=true: cycles 18 vs 19 |dk| 9.50e-13 flux 2.63e-11 coarse outers 37 inner 97 failed 0
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false device_coarse=true: adjoint cycles 19 vs 19 |dk| 1.50e-13 flux 2.64e-12
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false device_coarse=false: cycles 19 vs 19 |dk| 1.11e-16 flux 3.80e-16 coarse outers 0 inner 0 failed 0
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false device_coarse=false: adjoint cycles 19 vs 19 |dk| 5.55e-16 flux 5.06e-16
+[gpu-test] e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false device_coarse=true: cycles 32 vs 32 |dk| 5.71e-14 flux 1.42e-13 coarse outers 65 inner 261 failed 0
+[gpu-test] e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false device_coarse=true: adjoint cycles 28 vs 28 |dk| 7.42e-14 flux 1.13e-13
+[gpu-test] e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false device_coarse=false: cycles 32 vs 32 |dk| 9.99e-16 flux 1.26e-15 coarse outers 0 inner 0 failed 0
+[gpu-test] e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false device_coarse=false: adjoint cycles 28 vs 28 |dk| 7.77e-16 flux 9.96e-16
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false device_coarse=true: cycles 20 vs 20 |dk| 9.51e-14 flux 9.30e-13 coarse outers 46 inner 160 failed 0
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false device_coarse=true: adjoint cycles 25 vs 25 |dk| 1.09e-14 flux 2.49e-12
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false device_coarse=false: cycles 20 vs 20 |dk| 1.11e-15 flux 5.83e-16 coarse outers 0 inner 0 failed 0
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false device_coarse=false: adjoint cycles 25 vs 25 |dk| 1.55e-15 flux 1.09e-15
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true device_coarse=true: cycles 20 vs 20 |dk| 6.00e-15 flux 1.91e-13 coarse outers 43 inner 152 failed 0
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true device_coarse=true: adjoint cycles 21 vs 21 |dk| 7.56e-14 flux 4.92e-13
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true device_coarse=false: cycles 20 vs 20 |dk| 1.11e-15 flux 5.34e-16 coarse outers 0 inner 0 failed 0
+[gpu-test] e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true device_coarse=false: adjoint cycles 21 vs 21 |dk| 2.22e-16 flux 8.53e-16
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell device_coarse=true: cycles 11 vs 11 |dk| 7.70e-13 flux 4.61e-12 coarse outers 13 inner 146 failed 0
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell device_coarse=true: adjoint cycles 12 vs 12 |dk| 4.17e-13 flux 3.26e-12
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell device_coarse=false: cycles 11 vs 11 |dk| 6.66e-16 flux 7.11e-16 coarse outers 0 inner 0 failed 0
+[gpu-test] e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell device_coarse=false: adjoint cycles 12 vs 12 |dk| 8.88e-16 flux 8.37e-16
+[gpu-test] e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false device_coarse=true: cycles 23 vs 23 |dk| 1.68e-13 flux 4.66e-12 coarse outers 73 inner 691 failed 0
+[gpu-test] e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false device_coarse=true: adjoint cycles 23 vs 20 |dk| 3.34e-12 flux 6.42e-11
+[gpu-test] e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false device_coarse=false: cycles 23 vs 23 |dk| 1.78e-15 flux 2.27e-15 coarse outers 0 inner 0 failed 0
+[gpu-test] e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false device_coarse=false: adjoint cycles 20 vs 20 |dk| 5.33e-15 flux 1.31e-15
+ok
+test gpu_tests::gpu_resident_wielandt_fallback_matches_cpu_fallback ... [gpu-test] resident fallback sector=false rings=2 Tri(1) nz=4 ng=2 up=false: device fallbacks 1+1 (57.9 ms) |dk| 0.00e0 flux 5.48e-16 adjoint |dk| 0.00e0 flux 4.59e-16
+[gpu-test] resident fallback sector=true rings=2 Tri(2) nz=4 ng=3 up=false: device fallbacks 1+1 (108.1 ms) |dk| 1.11e-16 flux 4.39e-16 adjoint |dk| 1.11e-16 flux 5.49e-16
+[gpu-test] resident fallback sector=false rings=3 Tri(1) nz=6 ng=5 up=false: device fallbacks 1+1 (134.8 ms) |dk| 0.00e0 flux 7.63e-16 adjoint |dk| 0.00e0 flux 4.12e-16
+[gpu-test] resident fallback sector=false rings=3 Tri(1) nz=6 ng=4 up=true: device fallbacks 1+1 (753.9 ms) |dk| 0.00e0 flux 3.91e-16 adjoint |dk| 0.00e0 flux 1.21e-15
+[gpu-test] resident fallback sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell: device fallbacks 1+1 (73.1 ms) |dk| 0.00e0 flux 4.91e-16 adjoint |dk| 1.11e-16 flux 5.08e-16
+ok
+test gpu_tests::gpu_rz_depletion_sequence_matches_cpu_cmfd ... [gpu-test] rz step 0: k 1.124215813849 cycles 26 vs 26 |dk| 2.22e-16 flux 1.77e-15 fallbacks 0 | device 45.3 ms vs cpu 45.9 ms
+[gpu-test] rz step 1: k 1.121987173393 cycles 20 vs 20 |dk| 6.66e-16 flux 1.29e-15 fallbacks 0 | device 34.0 ms vs cpu 34.5 ms
+[gpu-test] rz step 2: k 1.119758542316 cycles 20 vs 20 |dk| 1.78e-15 flux 2.43e-15 fallbacks 0 | device 33.9 ms vs cpu 34.4 ms
+[gpu-test] rz step 3: k 1.117529920682 cycles 20 vs 20 |dk| 8.88e-16 flux 1.95e-15 fallbacks 0 | device 33.9 ms vs cpu 34.4 ms
+[gpu-test] rz step 4: k 1.115301308558 cycles 20 vs 20 |dk| 2.22e-16 flux 2.67e-15 fallbacks 0 | device 34.0 ms vs cpu 34.7 ms
+ok
+test gpu_tests::gpu_shared_base_batched_matches_single_lane ... [gpu-test] shared-base K=4 compact batched (5 lanes, n_pert=36/888): matches single-lane <= 1e-12
+ok
+test gpu_tests::gpu_space_time_linear_matches_cpu ... [gpu-test] space-time linear (sector=false rings=2 Tri(1) nz=4 ng=3 up=false): rel=1.299e-10 iters gpu=6 cpu=9
+ok
+test gpu_tests::gpu_wielandt_lockstep_matches_host_backend ... [gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false cold: 412 ops, 23 sweeps, worst vector 1.30e-15 reduction 3.44e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false warm: 783 ops, 38 sweeps, worst vector 1.61e-15 reduction 2.28e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false converged start: 26 ops, 0 sweeps, worst vector 1.14e-15 reduction 1.55e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=2 up=false adjoint: 386 ops, 20 sweeps, worst vector 1.40e-15 reduction 1.67e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false cold: 559 ops, 32 sweeps, worst vector 3.50e-15 reduction 9.21e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false warm: 1075 ops, 43 sweeps, worst vector 3.50e-15 reduction 2.58e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false converged start: 26 ops, 0 sweeps, worst vector 3.50e-15 reduction 1.87e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=true rings=2 Tri(2) nz=4 ng=3 up=false adjoint: 498 ops, 27 sweeps, worst vector 4.53e-15 reduction 1.55e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false cold: 822 ops, 43 sweeps, worst vector 1.11e-15 reduction 1.24e-14 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false warm: 804 ops, 38 sweeps, worst vector 9.55e-16 reduction 8.83e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false converged start: 26 ops, 0 sweeps, worst vector 1.06e-15 reduction 4.66e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=5 up=false adjoint: 720 ops, 36 sweeps, worst vector 1.24e-15 reduction 4.79e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true cold: 665 ops, 37 sweeps, worst vector 1.16e-15 reduction 5.76e-14 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true warm: 824 ops, 41 sweeps, worst vector 1.17e-15 reduction 8.69e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true converged start: 26 ops, 0 sweeps, worst vector 6.92e-16 reduction 5.11e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=3 Tri(1) nz=6 ng=4 up=true adjoint: 709 ops, 36 sweeps, worst vector 1.32e-15 reduction 6.85e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell cold: 448 ops, 25 sweeps, worst vector 1.40e-15 reduction 8.44e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell warm: 1015 ops, 47 sweeps, worst vector 9.44e-16 reduction 3.09e-15 sweep ratio 1.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell converged start: 26 ops, 0 sweeps, worst vector 9.66e-16 reduction 2.54e-15 sweep ratio 0.00
+[gpu-test] wielandt lockstep sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell adjoint: 362 ops, 20 sweeps, worst vector 1.22e-15 reduction 1.82e-15 sweep ratio 1.00
+ok
+test gpu_tests::gpu_wielandt_rejects_bad_inputs ... [gpu-test] wielandt refuses invalid tolerance: Neutronics(InvalidInput("invalid EigenTol (all tolerances must be finite and > 0.0): EigenTol { k_tol: 1e-11, flux_tol: 1e-10, fiss_tol: -1.0, inner_floor: 1e-12 }"))
+[gpu-test] wielandt refuses one outer iteration: Neutronics(NonConverged("Wielandt eigensolver did not converge in 1 outer iterations (last k=0.7875116091338848)"))
+[gpu-test] wielandt refuses non-fissile core: Neutronics(InvalidInput("initial fission source is zero (non-fissile core)"))
+[gpu-test] wielandt refuses disallowed upscatter: Neutronics(InvalidInput("nonzero thermal upscatter present while allow_upscatter=false"))
+ok
+test gpu_tests::gpu_wielandt_solves_match_cpu_wielandt ... [gpu-test] wielandt e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false forward: outers 10 vs 9 (gmres 24, backoffs 0) sweeps 27 vs 23 |dk| 1.29e-12 flux 2.88e-13 residual 5.10e-14
+[gpu-test] wielandt e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false warm: outers 10 vs 9 (gmres 37, backoffs 0) sweeps 38 vs 23 |dk| 9.75e-13 flux 1.57e-12 residual 6.97e-13
+[gpu-test] wielandt e2e sector=false rings=2 Tri(1) nz=4 ng=2 up=false adjoint: outers 7 vs 7 (gmres 19, backoffs 0) sweeps 20 vs 23 |dk| 8.66e-15 flux 1.51e-15 residual 2.45e-12
+[gpu-test] wielandt e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false forward: outers 10 vs 10 (gmres 29, backoffs 0) sweeps 32 vs 32 |dk| 1.08e-14 flux 1.55e-13 residual 1.11e-12
+[gpu-test] wielandt e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false warm: outers 10 vs 10 (gmres 42, backoffs 0) sweeps 43 vs 32 |dk| 1.17e-13 flux 1.30e-12 residual 5.10e-13
+[gpu-test] wielandt e2e sector=true rings=2 Tri(2) nz=4 ng=3 up=false adjoint: outers 7 vs 7 (gmres 26, backoffs 0) sweeps 27 vs 32 |dk| 3.45e-14 flux 6.17e-14 residual 6.12e-12
+[gpu-test] wielandt e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false forward: outers 11 vs 11 (gmres 40, backoffs 0) sweeps 43 vs 43 |dk| 6.11e-15 flux 2.58e-14 residual 5.29e-13
+[gpu-test] wielandt e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false warm: outers 9 vs 11 (gmres 37, backoffs 0) sweeps 38 vs 43 |dk| 7.94e-13 flux 6.09e-12 residual 1.87e-12
+[gpu-test] wielandt e2e sector=false rings=3 Tri(1) nz=6 ng=5 up=false adjoint: outers 9 vs 9 (gmres 35, backoffs 0) sweeps 36 vs 43 |dk| 2.22e-16 flux 1.62e-15 residual 1.02e-13
+[gpu-test] wielandt e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true forward: outers 12 vs 12 (gmres 34, backoffs 0) sweeps 259 vs 273 |dk| 4.44e-16 flux 4.65e-16 residual 4.18e-14
+[gpu-test] wielandt e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true warm: outers 9 vs 12 (gmres 40, backoffs 0) sweeps 286 vs 273 |dk| 3.69e-14 flux 4.40e-13 residual 1.65e-13
+[gpu-test] wielandt e2e sector=false rings=3 Tri(1) nz=6 ng=4 up=true adjoint: outers 8 vs 8 (gmres 35, backoffs 0) sweeps 254 vs 273 |dk| 0.00e0 flux 1.34e-15 residual 1.09e-12
+[gpu-test] wielandt e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell forward: outers 9 vs 9 (gmres 22, backoffs 0) sweeps 25 vs 25 |dk| 1.88e-14 flux 9.42e-14 residual 1.83e-12
+[gpu-test] wielandt e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell warm: outers 10 vs 9 (gmres 46, backoffs 0) sweeps 47 vs 25 |dk| 1.10e-12 flux 1.59e-12 residual 5.28e-13
+[gpu-test] wielandt e2e sector=false rings=2 Tri(1) nz=4 ng=3 up=false cell adjoint: outers 7 vs 7 (gmres 19, backoffs 0) sweeps 20 vs 25 |dk| 1.55e-15 flux 9.45e-16 residual 4.65e-12
+[gpu-test] wielandt e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false forward: outers 17 vs 17 (gmres 85, backoffs 0) sweeps 88 vs 88 |dk| 6.66e-16 flux 4.57e-15 residual 4.75e-13
+[gpu-test] wielandt e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false warm: outers 12 vs 17 (gmres 66, backoffs 0) sweeps 67 vs 88 |dk| 5.17e-14 flux 6.20e-12 residual 1.83e-13
+[gpu-test] wielandt e2e sector=false rings=9 Tri(1) nz=16 ng=5 up=false adjoint: outers 12 vs 12 (gmres 66, backoffs 0) sweeps 67 vs 88 |dk| 1.55e-15 flux 5.96e-15 residual 2.88e-13
+ok
+test launch::tests::all_cuda_launches_route_through_checked_launch ... ok
+test launch::tests::block_rule_accepts_checks_carried_payload ... ok
+test launch::tests::cu_pointer_annotations_cover_every_kernel_pointer_parameter ... ok
+test launch::tests::kernel_sigs_match_cu_sources ... ok
+test launch::tests::parse_cu_signatures_fails_closed_on_unrecognized_shared_memory ... ok
+test nvrtc_cache::tests::cache_key_varies_with_nvrtc_version ... ok
+test nvrtc_cache::tests::store_cached_is_safe_under_concurrent_threads ... ok
+test oracle_verify::tests::oracle_gates_reject_nan_unexecuted_suite2 ... ok
+test sp3_gpu::cache::tests::validate_reconstruct_pins_inputs_enforces_c16_prefix_and_total ... ok
+test sp3_gpu::cache::tests::validate_sp3_csr_and_streaming_threshold ... ok
+test sp3_gpu::coarse::tests::persistent_1block_gate_avoids_sm_starvation_on_full_core_grids ... ok
+test sp3_gpu::eigen::tests::canonicalize_flux_sign_flips_negative_sp3_eigenvector ... ok
+test sp3_gpu::eigen::tests::uniform_positive_flux_seed_sp3_has_positive_scalar_flux ... ok
+test sp3_gpu::scatter::tests::deduplicate_flat_scatter_matches_direct_scatter ... ok
+test sp3_gpu::scatter::tests::deduplicate_flat_scatter_parallel_matches_serial ... ok
+test sp3_gpu::scatter::tests::deduplicate_state_scatter_matches_serial_flat_exactly ... ok
+test sp3_gpu::shared_base::tests::shared_base_pert_map_reconstructs_all_lanes_bit_exact ... ok
+test sp3_gpu::shared_base::tests::shared_base_returns_none_when_too_many_cells_perturbed ... ok
+test subchannel_gpu::tests::estimate_tier2b_th_vram_fits_superphenix_core ... ok
+test subchannel_gpu::tests::transpose_roundtrips_sa_item_axial_layout ... ok
+test subchannel_gpu::tests::validate_sa_closures_checks_length_and_positivity ... ok
+test subchannel_gpu::tests::validate_subchannel_gpu_spec_enforces_c29_and_nr_bound ... ok
+test tests::blackwell_rtx_sm120_arch_and_ecc_warning_work ... ok
+test tests::embedded_cu_kernels_cram_chunks_and_20col_telemetry_work ... ok
+test tests::ptx_disk_cache_roundtrip_and_key_sensitivity ... ok
+test tests::trait_boundaries_and_33g_220k_vram_budget_under_6gib ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.22s
+
+     Running tests/kernel_emulation.rs (/root/.cache/atome/cargo_target/release/build/atome-cuda/b6a9e494261a4d15/out/kernel_emulation-b6a9e494261a4d15)
+
+running 19 tests
+test emulate_var_partition_cmfd_bit_exact ... [emu] kernels built with c++
+ok
+test emulated_atg_ozaki_int8_gemm_matches_fp64_and_host_bitwise ... [emu] atg_ozaki_gemm_batched_s8_f64 S=4: BIT-EXACT vs host | rel_err vs fp64 = 2.665e-9 | max|i64_acc| = 86823
+[emu] atg_ozaki_gemm_batched_s8_f64 S=6: BIT-EXACT vs host | rel_err vs fp64 = 1.371e-13 | max|i64_acc| = 86823
+[emu] atg_ozaki_gemm_batched_s8_f64 S=8: BIT-EXACT vs host | rel_err vs fp64 = 2.744e-16 | max|i64_acc| = 86823
+ok
+test emulated_atg_ozaki_tiled_gemm_matches_fp64_and_host_bitwise ... [emu] atg_ozaki_gemm_tiled_s8_f64 S=4: BIT-EXACT vs host | rel_err vs fp64 = 3.250e-9 | max|i64_acc| = 98482
+[emu] atg_ozaki_gemm_tiled_s8_f64 S=6: BIT-EXACT vs host | rel_err vs fp64 = 1.283e-13 | max|i64_acc| = 115883
+[emu] atg_ozaki_gemm_tiled_s8_f64 S=8: BIT-EXACT vs host | rel_err vs fp64 = 2.596e-16 | max|i64_acc| = 115883
+ok
+test emulated_coarse_bicgstab_1block_matches_host_bitwise ... [emu] coarse_bicgstab_1block_f64 n=17 (vblocks=1, iters=17): BIT-EXACT vs HostCoarseLinAlg
+[emu] coarse_bicgstab_1block_f64 n=600 (vblocks=3, iters=133): BIT-EXACT vs HostCoarseLinAlg
+ok
+test emulated_coarse_bicgstab_multiblock_matches_host_bitwise ... [emu] coarse_bicgstab_multiblock(normal_n600) n=600 (blocks=3, state=1, iters=8): BIT-EXACT vs 1block
+[emu] coarse_bicgstab_multiblock(s_early_stop) n=512 (blocks=2, state=1, iters=1): BIT-EXACT vs 1block
+[emu] coarse_bicgstab_multiblock(zero_b) n=300 (blocks=2, state=1, iters=0): BIT-EXACT vs 1block
+[emu] coarse_bicgstab_multiblock(breakdown) n=300 (blocks=2, state=2, iters=0): BIT-EXACT vs 1block
+ok
+test emulated_coarse_kernels_match_host_mirror_bitwise ... [emu] coarse kernels n=1 (nnz 1): bit-identical to HostCoarseLinAlg
+[emu] coarse kernels n=257 (nnz 1249): bit-identical to HostCoarseLinAlg
+[emu] coarse kernels n=4097 (nnz 20353): bit-identical to HostCoarseLinAlg
+[emu] coarse kernels n=140000 (nnz 699248): bit-identical to HostCoarseLinAlg
+ok
+test emulated_compact_sp3_matches_bsr_bitwise ... [emu] compact SP3 (all 8 kernels, f32/f64 single + 2-lane): BIT-EXACT vs full BSR
+ok
+test emulated_cram16_batched_matches_exact_decay_and_stiff_chains ... [emu] cram16_batched zone 0 (l1=1.0e-3): max_err=2.22e-16, atom_err=3.29e-16
+[emu] cram16_batched zone 1 (l1=5.0e-3): max_err=4.44e-16, atom_err=3.29e-16
+[emu] cram16_batched zone 2 (l1=1.0e155): max_err=2.22e-16, atom_err=3.29e-16
+ok
+test emulated_extract_diag_inv_f64_and_fused_pcg_match_cpu_fp64 ... [emu] sp3_pcg f64 precond vs CPU FP64 oracle: max_rel=1.665e-16, iters=53
+ok
+test emulated_fused_pcg_matches_five_launch_sequence_bitwise ... [emu] fused PCG small_devtol_g1: 2196 cells, 9 reduction blocks, 21 iterations active of 22, bit-identical (core 0.0s, runs 2.6s)
+[emu] fused PCG small_thresh_g1: 2196 cells, 9 reduction blocks, 14 iterations active of 22, bit-identical (core 0.0s, runs 2.1s)
+[emu] fused PCG large_devtol_g0: 71544 cells, 280 reduction blocks, 1 iterations active of 1, bit-identical (core 0.0s, runs 6.0s)
+ok
+test emulated_group_major_phi0_scatter_matches_cpu_bitwise ... [emu] group-major [g][c] phi0_cell init/scatter/update (fwd + adj): bit-identical to CPU
+ok
+test emulated_lane_batched_group_setup_matches_single_lanes_bitwise ... [emu] lane-batched group set-up (3 lanes, one disabled): bit-identical to the single lanes
+ok
+test emulated_lane_batched_pcg_matches_single_lanes_bitwise ... [emu] lane-batched PCG lane 0: 21 iterations active of 22, bit-identical to the single lane
+[emu] lane-batched PCG lane 1: 22 iterations active of 22, bit-identical to the single lane
+[emu] lane-batched PCG lane 2: 19 iterations active of 22, bit-identical to the single lane
+ok
+test emulated_reductions_match_blocked_mirror_bitwise ... [emu] reductions n=1 (grid 1): bit-identical to the blocked mirror
+[emu] reductions n=300 (grid 2): bit-identical to the blocked mirror
+[emu] reductions n=70000 (grid 274): bit-identical to the blocked mirror
+[emu] reductions n=140000 (grid 512): bit-identical to the blocked mirror
+ok
+test emulated_restriction_kernels_match_cpu_bitwise ... [emu] restriction/fission/prolong/flat sector=false rings=2 Tri(1) ng=2 cell=false: bit-identical to the CPU (fwd + adj)
+[emu] restriction/fission/prolong/flat sector=true rings=2 Tri(2) ng=3 cell=false: bit-identical to the CPU (fwd + adj)
+[emu] restriction/fission/prolong/flat sector=false rings=3 Tri(1) ng=5 cell=false: bit-identical to the CPU (fwd + adj)
+[emu] restriction/fission/prolong/flat sector=false rings=2 Tri(1) ng=3 cell=true: bit-identical to the CPU (fwd + adj)
+ok
+test emulated_shared_base_compact_kernels_match_lane_kernels_bit_exact ... [emu] shared_base K=4 compact kernels (n_lanes=1, disabled=[]): BIT-EXACT
+[emu] shared_base K=4 compact kernels (n_lanes=4, disabled=[2]): BIT-EXACT
+[emu] shared_base K=4 compact kernels (n_lanes=5, disabled=[1, 4]): BIT-EXACT
+[emu] shared_base K=4 compact kernels (n_lanes=11, disabled=[0, 3, 4, 7, 10]): BIT-EXACT
+ok
+test emulated_sp3_pin_recon_and_extract_diag_inv_singular_fallback ... ok
+test emulated_subchannel_th_and_pin_tdma_match_cpu ... [emu] subchannel_th MOX-271 (coalesced + dynamic shmem + parallel reductions): dt_na=1.71e-12 K, dt_fmax=2.71e-11 K
+ok
+test emulation_covers_every_resident_kernel ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 53.02s
+
+   Doc-tests atome_cuda
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

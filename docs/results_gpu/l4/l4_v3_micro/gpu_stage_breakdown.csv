@@ -1,0 +1,8 @@
+stage,wall_s,pct_of_total,notes
+setup_upload,0.295480,11.45,Resident tables + BSR/dedup upload & NVRTC diag_inv
+h2d_copy,0.001973,0.08,27 prolongation ratio uploads (+ warm start)
+gpu_fine_pcg,1.035682,40.12,33G device sweeps: scatter + PCG + F x (30 sweeps)
+d2h_copy,0.233226,9.04,27 device restrictions + node data D2H
+host_cmfd_coarse,0.347813,13.47,27 node assemblies (host) + coarse eigensolves (device 0.170 s) (keff=1.0280097)
+other_overhead,0.667126,25.84,Device fission/deltas/residual + host driver
+total,2.581300,100.00,Peak VRAM 2244.00 MiB

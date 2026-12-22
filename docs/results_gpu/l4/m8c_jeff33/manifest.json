@@ -1,0 +1,53 @@
+{
+  "schema_version": "2.0.0",
+  "library_id": "JEFF-3.3-ECCO1968-SPX-V15+LOCAL33-PCHIP+CM-superphenix_919+COV",
+  "sha256_provenance": "b5869bcebda449ce2cfb0e28249cbf9cb3c3ea14e44d0c1903461b68fa7c1272",
+  "bundle_sha256": "ae46fbfeac1bdb7d680a7a5efeaa11ce8022bd32a5488725c21299cfeca54c9e",
+  "njoy_version": "NJOY2016.80",
+  "openmc_version": "OpenMC-0.15+",
+  "hdf5_version": "1.10.10",
+  "energy_bounds_ev": [
+    19640000.0, 10000000.0, 6065300.0, 3678800.0, 2231300.0, 1353400.0,
+    820850.0, 497870.0, 301970.0, 183160.0, 111090.0, 67379.0, 40868.0,
+    24788.0, 15034.0, 9118.799999999999, 5530.8, 3354.6, 2034.7, 1234.1,
+    748.52, 454.0, 304.32, 148.63, 91.661, 67.904, 40.169, 22.603, 13.71,
+    8.315300000000001, 4.0, 0.54, 0.1, 1e-05
+  ],
+  "num_groups": 33,
+  "delayed_group_count": 8,
+  "delayed_lambda_s_inv": [
+    0.0124667, 0.0282917, 0.0425244, 0.133042, 0.2924672, 0.6664877,
+    1.634781, 3.5546
+  ],
+  "legendre_order_max": 3,
+  "allow_upscatter": false,
+  "temperature_grid_k": [
+    293.6, 600.0, 900.0, 1200.0, 1500.0, 1800.0, 2500.0
+  ],
+  "sigma0_grid_b": [
+    10000000000.0, 10000.0, 1000.0, 300.0, 100.0, 30.0, 10.0, 1.0
+  ],
+  "region_ids": [
+    "ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "scp_abs", "scp_foll",
+    "sac_abs", "dimep_dil", "steel_refl", "na_plenum", "ic_mox@void",
+    "oc_mox@void", "ic_mox@600k", "oc_mox@600k", "rad_blanket@600k",
+    "ax_blanket@600k", "ic_mox@1500k", "oc_mox@1500k", "rad_blanket@1500k",
+    "ax_blanket@1500k", "ic_mox@2500k", "oc_mox@2500k", "rad_blanket@2500k",
+    "ax_blanket@2500k"
+  ],
+  "rx_names": [
+    "total", "absorption", "capture", "fission", "n2n", "np", "nalpha",
+    "nu_fission", "dest", "n3n", "inelastic"
+  ],
+  "rx_ss_names": [ "total", "capture", "fission", "elastic", "p1_transport" ],
+  "nuclide_zais": [
+    922350, 922380, 942380, 942390, 942400, 942410, 942420, 952410, 80160,
+    110230, 260540, 260560, 260570, 240520, 240530, 280580, 280600, 250550,
+    420950, 50100, 50110, 60000
+  ],
+  "uq_covariance_zais": [
+    50100, 50110, 60000, 80160, 110230, 240520, 240530, 250550, 260540,
+    260560, 260570, 280580, 280600, 420950, 922350, 922380, 942380, 942390,
+    942400, 942410
+  ]
+}

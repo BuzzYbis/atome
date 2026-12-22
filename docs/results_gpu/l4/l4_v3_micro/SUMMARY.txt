@@ -1,0 +1,41 @@
+Atome Colab run (--mode gpu)
+run:        ok
+date:       2026-12-22 08:23:04 UTC
+commit:     d12a3e8
+gpu:        NVIDIA L4 (8.9), slot l4
+precision:  extreme
+m8c fast pre-flight: ok
+jeff33:     ok
+failed_steps: none
+
+Key lines from logs/colab_run.log:
+   Compiling thiserror v2.0.21
+   Compiling thiserror-impl v2.0.21
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.26s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 205.65s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.26s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 205.65s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[gpu_bench] COMPLETE -> /content/atome/export/gpu_bench/l4/tests/
+[atome-colab] generating tightened SHA-256 CPU-oracle parity fixtures in /root/.cache/atome/cpu_oracle
+dump-oracle exported golden CPU parity fixtures to /root/.cache/atome/cpu_oracle
+[m8c_bench] scurve OK in 1.52s | 3 pts W=2427.4pcm max|dk|=3.70e-11 speedup=0.54x | parity OK (|dk| <= 1e-10)
+[m8c_bench] steady (59 replicas, 0 failed, Hex1x8L 2G, synthetic data uncertainties) OK in 16.5s | k_std=1705pcm T_f95=2861.0K
+[m8c_bench] transient crw (59 replicas, 4x6 RZ, 20 s) OK in 2.1s | boiled 0/59 fan window 20 s | P_peak95=1.418 T_f95=2287.9K
+[m8c_bench] transient ulof (59 replicas, 4x6 RZ, 20 s) OK in 2.6s | boiled 0/59 fan window 20 s | P_peak95=1.000 T_f95=2015.9K
+bepu-bench COMPLETE [gpu | fast]: SPX Hex1x8Lx33G S3 + SPX Hex1x8L 2G x59 coupled + CRWx59 4x6RZ 20s + ULOFx59 4x6RZ 20s | S3 1.0s/0.5s dk=3.7e-11 W=2427pcm BEPU sk=1705pcm Tf95=2861K CRW Pmax95=1.418 Tf95=2288K boil=0/59 ULOF Pmax95=1.000 Tf95=2016K boil=0/59 | total=22.75s
+report-assets-gpu COMPLETE [CUDA (NVIDIA L4 sm_89) | tier=extreme | phase=M0M6]: 7 stages written to /content/atome/docs/results_gpu/l4 in 424.97s
+[spx_bench] Sector120 parity OK dk_pcm=4.44e-10 elapsed=156.3s
+report-assets-gpu COMPLETE [CUDA (NVIDIA L4 sm_89) | tier=extreme | phase=M7M8a]: 3 stages written to /content/atome/docs/results_gpu/l4 in 388.25s
+gpu-kernels-bench COMPLETE [NVIDIA L4 sm_89 | extreme]: mesh=Tri(2)x60L k_fwd=1.0276083 |k_adj-k_fwd|=1.110e-9 pcm pins=117493 sp3=9.286s 33g(220560x33G)=2.654s(cmfd=0.676s/fine=1.235s,kern=292.9GB/s) cram=0.029s (16384/8 1.643e-15) th=1.864s (pins=117493 sub=237318 bal=1.844e-14) vram=2292.0 MiB kernel_bw=225.8 GB/s pcie=2902.1 MiB (0.220 GB/s) solver=13.833s oracle=0.51s setup=4.28s nvrtc=0.026s(hits=5/5) total=18.818s
+report-assets-gpu COMPLETE [CUDA (NVIDIA L4 sm_89) | tier=extreme | phase=M8b]: 1 stages written to /content/atome/docs/results_gpu/l4 in 19.40s
+[m8c_bench] scurve OK in 99.11s | 21 pts W=4743.6pcm max|dk|=2.05e-11 speedup=1.34x | parity OK (|dk| <= 1e-10)
+report-assets-gpu COMPLETE [CUDA (NVIDIA L4 sm_89) | tier=extreme | phase=M8c]: 1 stages written to /content/atome/docs/results_gpu/l4 in 99.38s
+[m8c_bench] steady (59 replicas, 0 failed, Tri(1)x40L 2G, synthetic data uncertainties) OK in 163.6s | k_std=1680pcm T_f95=2975.6K
+report-assets-gpu COMPLETE [CUDA (NVIDIA L4 sm_89) | tier=extreme | phase=M8c]: 1 stages written to /content/atome/docs/results_gpu/l4 in 163.85s
+[m8c_bench] transient crw (59 replicas, 8x18 RZ, 100 s) OK in 32.8s | boiled 0/59 fan window 100 s | P_peak95=1.448 T_f95=2447.7K
+[m8c_bench] transient ulof (59 replicas, 8x18 RZ, 100 s) OK in 25.5s | boiled 59/59 fan window 16 s | P_peak95=1.000 T_f95=2125.7K
+report-assets-gpu COMPLETE [CUDA (NVIDIA L4 sm_89) | tier=extreme | phase=M8c]: 1 stages written to /content/atome/docs/results_gpu/l4 in 58.53s
+[m8c_bench] steady (59 replicas, 0 failed, Tri(1)x40L 33G, bundle covariances) OK in 1533.0s | k_std=815pcm T_f95=2923.3K
+bepu-bench COMPLETE [gpu | extreme]: SPX Tri(1)x40L 33G x59 coupled | BEPU sk=815pcm Tf95=2923K | total=1533.07s

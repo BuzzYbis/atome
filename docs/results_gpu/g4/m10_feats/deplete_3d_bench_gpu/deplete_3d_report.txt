@@ -1,0 +1,13 @@
+ATOME M10 Feat 2: 3D 33-Group Coupled Superphénix Depletion Benchmark
+======================================================================
+Library        : JEFF-3.3-ECCO1968-SPX-V15+LOCAL33-PCHIP+CM-superphenix_919+COV (33G)
+Mesh / Zones   : 16542 cells (919 SA x 18L, Hex1), 583 depleting zones, 200 nuclides/zone (CRAM-16 CE/LI)
+Solver / Steps : fvm | 20 steps (41 full 3D flux+TH solves, 0 skipped) over 300.0 EFPD
+Convergence    : fvm (k <= 1e-6)
+Reactivity     : k_BOC = 1.033294, k_EOC = 1.025551, Δρ = -730.6 pcm
+Burnup / Breed : BU_EOC = 11.895 GWd/tHM | BR_EOC = 1.0278 | Pu_fiss: 4369.0 -> 4395.0 kg
+EOC TH Peaks   : T_fuel_max = 2579.3 K, T_clad_max = 867.8 K, T_Na_out_max = 863.4 K
+Atom Balance   : max rel err = 6.085e-16
+Wall Time      : 17.76 s (XS=6.96s, Neut=8.44s, TH=0.89s, CRAM=0.29s)
+Feat 2 Gate    : PASS (target <= 120.0 s)
+ATG Trajectory : accepted_tt=true ratio=21.55x flux_rel_err=8.537e-7 (1596672 -> 74080 B)
