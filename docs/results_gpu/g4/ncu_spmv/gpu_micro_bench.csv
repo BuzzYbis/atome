@@ -1,0 +1,2 @@
+kernel,scale,batch_size,iters,min_ms,median_ms,p95_ms,max_ms,mean_ms,bytes_per_iter,bw_gbps,peak_bw_gbps,bw_eff_pct,vram_mib,gate_target,gate_status
+spmv_bsr,220560cells,1,1,1656.371826,1656.371826,1656.371826,1656.371826,1656.371826,54881716,0.0331,1792.00,0.00,906.19,>=65% peak,INFO

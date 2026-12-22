@@ -1,0 +1,2 @@
+regime,mesh_label,cells,groups,replicas,failed,lanes,batches,backend,th_tier,total_vram_gib,vram_before_gib,vram_during_gib,vram_after_gib,peak_vram_gib,peak_vram_gb,th_chunk_cores,picard_iters_total,wall_s,neutronics_s,th_s,parity_abs_dk,strict_g4
+regime_b,Tri(1)x20L,110280,33,500,0,59,2,gpu,tier1_parallel_atg_screen,94.971,0.549,61.237,8.549,61.237,65.752,0,8,138.992,126.783,1.513,2.464238e-8,false

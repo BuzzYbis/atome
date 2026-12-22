@@ -1,0 +1,7 @@
+insight,metric,wave4_baseline,atg_result,verdict
+"Insight 1 (INT8 TC->i64->FP64)","cram_64x64 atg_s6_tc vs FP64","1.00x (native FP64)","1.71x | 1216.1 GFLOP/s | err=1.30e-13",PRODUCTION_WIN
+"Insight 2 (SN P3 ATG-TT)","weighted eps=1e-5 angular flux","5.21 GiB dense","1.24x (4.20 GiB) | dk=0.000 pcm",KEEP_CANDIDATE
+"Insight 3 (ATG-Screened BEPU)","regime_a N=93","320.2 s | 72.72 GiB","225.3 s (1.42x) | |dT_f95|=0.00 K",KEEP_CANDIDATE
+"Insight 3 (ATG-Screened BEPU)","regime_b N=93","115.3 s | 61.37 GiB","80.2 s (1.44x) | |dT_f95|=0.00 K",KEEP_CANDIDATE
+"Insight 4 (Bondarenko 4D PAV-TT)","22 nuclides, 33G (CSR scatter kept)","1.00x dense f_factors","best=61.19x | accepted=42 | mono_viol=0",PRODUCTION_WIN
+"Insight 5 (Trajectory ATG-TT)","eps=1e-6, b=23 burnup flux","1.00x dense FP64","24.86x compressed",KEEP_CANDIDATE

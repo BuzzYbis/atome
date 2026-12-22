@@ -8,9 +8,9 @@
   short-title: "Novice Diagram Guide",
   version: "v1.5",
   metadata-line: [ATOME-GUIDE-01 (v1.5) · Companion Visual Guide to `ATOME-REPORT-01`],
-  authors: ("BuzzY_",),
+  authors: ("Ugo Gosso",),
   abstract: [
-    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/` & `docs/results_gpu/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. The following sections walk through the live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, through the Milestone `M7a` full 919-assembly Superphénix core, Milestone `M7b` Level 2 Trigonal-$Z$ Nodal #SP3 / `odCMFD` / rod-cusping suite, Milestone `M8a` Tier 2a `546`-subchannel wire-wrap mixing & hot-assembly zoom, Milestone `M8b` full-core GPU `117,493`-pin / `237,318`-subchannel Tier 2b thermal-hydraulics, and Milestone `M8c` batched 33-group control-rod S-curve with 59-replica uncertainty (BEPU) envelopes. The last section (@sec:guide-run) lists the commands behind every diagram: one Make target per milestone (`M0`--`M8c`), the precision tiers, the Colab GPU runner and its modes, the `JEFF-3.3` covariance bundle build, and the regeneration of the report figures and PDFs.
+    This companion handbook explains every diagram and schema produced by the *Atome* nuclear reactor simulation suite (`docs/results/` & `docs/results_gpu/`, compiled quantitatively in `ATOME-REPORT-01`) for readers without a prior background in nuclear engineering. Section 1 introduces how a Sodium-cooled Fast Reactor (SFR) works, how to read top-down hexagonal (`Hex-Z`) and vertical cross-section (`RZ`) slices, how scientific color scales encode physical fields, and what key nuclear units mean. The following sections walk through the live simulation diagrams one by one—explaining what each picture shows, how to read its axes and colors, and what reactor physics stands out visually, through the Milestone `M7a` full 919-assembly Superphénix core, Milestone `M7b` Level 2 Trigonal-$Z$ Nodal #SP3 / `odCMFD` / rod-cusping suite, Milestone `M8a` Tier 2a `546`-subchannel wire-wrap mixing & hot-assembly zoom, Milestone `M8b` full-core GPU `117,493`-pin / `237,318`-subchannel Tier 2b thermal-hydraulics, and Milestone `M8c` batched 33-group control-rod S-curve with 93-replica simultaneous two-sided 95/95 Wilks uncertainty (BEPU) envelopes. The last section (@sec:guide-run) lists the commands behind every diagram: one Make target per milestone (`M0`--`M8c`), the precision tiers, the Colab GPU runner and its modes, the `JEFF-3.3` covariance bundle build, and the regeneration of the report figures and PDFs.
   ],
   nomenclature: none,
   compact-layout: true,
@@ -32,17 +32,17 @@
 #let trans-summary = csv("results/transient_demo/transient_summary.csv").at(1)
 #let kgh-summary = csv("results/kgh_bench/kgh_summary.csv").at(1)
 #let m7a-card = csv("results/m7a_scorecard/scorecard.csv").at(1)
-#let spx-summary = csv("results/m7a_scorecard/spx_startup/spx_startup_summary.csv").at(1)
-#let spx-pin-recon = csv("results/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv")
+#let spx-summary = csv("results_gpu/g4/m7a_scorecard/spx_startup/spx_startup_summary.csv").at(1)
+#let spx-pin-recon = csv("results_gpu/g4/m7a_scorecard/spx_startup/spx_pin_recon_summary.csv")
 #let oecd-rows = csv("results/m7a_scorecard/oecd_burnup/oecd_burnup.csv")
 #let oecd-cores = csv("results/m7a_scorecard/oecd_burnup/oecd_cores_summary.csv")
 #let phenix-summary = csv("results/m7a_scorecard/phenix_crw/phenix_crw_summary.csv").at(1)
 #let oecd-boc = oecd-rows.at(1)
 #let oecd-eoc = oecd-rows.last()
 #let m7b-conv-rows = csv("results/m7b_validation/m7b_convergence.csv")
-#let m7b-cmfd-rows = csv("results/m7b_validation/m7b_cmfd_bench.csv")
-#let m7b-summary = csv("results/m7b_validation/m7b_summary.csv").at(1)
-#let m7b-cusp-rows = csv("results/m7b_validation/m7b_cusping_scurve.csv")
+#let m7b-cmfd-rows = csv("results_gpu/g4/m7b_bench/m7b_cmfd_bench.csv")
+#let m7b-summary = csv("results_gpu/g4/m7b_bench/m7b_summary.csv").at(1)
+#let m7b-cusp-rows = csv("results_gpu/g4/m7b_bench/m7b_cusping_scurve.csv")
 #let m7b-cusp-max-art = calc.max(..range(1, m7b-cusp-rows.len()).map(i => float(m7b-cusp-rows.at(i).at(5))))
 
 #let kv-map(rows) = {
@@ -63,7 +63,7 @@
   else { 0 }
 }
 
-#let m8a-summary = csv("results_gpu/m8a_bench/m8a_summary.csv").at(1)
+#let m8a-summary = csv("results_gpu/g4/m8a_bench/m8a_summary.csv").at(1)
 #let best-m8b-slot = {
   let picked = none
   let best-rank = -1
@@ -525,7 +525,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 == 21-SCP Control Rod Bank Integral Worth Curve (`spx_csd_scurve.svg`)
 
 #schema-entry(
-  "results/m7a_scorecard/spx_startup/spx_csd_scurve.svg",
+  "results_gpu/g4/m7a_scorecard/spx_startup/spx_csd_scurve.svg",
   img-height: 6.5cm,
   [Integral reactivity inserted $Delta rho$ (`pcm`) as all 21 main `SCP` (`CSD`) control rods move smoothly from 0% withdrawn (`ARO`) to 100% fully inserted.],
   [How strongly the reactor's 21 main boron-carbide control rods shut the chain reaction down at every percentage of downward stroke.],
@@ -584,7 +584,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 == `1G` & `2G` `odCMFD` Solver Speedup (`m7b_cmfd_speedup.svg`)
 
 #schema-entry(
-  "results/m7b_validation/m7b_cmfd_speedup.svg",
+  "results_gpu/g4/m7b_bench/m7b_cmfd_speedup.svg",
   img-height: 6.5cm,
   [Comparison of fine-group transport sweeps (left) and pure-solver wall-clock time on a `log10` scale (right) for baseline `Wielandt` (slate) vs. `1G-CMFD` (blue) and `2G-CMFD` (green) across `2G`, `33G` `91-SA`, and full `33G` `919-SA` `Superphénix` cores.],
   [How much work `odCMFD` saves by solving a tiny 1- or 2-group coarse energy model between full 33-group transport sweeps—like checking a zoomed-out roadmap so you take far fewer expensive fine-scale steps.],
@@ -595,7 +595,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 == Full 919-SA Superphénix Power Difference: `NEM` vs. `FVM` (`m7b_spx_nem_power_diff.svg`)
 
 #schema-entry(
-  "results/m7b_validation/m7b_spx_nem_power_diff.svg",
+  "results_gpu/g4/m7b_bench/m7b_spx_nem_power_diff.svg",
   img-height: 6.9cm,
   [Relative assembly power difference $(P_"NEM" - P_"FVM") \/ P_"FVM" times 100$ (%) across all 919 *Superphénix* subassemblies at `Conf1` ARO (`RdBu` diverging colormap centered at `0%`).],
   [Where Level 2 `NEM` redistributes predicted reactor power relative to Level 1 `FVM` on the full 18-layer 919-assembly *Superphénix* honeycomb.],
@@ -606,7 +606,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 == Smooth vs. Stair-Stepped Control-Rod Cusping (`m7b_cusping_scurve.svg`)
 
 #schema-entry(
-  "results/m7b_validation/m7b_cusping_scurve.svg",
+  "results_gpu/g4/m7b_bench/m7b_cusping_scurve.svg",
   img-height: 6.5cm,
   [Fine #(m7b-cusp-rows.len() - 1)-point `21-SCP` bank reactivity worth curve (`0%` to `100%` in #raw(str(calc.quo(100, m7b-cusp-rows.len() - 2)) + "%") steps) comparing naive stair-stepped layer snapping (dashed red) against bilinear `AxialRodWeights` mitigation (solid blue).],
   [Why control rods seem to "stutter" in naive reactor meshes when a rod tip stops halfway inside a grid cell—and how *Atome*'s flux-weighted blending restores a smooth physical S-curve.],
@@ -621,9 +621,9 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 == Limiting MOX Assembly `546`-Subchannel Outlet Temperature Map (`m8a_hot_sa_subchannels.svg`)
 
 #schema-entry(
-  "results_gpu/m8a_bench/m8a_hot_sa_subchannels.svg",
+  "results_gpu/g4/m8a_bench/m8a_hot_sa_subchannels.svg",
   img-height: 6.7cm,
-  [Pin-by-pin `546`-subchannel outlet liquid-sodium temperature map across the limiting (peak Tier 2a fuel temperature) zoomed MOX assembly named in the chart subtitle (`SA #183`, an `OC_MOX` assembly, in the committed `extreme` run), pairing `486` interior, `54` edge, and `6` corner subchannels around `271` annular MOX pins.],
+  [Pin-by-pin `546`-subchannel outlet liquid-sodium temperature map across the limiting (peak Tier 2a fuel temperature) zoomed MOX assembly named in the chart subtitle (`SA #424`, an `IC_MOX` assembly, peaking at `874.7 K` in the committed `g4` `extreme` run), pairing `486` interior, `54` edge, and `6` corner subchannels around `271` annular MOX pins.],
   [Where sodium runs hottest inside a single real hexagonal fuel wrapper instead of averaging all 271 pins into a single assembly-mean temperature.],
   [Each colored triangle or perimeter cell is an individual coolant subchannel between neighboring fuel rods (the pins are not drawn; their centers sit at the corners of the interior triangles). The color scale gives sodium outlet temperature $T_"Na,out"$ in Kelvin, peaking around #sci(m8a-summary.at(19), sig: 4) K ($approx #sci(float(m8a-summary.at(19)) - 273.15, sig: 3) degree "C"$).],
   [Because subchannels near the hexagonal duct walls and corners have different hydraulic diameters ($x_1, x_2, x_3$ flow split) and lower neutron-power tilt than the hotter side of the interior bundle, an unmixed model would create sharp temperature spikes. Helical wire-wrap cross-flow washes heat outward toward the cooler hexcan flats, lowering intra-bundle spread while lifting zoomed peak inner cladding from Tier 1's #sci(m8a-summary.at(17), sig: 4) K to the pin-resolved #sci(m8a-summary.at(18), sig: 4) K (leaving #sci(m8a-summary.at(20), sig: 4) K sodium boiling margin).],
@@ -632,7 +632,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 == Wire-Wrap Turbulent Mixing & Edge Swirl Attenuation (`m8a_mixing_comparison.svg`)
 
 #schema-entry(
-  "results_gpu/m8a_bench/m8a_mixing_comparison.svg",
+  "results_gpu/g4/m8a_bench/m8a_mixing_comparison.svg",
   img-height: 6.5cm,
   [Axial evolution of intra-bundle outlet sodium spread $Delta T_"out" (z)$ across the `20%` power-tilted MOX verification assembly comparing unmixed isolated subchannels, turbulent mixing + sodium conduction, and full Cheng--Todreas mixing + edge swirl ($C_(1L)$).],
   [How much helical spacer wires actually flatten hot streaks as liquid sodium rises from the bottom of the core ($z = 0$) to the top outlet.],
@@ -668,9 +668,9 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
   )
 ]
 
-= Uncertainty Envelopes: Batched S-Curve & 59-Replica BEPU (`m8c_bench`) <sec:guide-m8c>
+= Uncertainty Envelopes: Batched S-Curve & 93-Replica BEPU (`m8c_bench`) <sec:guide-m8c>
 
-*Big picture:* Every earlier picture is one deterministic answer, computed from one set of nuclear data and one set of heat-transfer correlations. Those inputs are only known within uncertainties, so Milestone `M8c` (`m8c-bench`) asks how far the answers move when the inputs vary. It runs three simulations, shown here from the 96 GB RTX PRO 6000 slot (`g4`, the slot sized for `M8c`'s memory): the 33-group control-rod S-curve solved as one batch, 59 perturbed copies ("replicas") of the coupled hot-full-power core, and 59 + 59 replicas of two `100 s` accident transients. Why 59? It is the smallest number of independent runs for which the largest result bounds the 95th percentile with 95% confidence (Wilks' first-order formula @wilks1941, $1 - 0.95^59 >= 0.95$): the "95/95" bound of Best-Estimate Plus Uncertainty (BEPU) safety analysis @glaeser2008. These runs use synthetic nuclear data and uncertainties, so they demonstrate the method rather than a Superphénix safety case.
+*Big picture:* Every earlier picture is one deterministic answer, computed from one set of nuclear data and one set of heat-transfer correlations. Those inputs are only known within uncertainties, so Milestone `M8c` (`m8c-bench`) asks how far the answers move when the inputs vary. It runs three simulations, shown here from the 96 GB RTX PRO 6000 slot (`g4`, the slot sized for `M8c`'s memory): the 33-group control-rod S-curve solved as one batch, 93 perturbed copies ("replicas") of the coupled hot-full-power core, and 93 + 93 replicas of two `100 s` accident transients. Why 59 vs. 93? Under Wilks' non-parametric tolerance-limit formula @wilks1941, $N = 59$ is the smallest independent sample for a single *one-sided* 95/95 bound ($1 - 0.95^59 >= 0.95$), whereas $N = 93$ (used in the committed `g4` run) achieves exact *simultaneous two-sided* 95/95 coverage ($1 - 0.95^93 - 93(0.05)0.95^92 >= 0.95$) alongside second-order one-sided 95/95 limits (`[X_(2), X_(92)]`) for Best-Estimate Plus Uncertainty (BEPU) safety analysis @glaeser2008. These runs use synthetic nuclear data and uncertainties, so they demonstrate the method rather than a Superphénix safety case.
 
 == 33-Group Control-Rod S-Curve Solved as One Batch (`scurve.svg`)
 
@@ -688,9 +688,9 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 #schema-entry(
   "results_gpu/g4/m8c_bench/steady/cdf_t_fuel_peak_k.svg",
   img-height: 6.3cm,
-  [Empirical cumulative distribution of the peak fuel temperature over 59 coupled hot-full-power replicas (the companion `cdf_k_hot.svg` does the same for #keff).],
-  [Each replica is the coupled hot-full-power state of Section 7 (#SP3 neutronics, multi-channel sodium thermal-hydraulics and the 117,493-pin reconstruction, on the `standard` `Tri(1) × 40`-layer two-group mesh) solved with its own random draw of 12 nuclear-data multipliers (capture, fission, $overline(nu)$ and elastic data of $attach("U", tl: 238)$, $attach("Pu", tl: 239)$--$attach("Pu", tl: 241)$, $attach("Na", tl: 23)$ and $attach("Fe", tl: 56)$; a schema `2.0.0` bundle replaces them with its `JEFF-3.3` covariances) and 4 heat-transfer multipliers (fuel conductivity, gap conductance, wall heat transfer, bundle friction). Sorting the 59 peak fuel temperatures gives this staircase.],
-  [Horizontal axis: peak fuel temperature (`K`). Vertical axis: cumulative probability, the fraction of replicas at or below that temperature, one step of $1 \/ 59$ per replica. The legend also marks the nominal (unperturbed) state and the 95/95 bounds: with 59 replicas, the coolest and the hottest replica are the one-sided lower and upper bounds.],
+  [Empirical cumulative distribution of the peak fuel temperature over 93 coupled hot-full-power replicas (the companion `cdf_k_hot.svg` does the same for #keff).],
+  [Each replica is the coupled hot-full-power state of Section 7 (#SP3 neutronics, multi-channel sodium thermal-hydraulics and the 117,493-pin reconstruction, on the `standard` `Tri(1) × 40`-layer two-group mesh) solved with its own random draw of 12 nuclear-data multipliers (capture, fission, $overline(nu)$ and elastic data of $attach("U", tl: 238)$, $attach("Pu", tl: 239)$--$attach("Pu", tl: 241)$, $attach("Na", tl: 23)$ and $attach("Fe", tl: 56)$; a schema `2.0.0` bundle replaces them with its `JEFF-3.3` covariances) and 4 heat-transfer multipliers (fuel conductivity, gap conductance, wall heat transfer, bundle friction). Sorting the 93 peak fuel temperatures gives this staircase.],
+  [Horizontal axis: peak fuel temperature (`K`). Vertical axis: cumulative probability, the fraction of replicas at or below that temperature, one step of $1 \/ 93$ per replica. The legend also marks the nominal (unperturbed) state and the 95/95 bounds: with 93 replicas, the coolest and hottest replicas (`X_(1)`, `X_(93)`) give the simultaneous two-sided 95/95 interval, while the 2nd and 92nd order statistics give the one-sided 95/95 limits.],
   [The spread comes mostly from the two uncertainties between fission heat and coolant: fuel conductivity and gap conductance have the largest Spearman rank correlations with this output in `steady/summary.csv`, whereas #keff follows the $attach("Pu", tl: 239)$ fission and $attach("U", tl: 238)$ capture data. The same file turns the upper bound into a margin to the fuel solidus (`melt_margin_k`).],
 )
 
@@ -699,10 +699,10 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 #schema-entry(
   "results_gpu/g4/m8c_bench/transient_crw/fan_power_rel.svg",
   img-height: 6.3cm,
-  [Relative power during a `100 s` control-rod withdrawal (CRW): ensemble mean and Wilks 95/95 bounds over 59 replicas.],
-  [The Phénix end-of-life rod withdrawal of Section 7.8 (`160 MW`, a \$0.50 withdrawal over `2 s`, then held) run 59 times, each with its own draw of the kinetics data (#beff, Doppler, neutron speed, fuel expansion), the four heat-transfer multipliers and the rod worth. Six companion charts in `transient_crw/` follow reactivity, peak fuel and cladding temperatures, sodium temperatures and the boiling margin.],
-  [Horizontal axis: time (`s`, `0` to `100`). Vertical axis: $P(t) \/ P_0$. The line is the ensemble mean; the 95/95 envelope around it runs from the lower to the upper Wilks bound at each time, which with 59 replicas are the lowest and highest replica.],
-  [Power climbs while the rod comes out, peaks right after the `2 s` withdrawal, and is pulled back by Doppler and expansion feedback to a plateau above nominal. The band is widest at the peak, where the Doppler and gap-conductance draws matter most (Spearman ranks in `transient_crw/summary.csv`). None of the 59 replicas of the committed run reaches the sodium boiling margin.],
+  [Relative power during a `100 s` control-rod withdrawal (CRW): ensemble mean and Wilks 95/95 bounds over 93 replicas.],
+  [The Phénix end-of-life rod withdrawal of Section 7.8 (`160 MW`, a \$0.50 withdrawal over `2 s`, then held) run 93 times, each with its own draw of the kinetics data (#beff, Doppler, neutron speed, fuel expansion), the four heat-transfer multipliers and the rod worth. Six companion charts in `transient_crw/` follow reactivity, peak fuel and cladding temperatures, sodium temperatures and the boiling margin.],
+  [Horizontal axis: time (`s`, `0` to `100`). Vertical axis: $P(t) \/ P_0$. The line is the ensemble mean; the 95/95 envelope around it plots the pointwise order-2 one-sided lower and upper Wilks bounds at each time (`summary.csv` also records the simultaneous two-sided sample extrema `[X_(1), X_(93)]`).],
+  [Power climbs while the rod comes out, peaks right after the `2 s` withdrawal, and is pulled back by Doppler and expansion feedback to a plateau above nominal. The band is widest at the peak, where the Doppler and gap-conductance draws matter most (Spearman ranks in `transient_crw/summary.csv`). None of the 93 replicas of the committed run reaches the sodium boiling margin.],
 )
 
 == Unprotected Loss of Flow BEPU: Boiling-Margin Fan Chart (`fan_min_boil_margin_k.svg`)
@@ -710,7 +710,7 @@ To prove the transient solver is mathematically rock-solid, `transient_demo` com
 #schema-entry(
   "results_gpu/g4/m8c_bench/transient_ulof/fan_min_boil_margin_k.svg",
   img-height: 6.3cm,
-  [Minimum sodium boiling margin during an unprotected loss of flow (ULOF): ensemble mean and Wilks 95/95 bounds over 59 replicas.],
+  [Minimum sodium boiling margin during an unprotected loss of flow (ULOF): ensemble mean and Wilks 95/95 bounds over 93 replicas.],
   [The same core with its pumps coasting down, $dot(m)(t) = dot(m)_0 \/ (1 + t \/ tau)$ with $tau = 10 thin "s"$ down to a `6%` natural-circulation floor, while the rods stay put. Each replica draws the kinetics and heat-transfer multipliers and the flow halving time $tau$. A replica stops when its coolant subcooling falls below the `10 K` channel margin, and the chart covers only the window that every replica completed.],
   [Horizontal axis: time (`s`); the axis ends where the first replica reached the boiling margin. Vertical axis: minimum boiling margin (`K`), the distance between the hottest sodium and its saturation temperature. As in the CRW chart, the line is the ensemble mean inside the 95/95 envelope.],
   [Flow falls faster than power, so the hottest channel heats up and the margin shrinks almost linearly. Every replica of the committed run reaches the boiling margin within the `100 s` transient, and `transient_ulof/summary.csv` gives the Wilks bounds on the time to boiling. The fixture is the `160 MW` Phénix-scale model with synthetic data, so these times are not a Superphénix prediction.],
@@ -747,7 +747,9 @@ make viz-demo PRECISION=fast OUT_DIR=export/sim_out  # the Section 2 diagrams at
     [`M7b`], [`make m7b-bench`], [`m7b_validation/`], [Section 8],
     [`M8a`], [`make m8a-bench` (`NHOT=1..358` zoomed assemblies)], [`m8a_bench/`], [Section 9],
     [`M8b` (CUDA)], [`make dump-oracle` (CPU fixtures), `make cuda-verify-oracle`, `make m8b-bench`; `make cuda-test-gpu` runs the GPU test suite], [`$(ORACLE_DIR)` (`export/cpu_oracle`), `cuda_oracle/`, `m8b_bench/`], [#if not m8b-pending [@sec:guide-m8b] else [---]],
-    [`M8c`], [`make m8c-bench PRECISION=fast` (CPU, about `30 s` on the M2), `make m8c-bench-gpu` (CUDA); `make uq-ensemble[-gpu] UQ_MODE=fixed|critical|sweep` (59-replica ensembles on a small synthetic 33-group core)], [`m8c_bench/` or `m8c_bench_gpu/` (`scurve/`, `steady/`, `transient_crw/`, `transient_ulof/`, `m8c_summary.csv`); `uq_<mode>[_<backend>]/`], [@sec:guide-m8c],
+    [`M8c`], [`make m8c-bench PRECISION=fast` (CPU, about `30 s` on the M2), `make m8c-bench-gpu` (CUDA, `93` replicas on G4); `make uq-ensemble[-gpu] UQ_MODE=fixed|critical|sweep`], [`m8c_bench/` or `m8c_bench_gpu/` (`scurve/`, `steady/`, `transient_crw/`, `transient_ulof/`, `m8c_summary.csv`); `uq_<mode>[_<backend>]/`], [@sec:guide-m8c],
+    [`M9` (CUDA)], [`make pin-cutout-bench-gpu` (Tier 3 conformal explicit Voronoi pin cutouts embedded in the 919-SA core)], [`m9_bench/` (`flux_map`, `pin_power_map`, `pin_residual_map`, `radial_transect`)], [---],
+    [`M10`], [`atome-cli accuracy-pass` (`--solver nem|sn`); `scripts/colab_g4_hero.sh --regime both --replicas 93`], [`g4_hero/`, `spx_ce_bench/`, `m10_ce/`], [---],
   ),
   caption: [Make targets behind every milestone and diagram section (`OUT_DIR` defaults to `export/demos`; the full-core targets first export the 919-assembly core maps with `make core-map`).],
 ) <tab:guide-run-milestones>
@@ -826,7 +828,7 @@ make colab-jeff33                   # the pipeline alone, on any Linux runtime w
 ```
 
 `make colab-jeff33` runs `scripts/colab_jeff33_pipeline.sh $(JEFF33_FLAGS)`, by default `--fetch-endf --install-njoy --with-covariances --skip-openmc`:
-- `--fetch-endf` downloads `JEFF33-n.tgz` @plompen2020 from the OECD NEA data repository (469,316,540 bytes, md5-checked, CC-BY-4.0) and extracts the ten tapes the bundle needs;
+- `--fetch-endf` downloads `JEFF33-n.tgz` @plompen2020 from the OECD NEA data repository (469,316,540 bytes, md5-checked, CC-BY-4.0) and extracts the 22 nuclide tapes the Superphénix bundle needs (`--fine-1968` enables coupled `1968G -> 33G` slowing-down collapse);
 - `--install-njoy` clones and builds `NJOY2016` @macfarlane2017 (`--njoy-dir <dir>` sets where);
 - `--with-covariances` adds `ERRORR` runs after `GROUPR` (cross-section MF33, $overline(nu)$ MF31 and fission-spectrum MF35 covariances, where the tape has them) and builds a schema `2.0.0` bundle with `/uq/covariances/`;
 - `--install-openmc` installs OpenMC 0.15 @romano2015 from conda-forge through the standalone `micromamba` executable, with the official `JEFF-3.3` HDF5 library (2.7 GB), and runs the five Tier 1 decks that give the pin form factors. `--skip-openmc`, in the default flags, only reuses statepoints already in the work folder, so OpenMC needs `JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances --install-openmc"`;

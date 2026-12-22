@@ -1,0 +1,2 @@
+dims,perm,ranks,rel_eps,dyadic_bits,accepted_tt,dense_bytes,compressed_bytes,ratio,ey_bound,dyadic_err_bound,flux_rel_l2_err,peak_rel_err
+"[16 40 93]","[1 0 2]","[7 8]",1.0e-4,23,true,476160,7680,62.000,6.250e-5,9.998e-8,6.250e-5,3.969e-5

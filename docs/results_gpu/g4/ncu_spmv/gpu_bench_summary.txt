@@ -1,0 +1,4 @@
+Atome GPU Performance Profiler (Dev/Tuning — export/gpu_bench only)
+Device: NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120) | Peak BW: 1792.0 GB/s (known_table) | Gates: M10_33G <= 1.00s, VRAM <= 6144 MiB, M8c >= 65% BW
+Kernel             Scale                 B   Min(ms)   Med(ms)   p95(ms) BW(GB/s)   %Peak     VRAM  Gate           Stat
+spmv_bsr           220560cells           1  1656.372  1656.372  1656.372     0.03   0.00%    906.2  >=65% peak     INFO

@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 292" width="920" height="292">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#141414"/>
+    </marker>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .title { font-family: "Atkinson Hyperlegible Next", sans-serif; font-size: 11px; font-weight: 700; fill: #141414; }
+      .sub   { font-family: "Atkinson Hyperlegible Next", sans-serif; font-size: 9.2px; font-weight: 600; fill: #334155; }
+      .body  { font-family: "STIX Two Text", serif; font-size: 9.4px; fill: #1e293b; }
+      .mono  { font-family: "JuliaMono", monospace; font-size: 7.7px; fill: #0f172a; }
+      .tag   { font-family: "Atkinson Hyperlegible Next", sans-serif; font-size: 8.4px; font-weight: 700; letter-spacing: 0.05em; }
+      .edge  { font-family: "Atkinson Hyperlegible Next", sans-serif; font-size: 8.3px; font-weight: 700; fill: #0f3460; }
+      .edge2 { font-family: "JuliaMono", monospace; font-size: 7.7px; fill: #334155; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="920" height="292" fill="#ffffff"/>
+
+  <!-- Section Band Header: Verified / Checked Execution Layers -->
+  <rect x="10" y="8" width="900" height="172" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.9"/>
+  <text x="20" y="23" class="tag" fill="#0f3460">MECHANICALLY VERIFIED &amp; CHECKED EXECUTION PIPELINE</text>
+
+  <!-- STAGE 0: External Data Input (inside dashed oracle box) -->
+  <rect x="20" y="36" width="128" height="130" fill="#ffffff" stroke="#64748b" stroke-width="1.1" stroke-dasharray="4,3"/>
+  <rect x="20" y="36" width="128" height="22" fill="#f1f5f9" stroke="#64748b" stroke-width="0.9"/>
+  <text x="84" y="51" text-anchor="middle" class="title">Evaluated Data</text>
+  <text x="84" y="75" text-anchor="middle" class="body" font-weight="700">JEFF-3.3 ENDF-6</text>
+  <text x="84" y="90" text-anchor="middle" class="body">(22-nuclide SPX)</text>
+  <line x1="34" y1="100" x2="134" y2="100" stroke="#cbd5e1" stroke-width="0.7"/>
+  <text x="84" y="115" text-anchor="middle" class="body" font-weight="700">NJOY2016</text>
+  <text x="84" y="129" text-anchor="middle" class="mono">GENDF (1968G)</text>
+  <text x="84" y="142" text-anchor="middle" class="mono">ERRORR (MF31/33/35)</text>
+  <text x="84" y="157" text-anchor="middle" class="sub" fill="#64748b">External Oracle</text>
+
+  <!-- Arrow 0 -> 1 -->
+  <line x1="148" y1="101" x2="177" y2="101" stroke="#141414" stroke-width="1.25" marker-end="url(#arr)"/>
+
+  <!-- STAGE 1: Service A (OxCaml) -->
+  <rect x="180" y="36" width="194" height="130" fill="#ffffff" stroke="#0f3460" stroke-width="1.35"/>
+  <rect x="180" y="36" width="194" height="22" fill="#e8eef6" stroke="#0f3460" stroke-width="1.0"/>
+  <text x="277" y="51" text-anchor="middle" class="title" fill="#0f3460">Service A · OxCaml 5.4.0+ox</text>
+  <text x="190" y="74" class="body">• Phantom units (<tspan class="mono">'u qty</tspan>) &amp; <tspan class="mono">src/dst</tspan> idx</text>
+  <text x="190" y="90" class="body">• Coupled 10-region 1968G → 33G</text>
+  <text x="190" y="106" class="body">• Bondarenko σ₀ + VW SPH + QR cov.</text>
+  <text x="190" y="122" class="body">• <tspan class="mono">portable</tspan> domains · deterministic I/O</text>
+  <text x="190" y="138" class="body">• 5 mandatory physical invariants</text>
+  <line x1="190" y1="147" x2="364" y2="147" stroke="#cbd5e1" stroke-width="0.7"/>
+  <text x="277" y="159" text-anchor="middle" class="sub" fill="#0f3460">Type-Checked Data Pipeline</text>
+
+  <!-- Arrow 1 -> 2 (SHA-256 Boundary) -->
+  <line x1="374" y1="101" x2="454" y2="101" stroke="#141414" stroke-width="1.35" marker-end="url(#arr)"/>
+  <rect x="380" y="72" width="66" height="23" fill="#ffffff" stroke="#0f3460" stroke-width="0.8"/>
+  <text x="413" y="82" text-anchor="middle" class="edge">SHA-256</text>
+  <text x="413" y="92" text-anchor="middle" class="edge2">bundle.h5</text>
+  <text x="413" y="116" text-anchor="middle" class="edge2">Schema 2.0</text>
+
+  <!-- STAGE 2: Service B Core (Rust) -->
+  <rect x="457" y="36" width="212" height="130" fill="#ffffff" stroke="#0f3460" stroke-width="1.35"/>
+  <rect x="457" y="36" width="212" height="22" fill="#e8eef6" stroke="#0f3460" stroke-width="1.0"/>
+  <text x="563" y="51" text-anchor="middle" class="title" fill="#0f3460">Service B · Rust Core Solvers</text>
+  <rect x="466" y="65" width="194" height="40" fill="#f1f5f9" stroke="#0f3460" stroke-width="0.9"/>
+  <text x="563" y="78" text-anchor="middle" class="sub" fill="#0f3460">atome-kernel (zero-I/O proved core)</text>
+  <text x="563" y="91" text-anchor="middle" class="body"><tspan font-weight="700">295 Creusot/Why3</tspan> (C1–C41) · <tspan font-weight="700">35 Kani f64</tspan></text>
+  <text x="563" y="102" text-anchor="middle" class="mono">mesh, BSR, Marshak, odCMFD, TH, UQ</text>
+  <text x="467" y="121" class="body">• SP₃ / Trigonal-Z NEM / DGFEM-P1 S<tspan dy="2" font-size="7.5">N</tspan><tspan dy="-2"> P</tspan><tspan dy="2" font-size="7.5">3</tspan></text>
+  <text x="467" y="136" class="body">• Exact discrete adjoint, CRAM-16, PCQM</text>
+  <text x="467" y="151" class="body">• Wire-wrapped TH &amp; Voronoi cutouts</text>
+
+  <!-- Arrow 2 -> 3 (CheckedLaunch Boundary) -->
+  <line x1="669" y1="101" x2="736" y2="101" stroke="#141414" stroke-width="1.35" marker-end="url(#arr)"/>
+  <rect x="674" y="72" width="56" height="23" fill="#ffffff" stroke="#0f3460" stroke-width="0.8"/>
+  <text x="702" y="82" text-anchor="middle" class="edge">104/104</text>
+  <text x="702" y="92" text-anchor="middle" class="edge2">Checked</text>
+  <text x="702" y="116" text-anchor="middle" class="edge2">Launch</text>
+
+  <!-- STAGE 3: GPU Execution (Standalone CUDA) -->
+  <rect x="739" y="36" width="161" height="130" fill="#ffffff" stroke="#0f3460" stroke-width="1.35"/>
+  <rect x="739" y="36" width="161" height="22" fill="#e8eef6" stroke="#0f3460" stroke-width="1.0"/>
+  <text x="819.5" y="51" text-anchor="middle" class="title" fill="#0f3460">GPU · Standalone .cu</text>
+  <text x="748" y="74" class="body">• Hand-written C++20 kernels</text>
+  <text x="748" y="90" class="body" font-weight="700">• Zero cuSPARSE / cuBLAS</text>
+  <text x="748" y="106" class="body">• 2-pass deterministic sums</text>
+  <text x="748" y="122" class="body">• C++20 <tspan class="mono">-ffp-contract=off</tspan></text>
+  <text x="748" y="137" class="body">  mirror + CPU oracle (≤10<tspan dy="-3" font-size="7">−14</tspan><tspan dy="3">)</tspan></text>
+  <line x1="748" y1="147" x2="891" y2="147" stroke="#cbd5e1" stroke-width="0.7"/>
+  <text x="819.5" y="159" text-anchor="middle" class="sub" fill="#0f3460">Blackwell sm_120</text>
+
+  <!-- Vertical dashed dependency connectors from Pipeline down to TCB -->
+  <line x1="277" y1="166" x2="277" y2="196" stroke="#64748b" stroke-width="1.0" stroke-dasharray="3,2" marker-end="url(#arr-muted)"/>
+  <line x1="563" y1="166" x2="563" y2="196" stroke="#64748b" stroke-width="1.0" stroke-dasharray="3,2" marker-end="url(#arr-muted)"/>
+  <line x1="819.5" y1="166" x2="819.5" y2="196" stroke="#64748b" stroke-width="1.0" stroke-dasharray="3,2" marker-end="url(#arr-muted)"/>
+
+  <!-- BOTTOM BAND: Explicit Trusted Computing Base (Dashed Boundary) -->
+  <rect x="10" y="198" width="900" height="84" fill="#ffffff" stroke="#991b1b" stroke-width="1.25" stroke-dasharray="6,3"/>
+  <rect x="10" y="198" width="295" height="17" fill="#fef2f2" stroke="#991b1b" stroke-width="0.8"/>
+  <text x="18" y="210" class="tag" fill="#991b1b">EXPLICIT TRUSTED COMPUTING BASE (TCB)</text>
+
+  <!-- TCB Column 1 -->
+  <text x="22" y="232" class="sub" fill="#7f1d1d">Data &amp; External Oracles</text>
+  <text x="22" y="247" class="body">• <tspan class="mono">oxcaml</tspan> compiler &amp; runtime</text>
+  <text x="22" y="261" class="body">• <tspan class="mono">libhdf5</tspan> + thin C23 shim (SHA-256 gated)</text>
+  <text x="22" y="275" class="body">• NJOY2016 &amp; OpenMC 0.15.3 CE oracles</text>
+
+  <line x1="330" y1="220" x2="330" y2="276" stroke="#e2e8f0" stroke-width="0.9"/>
+
+  <!-- TCB Column 2 -->
+  <text x="345" y="232" class="sub" fill="#7f1d1d">Compiler &amp; Proof Infrastructure</text>
+  <text x="345" y="247" class="body">• <tspan class="mono">rustc</tspan> / LLVM (strict IEEE-754, overflow checks)</text>
+  <text x="345" y="261" class="body">• Creusot → Why3 translation pipeline</text>
+  <text x="345" y="275" class="body">• SMT solvers (Alt-Ergo, Z3, CVC5) &amp; CBMC</text>
+
+  <line x1="646" y1="220" x2="646" y2="276" stroke="#e2e8f0" stroke-width="0.9"/>
+
+  <!-- TCB Column 3 -->
+  <text x="661" y="232" class="sub" fill="#7f1d1d">GPU Runtime &amp; Hardware</text>
+  <text x="661" y="247" class="body">• <tspan class="mono">cudarc</tspan> FFI &amp; NVRTC/PTXAS JIT</text>
+  <text x="661" y="261" class="body">• <tspan class="mono">--fmad=false</tspan> on bit-matched coarse ops</text>
+  <text x="661" y="275" class="body">• CUDA driver &amp; Blackwell <tspan class="mono">sm_120</tspan> silicon</text>
+</svg>

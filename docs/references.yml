@@ -773,6 +773,28 @@ vanhattum2022:
     type: proceedings
     title: "2022 IEEE/ACM 44th International Conference on Software Engineering: Software Engineering in Practice (ICSE-SEIP)"
 
+delmas2026:
+  type: article
+  author:
+    - Delmas, Rémi
+    - Hassan, Zyad
+    - Hu, Qinheping
+    - Kumar, Rahul
+    - Monteiro, Felipe R.
+    - Nguyen, Thanh
+    - Palacios, Adrián
+    - Val, Celina
+    - Tautschnig, Michael
+    - Adam, Justus
+    - Schwartz-Narbonne, Daniel
+    - Zech, Carolyn
+  title: "Kani: A Model Checker for Rust"
+  date: 2026
+  note: "arXiv:2607.01504"
+  parent:
+    type: proceedings
+    title: "Proceedings of the IEEE/ACM International Conference on Automated Software Engineering (ASE 2026), Industry Showcase Track"
+
 wilks1941:
   type: article
   author:
@@ -917,12 +939,13 @@ garcia2019_flux:
     - Faure, Bastien
   title: Flux distribution of the Superphénix start-up core for the validation of neutronic codes
   date: 2019
+  page-range: "889-899"
   serial-number:
     doi: "10.1016/j.anucene.2019.06.066"
   parent:
     type: periodical
     title: Annals of Nuclear Energy
-    volume: "134"
+    volume: "133"
 
 guo2019:
   type: article
@@ -936,12 +959,13 @@ guo2019:
     - Rimpault, Gérald
   title: "Advanced method for neutronic simulation of control rods in sodium fast reactors: Numerical and experimental validation"
   date: 2019
+  page-range: "90-100"
   serial-number:
-    doi: "10.1016/j.anucene.2018.11.047"
+    doi: "10.1016/j.anucene.2019.01.042"
   parent:
     type: periodical
     title: Annals of Nuclear Energy
-    volume: "126"
+    volume: "129"
 
 faure2018:
   type: article
@@ -953,6 +977,7 @@ faure2018:
     - Buiron, Laurent
   title: "Neutronic calculation of an axially heterogeneous ASTRID fuel assembly with APOLLO3: Analysis of biases and foreseen improvements"
   date: 2018
+  page-range: "88-104"
   serial-number:
     doi: "10.1016/j.anucene.2018.01.026"
   parent:
@@ -1044,3 +1069,307 @@ schneider2016:
     type: proceedings
     title: "Proceedings of PHYSOR 2016: Unifying Theory and Experiments in the 21st Century"
     location: Sun Valley, ID
+
+williams2009_roofline:
+  type: article
+  author:
+    - Williams, Samuel
+    - Waterman, Andrew
+    - Patterson, David
+  title: "Roofline: An Insightful Visual Performance Model for Multicore Architectures"
+  date: 2009
+  page-range: "65-76"
+  serial-number:
+    doi: "10.1145/1498765.1498785"
+  parent:
+    type: periodical
+    title: Communications of the ACM
+    volume: "52"
+    issue: "4"
+
+abdelfattah2021_mixed:
+  type: article
+  author:
+    - Abdelfattah, Ahmad
+    - Anzt, Hartwig
+    - Boman, Erik G.
+    - Carson, Erin
+    - Cojean, Terry
+    - Dongarra, Jack
+    - Fox, Alyson
+    - Gates, Mark
+    - Higham, Nicholas J.
+    - Li, Xiaoye S.
+    - Loe, Jennifer
+    - Luszczek, Piotr
+    - Pranesh, Srikara
+    - Rajamanickam, Sivasankaran
+    - Ribizel, Tobias
+    - Smith, Barry F.
+    - Swirydowicz, Kasia
+    - Thomas, Stephen
+    - Tomov, Stanimire
+    - Tsai, Yaohung M.
+    - Yang, Ulrike Meier
+  title: A survey of numerical linear algebra methods utilizing mixed-precision arithmetic
+  date: 2021
+  page-range: "344-369"
+  serial-number:
+    doi: "10.1177/10943420211003313"
+  parent:
+    type: periodical
+    title: International Journal of High Performance Computing Applications
+    volume: "35"
+    issue: "4"
+
+ozaki2012:
+  type: article
+  author:
+    - Ozaki, Katsuhisa
+    - Ogita, Takeshi
+    - Oishi, Shin'ichi
+    - Rump, Siegfried M.
+  title: Error-free transformations of matrix multiplication by using fast routines of matrix multiplication and its applications
+  date: 2012
+  page-range: "95-118"
+  serial-number:
+    doi: "10.1007/s11075-011-9478-1"
+  parent:
+    type: periodical
+    title: Numerical Algorithms
+    volume: "59"
+    issue: "1"
+
+reed1973:
+  type: report
+  author:
+    - Reed, William H.
+    - Hill, T. R.
+  title: Triangular Mesh Methods for the Neutron Transport Equation
+  publisher:
+    name: Los Alamos Scientific Laboratory
+    location: Los Alamos, NM
+  date: 1973
+  serial-number:
+    serial: "LA-UR-73-479"
+
+lewis1984:
+  type: book
+  author:
+    - Lewis, Elmer E.
+    - Miller, Warren F.
+  title: Computational Methods of Neutron Transport
+  publisher:
+    name: John Wiley & Sons
+    location: New York
+  date: 1984
+  serial-number:
+    isbn: "978-0-471-09245-2"
+
+
+# --- Added 2026-12-22 (ATG/Tensor, Formal Verification & GPU Monte Carlo references) ---
+
+oseledets2011:
+  type: article
+  author:
+    - Oseledets, Ivan V.
+  title: Tensor-Train Decomposition
+  date: 2011
+  page-range: "2295-2317"
+  serial-number:
+    doi: "10.1137/090752286"
+  parent:
+    type: periodical
+    title: SIAM Journal on Scientific Computing
+    volume: "33"
+    issue: "5"
+
+ootomo2024:
+  type: article
+  author:
+    - Ootomo, Hiroyuki
+    - Ozaki, Katsuhisa
+    - Yokota, Rio
+  title: DGEMM on integer matrix multiplication unit
+  date: 2024
+  page-range: "297-313"
+  serial-number:
+    doi: "10.1177/10943420241239588"
+  parent:
+    type: periodical
+    title: The International Journal of High Performance Computing Applications
+    volume: "38"
+    issue: "4"
+
+barlow1972:
+  type: book
+  author:
+    - Barlow, Richard E.
+    - Bartholomew, David J.
+    - Bremner, J. M.
+    - Brunk, H. D.
+  title: "Statistical Inference under Order Restrictions: The Theory and Application of Isotonic Regression"
+  publisher:
+    name: John Wiley & Sons
+    location: London and New York
+  date: 1972
+  serial-number:
+    isbn: "978-0-471-04970-8"
+
+feng2026_atg:
+  type: misc
+  author:
+    - Feng, Pengbin
+  title: Arithmetic Tensor Geometry and the Cost of Sharing Information
+  date: 2026
+  publisher: "arXiv:2612.21913"
+  url: "https://arxiv.org/abs/2612.21913"
+  note: "arXiv:2612.21913"
+
+boldo2011_flocq:
+  type: article
+  author:
+    - Boldo, Sylvie
+    - Melquiond, Guillaume
+  title: "Flocq: A Unified Library for Proving Floating-Point Algorithms in Coq"
+  date: 2011
+  page-range: "243-252"
+  serial-number:
+    doi: "10.1109/ARITH.2011.40"
+  parent:
+    type: proceedings
+    title: 2011 IEEE 20th Symposium on Computer Arithmetic (ARITH)
+
+appel2024_vcfloat2:
+  type: article
+  author:
+    - Appel, Andrew W.
+    - Kellison, Ariel E.
+  title: "VCFloat2: Floating-Point Error Analysis in Coq"
+  date: 2024
+  page-range: "14-29"
+  serial-number:
+    doi: "10.1145/3636501.3636953"
+  parent:
+    type: proceedings
+    title: Proceedings of the 13th ACM SIGPLAN International Conference on Certified Programs and Proofs (CPP 2024)
+
+kellison2023_laproof:
+  type: article
+  author:
+    - Kellison, Ariel E.
+    - Appel, Andrew W.
+    - Tekriwal, Mohit
+    - Bindel, David
+  title: "LAProof: A Library of Formal Proofs of Accuracy and Correctness for Linear Algebra Programs"
+  date: 2023
+  serial-number:
+    doi: "10.1109/ARITH58626.2023.00021"
+  parent:
+    type: proceedings
+    title: 2023 IEEE 30th Symposium on Computer Arithmetic (ARITH)
+
+ho2022_aeneas:
+  type: article
+  author:
+    - Ho, Son
+    - Protzenko, Jonathan
+  title: "Aeneas: Rust Verification by Functional Translation"
+  date: 2022
+  serial-number:
+    doi: "10.1145/3547647"
+  parent:
+    type: proceedings
+    title: Proceedings of the ACM on Programming Languages (ICFP)
+
+cogumbreiro2021_faial:
+  type: article
+  author:
+    - Cogumbreiro, Tiago
+    - Lange, Julien
+    - Liew Rong, Dennis
+    - Zicarelli, Hannah
+  title: "Checking Data-Race Freedom of GPU Kernels, Compositionally"
+  date: 2021
+  page-range: "403-426"
+  serial-number:
+    doi: "10.1007/978-3-030-81685-8_19"
+  parent:
+    type: proceedings
+    title: "Computer Aided Verification (CAV 2021), Lecture Notes in Computer Science 12759"
+    publisher: Springer
+
+woodcock1965:
+  type: article
+  author:
+    - Woodcock, E. R.
+    - Murphy, T.
+    - Hemmings, P. J.
+    - Longworth, T. C.
+  title: Techniques used in the GEM code for Monte Carlo neutronics calculations in reactors and other systems of complex geometry
+  date: 1965
+  page-range: "557-579"
+  parent:
+    type: proceedings
+    title: Proceedings of the Conference on the Application of Computing Methods to Reactor Problems (ANL-7050)
+    publisher: Argonne National Laboratory
+
+leppanen2015_serpent:
+  type: article
+  author:
+    - Leppänen, Jaakko
+    - Pusa, Maria
+    - Viitanen, Tuomas
+    - Valtavirta, Ville
+    - Kaltiaisenaho, Toni
+  title: "The Serpent Monte Carlo code: Status, development and applications in 2013"
+  date: 2015
+  page-range: "142-150"
+  serial-number:
+    doi: "10.1016/j.anucene.2014.08.024"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "82"
+
+hamilton2019_shift:
+  type: article
+  author:
+    - Hamilton, Steven P.
+    - Evans, Thomas M.
+  title: Continuous-energy Monte Carlo neutron transport on GPUs in the Shift code
+  date: 2019
+  page-range: "236-247"
+  serial-number:
+    doi: "10.1016/j.anucene.2019.01.012"
+  parent:
+    type: periodical
+    title: Annals of Nuclear Energy
+    volume: "128"
+
+tramm2022_openmc_gpu:
+  type: article
+  author:
+    - Tramm, John R.
+    - Romano, Paul K.
+    - Doerfert, Johannes
+    - Lund, Andrew
+    - Shriwise, Patrick
+    - Siegel, Andrew R.
+    - Ridley, Gavin
+    - Pastrello, Alessandro
+  title: Toward Portable GPU Acceleration of the OpenMC Monte Carlo Particle Transport Code
+  date: 2022
+  serial-number:
+    doi: "10.13182/PHYSOR22-37847"
+  parent:
+    type: proceedings
+    title: Proceedings of PHYSOR 2022
+
+openmc0153:
+  type: misc
+  author:
+    - OpenMC Development Team
+  title: "OpenMC v0.15.3 — Open-Source Monte Carlo Particle Transport Code (Release Documentation and Source)"
+  date: 2025
+  url: "https://github.com/openmc-dev/openmc/releases/tag/v0.15.3"

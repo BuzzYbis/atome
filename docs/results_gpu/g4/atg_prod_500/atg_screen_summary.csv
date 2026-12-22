@@ -1,0 +1,2 @@
+total_replicas,pilot_replicas,verified_extra,total_exact,exact_frac,tt_perm,tt_ranks,tt_ratio,tt_accepted,tt_ey_bound,loo_rms_k_pcm,loo_rms_tfuel_k,pilot_k_std_pcm,exact_k_std_pcm,exact_t_f95_upper_k,wilks_bound_exact,pilot_wall_s,screen_wall_s,verify_wall_s,total_wall_s
+500,59,52,111,0.2220,"[1 0 2]","[7 8]",25.040,true,5.029e-5,329.299,14.240,815.937,800.737,2994.393,true,70.045,0.0355,62.941,138.992

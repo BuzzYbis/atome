@@ -1,0 +1,5 @@
+mode,regime,total_replicas,exact_solves,wall_s,peak_vram_gib,k_std_pcm,t_f95_upper_k
+wave4,regime_a,93,93,320.227,72.717,825.77,3075.25
+atg_screen,regime_a,93,64,225.259,72.717,820.55,3075.25
+wave4,regime_b,93,93,115.327,61.373,826.49,2994.39
+atg_screen,regime_b,93,64,80.221,33.654,821.24,2994.39

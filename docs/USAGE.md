@@ -88,22 +88,22 @@ All simulation, inspection, and benchmark commands below run directly from the r
 | `make spx-bench` | **M7a (`spx-bench`):** Full 919-SA 3D Superphénix Start-Up Part I benchmark into `$(OUT_DIR)/spx_bench` (accepts `BUNDLE`, `SUBDIVISION`, `NZ`, `SECTOR120`, `FAST`) |
 | `make oecd-sfr-bench` | **M7a (`oecd-sfr-bench`):** OECD/NEA SFR 3-core burnup benchmark (`60x60` RZ full / `20x20` RZ with `FAST=1`) into `$(OUT_DIR)/oecd_sfr_bench` |
 | `make phenix-crw-bench` | **M7a (`phenix-crw-bench`):** Superphénix `-25 pcm` NRI relaxation + Phénix EOL CRW (`w_pad = 0.5` vs `0.0`, optional `FAST=1`) into `$(OUT_DIR)/phenix_crw_bench` |
-| `make m7a-scorecard` | **M7a (`m7a-scorecard`):** Runs `spx-bench` + `oecd-sfr-bench` + `phenix-crw-bench` and writes SHA-256 `scorecard.json` into `$(OUT_DIR)/m7a_scorecard` (accepts `BUNDLE`, `SUBDIVISION`, `NZ`, `SECTOR120`, `FAST`) |
-| `make m7b-bench` | **M7b (`m7b-bench`):** Trigonal-$Z$ NEM $h$-convergence, `1G`/`2G` `odCMFD` on 33-group ECCO-33, 919-SA `Tri(2)` / `60L Tri(1)` validation, and `AxialRodWeights` rod-cusping sweep into `$(OUT_DIR)/m7b_validation` (`FAST=1` optional) |
-| `make m8a-bench` | **M8a (`m8a-bench`):** 546-/186-subchannel Cheng–Todreas wire-wrap `DASSH` mixing verification & full 919-SA Superphénix Tier 2a hot-assembly zoom (`941 + N_hot * 271` explicit pins) into `$(OUT_DIR)/m8a_bench` (optional `NHOT=1..7`, `FAST=1`) |
+| `make spx-scorecard` | (`spx-scorecard`) Runs `spx-bench` + `oecd-sfr-bench` + `phenix-crw-bench` and writes SHA-256 `scorecard.json` into `$(OUT_DIR)/m7a_scorecard` (accepts `BUNDLE`, `SUBDIVISION`, `NZ`, `SECTOR120`, `FAST`) |
+| `make nem-cmfd-bench` | (`nem-cmfd-bench`) Trigonal-$Z$ NEM $h$-convergence, `1G`/`2G` `odCMFD` on 33-group ECCO-33, 919-SA `Tri(2)` / `60L Tri(1)` validation, and `AxialRodWeights` rod-cusping sweep into `$(OUT_DIR)/m7b_validation` (`FAST=1` optional) |
+| `make subchannel-bench` | (`subchannel-bench`) 546-/186-subchannel Cheng–Todreas wire-wrap `DASSH` mixing verification & full 919-SA Superphénix Tier 2a hot-assembly zoom (`941 + N_hot * 271` explicit pins) into `$(OUT_DIR)/m8a_bench` (optional `NHOT=1..7`, `FAST=1`) |
 | `make report-assets` | (`report-assets`) Runs the complete M0–M7b CPU suite (`PRECISION=standard` by default, or `fine`/`ultra`/`extreme`) staged cleanly into `$(RESULTS_DIR)` (`docs/results`), writing `precision_config.csv` and stripping heavy `.vtu`/`.pvd` files |
 | `make report-assets-gpu` | (`report-assets-gpu`, `--features cuda`) Runs the complete **M0–M8c** suite sequentially on CUDA (`GPU_PRECISION=ultra` by default) into `$(GPU_RESULTS_DIR)/$(GPU_SLOT)`, writing `m0_m8_suite.csv`, `precision_config.csv`, per-stage SVGs/CSVs, `m8b_summary.csv` and `m8c_bench/m8c_summary.csv` (`M8C_REPORT_STAGES=none` skips M8c) |
-| `make m0-m1-verify` | **M0–M1 (`m0-m1-verify`):** Verifies Creusot/Kani contract baseline, `JEFF`/bundle SHA-256 checksums, Bondarenko Doppler monotonicity, and 2-group $k_\infty$ parity into `$(OUT_DIR)/m0_m1` |
+| `make verify-contracts` | (`verify-contracts`) Verifies Creusot/Kani contract baseline, `JEFF`/bundle SHA-256 checksums, Bondarenko Doppler monotonicity, and 2-group $k_\infty$ parity into `$(OUT_DIR)/m0_m1` |
 | `make inspect-bundle BUNDLE=<dir>` | (`inspect-bundle`) Validates `manifest.json` + `bundle.h5` SHA-256 checksums and prints energy groups, temperatures, and nuclide counts |
 | `make verify-2g-kinf BUNDLE=<dir>` | (`verify-2g-kinf`) Checks analytic infinite-medium 2-group $k_\infty$ consistency on a `NuclearDataBundle` |
 | `make dump-oracle` | (`dump-oracle`) Exports SHA-256-sealed FP64 CPU-oracle parity fixtures into `$(ORACLE_DIR)` (`export/cpu_oracle` by default; `FAST=1` optional) |
 | `make cuda-verify-oracle` | (`cuda-verify-oracle`) Verifies all 4 Blackwell GPU kernel suites (`SpMV`, `SP3` + `117,493` pins, `CRAM-16`, `M8a` subchannel) against `$(ORACLE_DIR)` (`--features cuda`) |
 | `make uq-ensemble` / `make uq-ensemble-gpu` | **M8c (`uq-ensemble`):** 59-replica ensembles on the synthetic ECCO-33 `Hex1` core (`UQ_MODE=fixed\|critical\|sweep`; GPU `UQ_BACKEND=gpu\|gpu-batched`, `UQ_LANES`) into `$(OUT_DIR)/uq_<mode>[_<backend>]` (`uq_replicas.csv`, `uq_summary.csv` with Wilks 95/95 bounds and Spearman ranks) |
-| `make m8c-bench` / `make m8c-bench-gpu` | **M8c (`m8c-bench`):** the Superphénix 33G SCP S-curve as one batch (independent vs batched, parity), the 59-run coupled steady-state BEPU (nuclear data + TH closures; `BUNDLE` with `/uq/covariances/` uses the `JEFF-3.3` covariances) and the 59-run 100 s CRW + ULOF transient BEPU (fan charts) into `$(OUT_DIR)/m8c_bench[_gpu]` (`M8C_STAGES=scurve,steady,transient`, `M8C_LANES`; `PRECISION=fast` for a quick CPU run) |
-| `make m8c-replot` | Redraws every M8c figure under `docs/results_gpu/` (all slots and tiers: S-curve, steady CDFs with nominal and Wilks bounds, shaded transient envelopes) from the CSVs next to it, with no solve. Run it after unpacking a GPU archive produced by an older commit, so its figures take the current report style. Equivalent: `atome-cli m8c-replot <m8c_bench dir> [...]`. |
-| `make m8b-bench` | **M8b (`m8b-bench`):** GPU `SP3` CMFD forward+adjoint + `117,493`-pin reconstruction + batched `CRAM-16` + full-core Tier 2b subchannel/pin `TDMA` into `$(OUT_DIR)/m8b_bench` (`GPU_PRECISION=ultra` default, `FULL_117K=1`, `FAST=1`) |
+| `make bepu-bench` / `make bepu-bench-gpu` | (`bepu-bench`) the Superphénix 33G SCP S-curve as one batch (independent vs batched, parity), the 59-run coupled steady-state BEPU (nuclear data + TH closures; `BUNDLE` with `/uq/covariances/` uses the `JEFF-3.3` covariances) and the 59-run 100 s CRW + ULOF transient BEPU (fan charts) into `$(OUT_DIR)/m8c_bench[_gpu]` (`BEPU_STAGES=scurve,steady,transient`, `BEPU_LANES`; `PRECISION=fast` for a quick CPU run) |
+| `make bepu-replot` | Redraws every BEPU figure under `docs/results_gpu/` (all slots and tiers: S-curve, steady CDFs with nominal and Wilks bounds, shaded transient envelopes) from the CSVs next to it, with no solve. Run it after unpacking a GPU archive produced by an older commit, so its figures take the current report style. Equivalent: `atome-cli bepu-replot <m8c_bench dir> [...]`. |
+| `make gpu-kernels-bench` | (`gpu-kernels-bench`) GPU `SP3` CMFD forward+adjoint + `117,493`-pin reconstruction + batched `CRAM-16` + full-core Tier 2b subchannel/pin `TDMA` into `$(OUT_DIR)/m8b_bench` (`GPU_PRECISION=ultra` default, `FULL_117K=1`, `FAST=1`) |
 | `make pack-gpu-results` | Archives `$(GPU_RESULTS_DIR)/$(GPU_SLOT)` cleanly into `export/atome_gpu_$(GPU_SLOT).tar.gz` for transferring Colab GPU results back to macOS |
-| `make colab-jeff33-dry-run` | Previews zero-Python Colab High-RAM CPU `JEFF-3.3` ECCO-33 + OpenMC Tier 1 bundle build (`scripts/colab_jeff33_pipeline.sh`) |
+| `make colab-jeff33-dry-run` | Previews Colab High-RAM CPU `JEFF-3.3` ECCO-33 + OpenMC Tier 1 bundle build (`scripts/colab_jeff33_pipeline.sh`) |
 | `make colab-jeff33` | Runs that pipeline (`JEFF33_FLAGS="--fetch-endf --install-njoy --with-covariances"` by default: downloads `JEFF33-n.tgz` from the OECD NEA data repository (CC-BY-4.0), builds `NJOY2016`, runs `GROUPR` + `ERRORR`, and writes a schema `2.0.0` bundle with `/uq/covariances/`) |
 
 #### Precision Presets & Granular Make Variables (`PRECISION`, `GPU_PRECISION`)
@@ -126,7 +126,7 @@ Both CPU targets (`PRECISION ?= standard`) and CUDA targets (`GPU_PRECISION ?= u
 - `ORACLE_DIR=<dir>`: Destination root for `make dump-oracle` and `make cuda-verify-oracle` (defaults to `export/cpu_oracle`).
 - `PTX_CACHE_DIR=<dir>`: Persistent SHA-256-keyed NVRTC `.ptx` cache directory for `--features cuda` runs (defaults to `export/ptx_cache`).
 - `PRECISION=fast|standard|fine|ultra|extreme`: CPU preset across M2–M8a (defaults to `standard`).
-- `GPU_PRECISION=fast|standard|fine|ultra|extreme`: GPU preset for `m8b-bench` / `report-assets-gpu` / `report-gpu` (defaults to `ultra`).
+- `GPU_PRECISION=fast|standard|fine|ultra|extreme`: GPU preset for `gpu-kernels-bench` / `report-assets-gpu` / `report-gpu` (defaults to `ultra`).
 - `GPU_SLOT=l4|a100|g4|h100` / `GPU_DEVICE=<N>`: Target GPU report directory and CUDA ordinal (`0`).
 - `HEX_SUBDIV=<N>` / `SUBDIVISION=hex1|tri1|tri2`: Planar assembly discretization (`hex1` = 1 cell/hex, `tri1` = 6 triangles/hex, `tri2` = 24 triangles/hex).
 - `NZ=<N>`, `RZ_NR=<N>`, `RZ_NZ=<N>`: Axial planes across 3D Hex/TH stacks and RZ mesh resolution.
@@ -134,11 +134,11 @@ Both CPU targets (`PRECISION ?= standard`) and CUDA targets (`GPU_PRECISION ?= u
 - `BURNUP_STEPS=<N>`, `TRANSIENT_STEPS=<N>`, `SCURVE_POINTS=<N>`, `NHOT=<1..358>`, `CRAM_ZONES=<N>`: Granular depletion, BDF-2, S-curve, Tier 2a zoom, and batched CRAM-16 zone overrides.
 - `K_TOL=<f64>`, `FLUX_TOL=<f64>`, `TH_TOL=<f64>`: Override criticality, flux, and TH convergence tolerances.
 - `SKIP_VTK=1`: Skip heavy `.vtu`/`.pvd` mesh exports when generating CSV/SVG reports only.
-- `FULL_117K=1`: Enable both `358` MOX (`97,018` pins) and `225` radial blanket (`20,475` pins) assemblies in `make m8b-bench` (`117,493` total explicit `TDMA` pins / `237,318` subchannels; forced on in `ultra`/`extreme` and `report-assets-gpu`).
+- `FULL_117K=1`: Enable both `358` MOX (`97,018` pins) and `225` radial blanket (`20,475` pins) assemblies in `make gpu-kernels-bench` (`117,493` total explicit `TDMA` pins / `237,318` subchannels; forced on in `ultra`/`extreme` and `report-assets-gpu`).
 - `BUNDLE=<bundle_dir>`: Load an external HDF5/JSON `NuclearDataBundle` (such as a 33-group `JEFF-3.3` bundle) instead of the built-in 2-group Superphénix v1.5 test deck.
 - `SECTOR120=1`: Solve the exact $120^\circ$ rotational $C_3$ sector (`307` assemblies); requires `SUBDIVISION=hex1` for coupled full-core TH.
 - `FAST=1`: Shorthand for `PRECISION=fast` / `GPU_PRECISION=fast`.
-- `M8C_STAGES=scurve,steady,transient` / `M8C_LANES=<1..64>`: Stages and batched lanes of `make m8c-bench[-gpu]`.
+- `BEPU_STAGES=scurve,steady,transient` / `BEPU_LANES=<1..64>`: Stages and batched lanes of `make bepu-bench[-gpu]`.
 - `M8C_REPORT_STAGES=scurve,steady,transient|none` / `M8C_REPORT_REPLICAS=<N>`: Trim the M8c stage of `make report-assets-gpu` (default: every stage, 59 replicas).
 - `JEFF33_FLAGS="..."`: Options of `make colab-jeff33` (`--fetch-endf`, `--install-njoy`, `--with-covariances`, `--skip-njoy`, `--skip-openmc`).
 
@@ -148,14 +148,14 @@ Run from the repository root:
 
 ```bash
 # 1. Quick smoke run (~seconds)
-make m0-m1-verify OUT_DIR=export/sim_out
+make verify-contracts OUT_DIR=export/sim_out
 make viz-demo PRECISION=fast OUT_DIR=export/sim_out
 make spx-bench PRECISION=fast NZ=10 OUT_DIR=export/sim_out
 
 # 2. High-precision CPU 919-SA 3D Superphenix (Tri(1) x 60L) + M7b suite
 make core-map
 make spx-bench PRECISION=fine OUT_DIR=export/sim_out
-make m7b-bench PRECISION=fine OUT_DIR=export/sim_out
+make nem-cmfd-bench PRECISION=fine OUT_DIR=export/sim_out
 
 # 3. Single-command full M0-M7b CPU regeneration into a custom directory (without heavy VTU exports)
 make report-assets PRECISION=standard SKIP_VTK=1 RESULTS_DIR=export/sim_out/all_results
@@ -174,7 +174,7 @@ tar -xzf atome_gpu_g4.tar.gz -C docs/results_gpu && make docs-bench
 - **Hardware Telemetry (`run_meta.csv`):** Every simulation writes `run_meta.csv` automatically with OS platform, CPU model, logical core count, RAM (GiB), GPU status, build profile, and wall-clock runtime (`ms`) for cross-machine comparisons.
 - **Controlling Thread Count (`RAYON_NUM_THREADS`):** By default Rayon uses all logical CPUs. On large Linux servers, sweep `RAYON_NUM_THREADS` to tune memory-bandwidth saturation:
   ```bash
-  RAYON_NUM_THREADS=16 make m7b-bench OUT_DIR=export/sim_out
+  RAYON_NUM_THREADS=16 make nem-cmfd-bench OUT_DIR=export/sim_out
   ```
   > [!NOTE]
   > Per-pin thermal-hydraulics solves, NEM face updates, and cross-section evaluations scale across all Rayon threads, whereas the inner Krylov SpMV, coarse-CMFD Krylov solver, and CMFD group-collapse loops currently cap slab partitioning (`4` slabs for SpMV/coarse Krylov, `8` for CMFD collapse) tuned for Apple Silicon memory bandwidth. Increasing `RAYON_NUM_THREADS` past `16`–`32` will improve pin-TH and NEM phases cleanly while dense Krylov bandwidth remains memory-bound.
@@ -260,7 +260,7 @@ make ci              # Full local CI script (scripts/ci.sh: Typst PDFs, Service 
 ```
 
 > [!NOTE]
-> On macOS, long `Makefile` gates (`creusot`, `creusot-prove`, `kani`, `kani-harness`, `m7a-scorecard`, `m7b-bench`, `report-assets`) automatically wrap execution in `caffeinate -is` (`KEEP_AWAKE`) so system idle sleep cannot stall multi-minute solver or proof runs. On Linux this expands to empty cleanly.
+> On macOS, long `Makefile` gates (`creusot`, `creusot-prove`, `kani`, `kani-harness`, `spx-scorecard`, `nem-cmfd-bench`, `report-assets`) automatically wrap execution in `caffeinate -is` (`KEEP_AWAKE`) so system idle sleep cannot stall multi-minute solver or proof runs. On Linux this expands to empty cleanly.
 
 ### 4. Formal Verification (`Creusot` & `Kani`)
 
@@ -391,12 +391,12 @@ make release-cuda        # Release build of atome-cli with --no-default-features
 make cuda-probe          # Probe attached NVIDIA GPU, CUDA driver/NVRTC & ECC status
 make dump-oracle         # Freeze SHA-256 CPU-oracle parity fixtures into $(ORACLE_DIR)
 make cuda-verify-oracle  # Verify GPU SpMV, SP3/117k-pins, CRAM-16 & Tier 2b TH against $(ORACLE_DIR)
-make m8b-bench GPU_PRECISION=ultra   # Run high-precision M8b GPU benchmark (Tri(2) x 40L, 8,192 CRAM zones, 117k TH)
+make gpu-kernels-bench GPU_PRECISION=ultra   # Run high-precision GPU kernels benchmark (Tri(2) x 40L, 8,192 CRAM zones, 117k TH)
 make report-assets-gpu GPU_SLOT=g4 GPU_PRECISION=ultra # Run full M0-M8b GPU suite into docs/results_gpu/g4
 make pack-gpu-results GPU_SLOT=g4                      # Archive docs/results_gpu/g4 -> export/atome_gpu_g4.tar.gz
 make report-gpu GPU_SLOT=l4                            # Run M0-M8b GPU suite + compile main_results.pdf & main_benchmarks.pdf
 make docs-bench                                        # Recompile main_results.pdf & main_benchmarks.pdf from docs/results{,_gpu}/*
-make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-3.3 bundle pipeline
+make colab-jeff33-dry-run # Preview NJOY2016 + headless OpenMC JEFF-3.3 bundle pipeline
 ```
 
 #### Two-Stage Colab Workflow (High-RAM CPU `JEFF-3.3` $\to$ Blackwell RTX `sm_120`)
@@ -411,7 +411,7 @@ make colab-jeff33-dry-run # Preview zero-Python NJOY2016 + headless OpenMC JEFF-
    ```bash
    make bootstrap BOOTSTRAP_FLAGS="--verify"
    make cuda-verify-oracle BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v15
-   make m8b-bench BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v15 FULL_117K=1
+   make gpu-kernels-bench BUNDLE=/content/atome_local/bundles/spx_jeff33_ecco33_v15 FULL_117K=1
    ```
    The bundle is on Stage A's local disk (`/content/atome_local`, not Drive). Run Stage B in the same runtime, or copy the bundle folder to the GPU runtime first.
 
@@ -448,6 +448,6 @@ make clean-all   # Runs make clean + make clean-opam (also keeps service_a/_opam
 > Never delete `service_a/_opam` or run `opam switch remove` unless you intend to recompile the OxCaml `5.4.0+ox` switch from source. Use `make clean-opam` for safe cache cleanup.
 
 Before pushing changes:
-1. Keep the repository **100% Python-free** (no Python scripts, helpers, or dependencies).
+1. Keep the repository self-contained in native compiled languages (OxCaml, Rust, CUDA C++20) and POSIX shell/awk utilities.
 2. Respect strict layering: `atome-io` is the sole bundle IO boundary; keep all physics crates pure and safe (no `unsafe` outside [`service_b/crates/atome-io/src/hdf5.rs`](../service_b/crates/atome-io/src/hdf5.rs) and isolated [`service_b/crates/atome-cuda`](../service_b/crates/atome-cuda)).
 3. Verify `make check`, `make portable-check`, and `make cuda-check` pass; run `make kani` when modifying `atome-kernel` or `atome-data`, and `make docs` when editing Typst documentation.

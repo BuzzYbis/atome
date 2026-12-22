@@ -1,2 +1,2 @@
 regime,mesh_label,cells,groups,replicas,failed,lanes,batches,backend,th_tier,total_vram_gib,vram_before_gib,vram_during_gib,vram_after_gib,peak_vram_gib,peak_vram_gb,th_chunk_cores,picard_iters_total,wall_s,neutronics_s,th_s,parity_abs_dk,strict_g4
-regime_a,Tri(1)x40L,220560,33,59,0,32,2,gpu,tier2b_gpu_scaled,94.971,3.299,89.276,89.276,89.276,95.859,11,6,549.958,414.447,105.937,6.457749e-9,true
+regime_a,Tri(1)x40L,220560,33,93,0,32,3,gpu,tier2b_gpu_scaled,94.971,0.549,72.717,3.467,72.717,78.079,32,11,319.737,222.280,75.525,2.407175e-8,false

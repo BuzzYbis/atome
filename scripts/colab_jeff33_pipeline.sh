@@ -571,7 +571,9 @@ if [[ "${#NJOY_JOBS[@]}" -gt 0 ]]; then
         fi
       done
       njoy_pids=("${next_pids[@]+"${next_pids[@]}"}")
-      [[ "${#njoy_pids[@]}" -ge "${THREADS}" ]] && sleep 0.5
+      if [[ "${#njoy_pids[@]}" -ge "${THREADS}" ]]; then
+        sleep 0.5
+      fi
     done
     run_one_njoy_job "${job}" &
     njoy_pids+=("$!")

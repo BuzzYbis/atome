@@ -8,9 +8,9 @@
   short-title: "Cross-Hardware Benchmark Report",
   version: "v1.2",
   metadata-line: [ATOME-BENCH-01 (v1.2) · Multi-Architecture Performance, Oracle Parity & 5-Tier Precision Pareto (`make docs-bench`)],
-  authors: ("BuzzY_",),
+  authors: ("Ugo Gosso",),
   abstract: [
-    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) slots of `scripts/colab`: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (RTX PRO 6000, `sm_120`, `96 GB GDDR7`, FP64 at 1:64 of the FP32 rate, partly offset by narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`), which has not run yet: its columns read _Pending_. The `t4` slot (`sm_75`) only validates and has no column. Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, whose slots ran different code versions (Section 1), Section 5 presents the complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell across all `14` stages (`M0`--`M8c`) from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`, and Section 6 documents G4-exclusive `> 80 GiB` VRAM (`89.28 GiB` / `95.86 GB`) multi-lane `22`-nuclide `JEFF-3.3` BEPU scaling across Regime A (`32`-lane Tier 2b GPU TH) and Regime B (`59`-lane single-launch SP3). Authoritative physics derivations and primary `M0`--`M8c` verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
+    This benchmark report compares hardware efficiency, memory throughput, CPU-oracle numerical parity, and multi-tier precision-vs-speed scaling across the Apple M2 CPU baseline and four Google Colab NVIDIA CUDA (`--features cuda`, `cudarc >= 0.19.10`) slots of `scripts/colab`: *L4 Ada* (`sm_89`, `24 GB GDDR6`), *A100 Ampere* (`sm_80`, `40/80 GB HBM2e`, native 1:2 FP64), *G4 Blackwell* (RTX PRO 6000, `sm_120`, `96 GB GDDR7`, FP64 at 1:64 of the FP32 rate, partly offset by narrowed `f32` preconditioning), and *H100 Hopper* (`sm_90`, `80 GB HBM3`, `3.35 TB/s`), which has not run yet: its columns read _Pending_. The `t4` slot (`sm_75`) only validates and has no column. Cross-GPU tables auto-populate from `docs/results_gpu/{l4,a100,g4,h100}/`, whose slots ran different code versions (Section 1), Section 5 presents the complete 5-tier Pareto analysis (`fast` $arrow.r$ `standard` $arrow.r$ `fine` $arrow.r$ `ultra` $arrow.r$ `extreme`) on G4 Blackwell across all `14` stages (`M0`--`M8c`) from `docs/results_gpu/g4_tiers/`, quantifying wall-clock speedups alongside discretization accuracy gains relative to `extreme`, and Section 6 documents high-capacity multi-lane (`61.37`--`72.72 GiB`, `< 80 GB` H100-compatible) `93`-replica `22`-nuclide `JEFF-3.3` BEPU scaling across Regime A (`32`-lane Tier 2b GPU TH) and Regime B (`59`-lane concurrent SP3), plus Blackwell `f32`/`f64` preconditioner ablation and Nsight Compute (`ncu`) DRAM/L2 hardware counters. Authoritative physics derivations and primary `M0`--`M8c` verification results live in `ATOME-REPORT-01` (`main_results.pdf`), and novice schematic walkthroughs live in `ATOME-GUIDE-01` (`main_guide.pdf`).
   ],
   nomenclature: none,
   compact-layout: true,
@@ -62,6 +62,7 @@
 #let hero-a-par = csv("results_gpu/g4/g4_hero/regime_a/parity_check.csv").at(1)
 #let hero-b-par = csv("results_gpu/g4/g4_hero/regime_b/parity_check.csv").at(1)
 #let jeff33-summary = csv("results_gpu/g4/m8c_jeff33/m8c_summary.csv").at(1)
+#let precond-rows = csv("results_gpu/g4/precond_ablation/precond_ablation.csv")
 
 #let has-full-suite(suite-rows) = {
   let ok = false
@@ -129,7 +130,7 @@
 
 = Hardware Provenance & Architecture Matrix
 
-The CUDA backend compiles four self-contained CUDA C++17 kernel sources (`sp3_bsr_kernels.cu`, `cmfd_resident.cu`, `cram16_batched.cu`, `subchannel_th.cu`) at run time with NVRTC for `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, isolated from the pure-Rust CPU build. The slots are not one code version: the L4 slot was committed on 2026-12-11 and the A100 slot at `e4e339d` (2026-12-12), both before the device-resident `odCMFD` of REVIEW §17--§18, while the G4 slot (`M0`--`M8c` verification at `1e-14`/`1e-12`) and `docs/results_gpu/g4_tiers/` come from the 2026-12-13 runs (with `M9` Tier 3 updated 2026-12-17 on the coupled 10-region `1968G -> 33G` library). The `h100` slot holds placeholders until its first run, and the `t4` validation slot (`sm_75`, 16 GB; REVIEW §19.8, §21.9) is not tabulated. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts and pass/fail flags remain exact integers or text.
+The CUDA backend compiles five self-contained CUDA C++20 kernel sources (`sp3_bsr_kernels.cu`, `cmfd_resident.cu`, `cram16_batched.cu`, `subchannel_th.cu`, `atg_int8_kernels.cu`) at run time with NVRTC for `compute_{major}{minor}` (`sm_89` on Colab L4 Ada, `sm_80` on Colab A100 Ampere, `sm_120` on Colab G4 Blackwell, `sm_90` on Colab H100 Hopper) behind `--no-default-features --features cuda`, isolated from the pure-Rust CPU build. The slots are not one code version: the L4 slot was committed on 2026-12-11 and the A100 slot at `e4e339d` (2026-12-12), both before the device-resident `odCMFD` of REVIEW §17--§18, while the G4 slot (`docs/results_gpu/g4/`) reflects the `2026-12-22` Waves 2--4 + Production ATG run (`commit f73ae60`, `60/60` GPU tests passing; `docs/results_gpu/g4_tiers/` from `2026-12-13`, `M9` Tier 3 updated `2026-12-17` on the coupled 10-region `1968G -> 33G` library). The `h100` slot holds placeholders until its first run, and the `t4` validation slot (`sm_75`, 16 GB; REVIEW §19.8, §21.9) is not tabulated. Continuous observables are formatted in normalized scientific notation with coherent significant figures while discrete counts and pass/fail flags remain exact integers or text.
 
 #figure(
   block[
@@ -217,7 +218,7 @@ Before any benchmark or `JEFF-3.3` @plompen2020 claim is accepted on GPU, `make 
 = M8b Multi-GPU Performance, Memory & Throughput Scorecard
 
 #guide-box([Benchmark Scope, Device-Resident `odCMFD` & Bandwidth Separation], [
-  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. The fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark takes `105.5 s` in the L4 slot and `58.4 s` in the A100 slot, both run before `1G-odCMFD` @zhu2016 and the 33G outer loop became resident on the GPU (on the A100 that change alone took it from `58.4 s` to `2.79 s`, REVIEW §18.4). The *G4 Blackwell (`sm_120`)* slot, run with it, solves it in #sci(g4-kv.at("spx33g_wall_s"), sig: 3) s (`M10` target $<= 1.00 thin "s"$; #sci(g4-kv.at("spx33g_kernel_bw_gbps"), sig: 4) GB/s 33G kernel BW, #sci(g4-kv.at("kernel_mem_bw_gbps"), sig: 4) GB/s over the whole M8b stage, and #sci(find-suite-row(g4-suite, "m8c_steady").at(7), sig: 4) GB/s in the 59-replica steady BEPU @wilks1941 @glaeser2008). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, #sci(g4-kv.at("pcie_bw_gbps"), sig: 2) GB/s on G4 once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
+  Always compare timings alongside `Precision tier` and mesh size (@tab:bench-precision-config): `standard` runs `M8b` `Conf1` at `Hex1 × 18L` (`16,542` cells) and `2,048` CRAM zones; `ultra` runs `Tri(2) × 40L` (`882,240` cells) and `8,192` CRAM zones; and `extreme` runs `Tri(2) × 60L` (`1,323,360` cells, $80.0 times$ `standard`), `16,384` CRAM zones, and `60L` (`48+16` shells) Tier 2b TH. The fixed-grid *`220,560 × 33G` (`14.56M` DoF)* benchmark takes `105.5 s` in the L4 slot and `58.4 s` in the A100 slot, both run before `1G-odCMFD` @zhu2016 and the 33G outer loop became resident on the GPU (on the A100 that change alone took it from `58.4 s` to `2.79 s`, REVIEW §18.4). The *G4 Blackwell (`sm_120`)* slot, run with it, solves it in #sci(g4-kv.at("spx33g_wall_s"), sig: 3) s (`M10` target $<= 1.00 thin "s"$; #sci(g4-kv.at("spx33g_kernel_bw_gbps"), sig: 4) GB/s 33G kernel BW, #sci(g4-kv.at("kernel_mem_bw_gbps"), sig: 4) GB/s over the whole M8b stage, and #sci(find-suite-row(g4-suite, "m8c_steady").at(7), sig: 4) GB/s in the 93-replica steady BEPU @wilks1941 @glaeser2008). Separating host--device PCIe traffic (`pcie_xfer_mib` / `pcie_bw_gbps`, #sci(g4-kv.at("pcie_bw_gbps"), sig: 2) GB/s on G4 once per-sweep `111 MiB` copies are eliminated) from on-device fine-sweep throughput (`kernel_mem_bw_gbps` / `spx33g_kernel_bw_gbps`) prevents host-sync metrics from masquerading as GDDR/HBM bandwidth. Use `./scripts/bench_multi_gpu <slot>` (`make bench-multi-gpu`) for apples-to-apples multi-GPU updates across the identical device-resident binary.
 ])
 
 #figure(
@@ -880,12 +881,12 @@ The `M8c` stages are not part of that convergence study. From `standard` up they
   - *`extreme` (#sci(suite-total-s(g4t-suite.at("extreme")), sig: 3) s 14-stage suite / #sci(g4t-m8b.at("extreme").at("solver_wall_s"), sig: 3) s `M8b`):* Reference tier of every $Delta$ above (`Tri(2) × 60L` `1,323,360` cells, `200 × 200 × 360` depletion, `4,800`-step BDF-2), still achieving up to $#sci(max-cpu-g4-ratio, sig: 3) times$ speedup over `M2 CPU (extreme)` across shared stages.
 ])
 
-= G4-Exclusive >80 GiB VRAM Multi-Lane Scaling (96 GB Blackwell)
+= High-Capacity Multi-Lane BEPU Scaling (Blackwell G4, < 80 GB Footprint)
 
-With `94.97 GiB` (`101.97 GB`) GDDR7 VRAM, Colab G4 (`NVIDIA RTX PRO 6000 Blackwell`, `sm_120`) clears two `59`-replica `22`-nuclide `JEFF-3.3` `33G` coupled BEPU workloads at `89.28 GiB` (`95.86 GB`, `94.0%` utilization, `strict_g4 = true`) that strictly exceed the `80 GB` hardware ceiling of `A100` (`sm_80`) and `H100` (`sm_90`), without host swapping (@tab:g4-hero-scaling):
+With `94.97 GiB` (`101.97 GB`) GDDR7 VRAM, Colab G4 (`NVIDIA RTX PRO 6000 Blackwell`, `sm_120`) clears two `93`-replica simultaneous two-sided `95/95` Wilks i.i.d. SRS `22`-nuclide `JEFF-3.3` `33G` coupled BEPU workloads at #sci(hero-a-tel.at(14), sig: 4) and #sci(hero-b-tel.at(14), sig: 4) GiB (#sci(hero-a-tel.at(15), sig: 4) and #sci(hero-b-tel.at(15), sig: 4) GB; #sci(str(100.0 * float(hero-a-tel.at(14)) / float(hero-a-tel.at(10))), sig: 3)% and #sci(str(100.0 * float(hero-b-tel.at(14)) / float(hero-b-tel.at(10))), sig: 3)% utilization). Wave 3 compact BSR packing and `odCMFD` work-buffer aliasing compressed peak VRAM from `80.37`--`87.56 GiB` down into an `80 GB` H100-compatible envelope without host swapping, while Wave 4 (direct `CompactSp3` assembly on precomputed `C18` slots, `O(n_states)` `StateScatter` deduplication, `SharedResidentGeom`, double-buffered streaming, and active-lane Picard filtering) accelerated Regime A by `1.95x` (`622.1 -> 319.7 s`, Tier 2b TH `90.5 -> 75.5 s`) and Regime B by `2.12x` (`244.8 -> 115.6 s`), cutting single-core real `JEFF-3.3` `spx33g_sp3` setup to `60.9 ms` and total solve time to `748.5 ms` (`docs/results_gpu/g4/atg_prod_micro/`, `758.7 ms` in `m8b_summary.csv`, @tab:g4-hero-scaling):
 
-- *Single-Pass 59-Replica Launch (Regime B):* Packing all `59` coupled `Tri(1) × 20L × 33G` replicas (`110,280 × 33G × 2` moments = `429.4M` live SP3 unknowns) into `1` concurrent launch completes in #sci(hero-b-tel.at(18), sig: 4) s (#sci(str(float(hero-b-tel.at(18)) / 59.0), sig: 3) s/replica; `185.9 s` neutronics, `3.09 s` Tier 1 TH, $|Delta k| = #sci(hero-b-par.at(4), sig: 3)$).
-- *Full `237,318`-Subchannel Tier 2b BEPU (Regime A):* Scaling up to `Tri(1) × 40L × 33G` (`220,560` SP3 cells/replica across `32` concurrent lanes $times$ `2` batches) paired with `11`-core/chunk GPU Tier 2b wire-wrapped subchannel TH (`237,318` subchannels & `117,493` pins per replica) finishes in #sci(hero-a-tel.at(18), sig: 4) s (#sci(str(float(hero-a-tel.at(18)) / 59.0), sig: 3) s/replica; only `1.19x` the Tier 1 `JEFF-3.3` baseline wall time of #sci(jeff33-summary.at(3), sig: 4) s despite resolving every subchannel across all `59` replicas, with $|Delta k| = #sci(hero-a-par.at(4), sig: 3)$).
+- *Concurrent 59-Lane Launch (Regime B):* Packing `59` coupled `Tri(1) × 20L × 33G` replicas (`110,280 × 33G × 2` moments = `429.4M` live SP3 unknowns) into batch 1 and the remaining `34` into batch 2 completes all #hero-b-tel.at(4) replicas in #sci(hero-b-tel.at(18), sig: 4) s (#sci(str(float(hero-b-tel.at(18)) / float(hero-b-tel.at(4))), sig: 3) s/replica; #sci(hero-b-tel.at(19), sig: 4) s neutronics, #sci(hero-b-tel.at(20), sig: 3) s Tier 1 TH, $|Delta k| = #sci(hero-b-par.at(4), sig: 3)$).
+- *Full `237,318`-Subchannel Tier 2b BEPU (Regime A):* Scaling up to `Tri(1) × 40L × 33G` (`220,560` SP3 cells/replica across #hero-a-tel.at(6) concurrent lanes $times$ #hero-a-tel.at(7) batches) paired with #hero-a-tel.at(16)-core/chunk GPU Tier 2b wire-wrapped subchannel TH (`237,318` subchannels & `117,493` pins per replica) finishes in #sci(hero-a-tel.at(18), sig: 4) s (#sci(str(float(hero-a-tel.at(18)) / float(hero-a-tel.at(4))), sig: 3) s/replica; #sci(str(float(hero-a-tel.at(18)) / float(jeff33-summary.at(3))), sig: 3)$times$ the Tier 1 `JEFF-3.3` baseline wall time of #sci(jeff33-summary.at(3), sig: 4) s despite resolving every subchannel across all #hero-a-tel.at(4) replicas, with $|Delta k| = #sci(hero-a-par.at(4), sig: 3)$).
 
 #figure(
   block[
@@ -895,33 +896,70 @@ With `94.97 GiB` (`101.97 GB`) GDDR7 VRAM, Colab G4 (`NVIDIA RTX PRO 6000 Blackw
       columns: (1.35fr, 0.90fr, 0.62fr, 0.92fr, 0.92fr, 0.58fr, 0.72fr),
       align: (left, left, right, right, right, right, right),
       table.header(
-        [*Configuration (`59` Replicas, `JEFF-3.3`)*], [*Mesh*], [*Lanes $times$ B*], [*Peak VRAM*], [*Neut. / TH / Total (s)*], [*s/rep*], [*$|Delta k|$ (pcm)*],
+        [*Configuration (`93` Replicas, `JEFF-3.3`)*], [*Mesh*], [*Lanes $times$ B*], [*Peak VRAM*], [*Neut. / TH / Total (s)*], [*s/rep*], [*$|Delta k|$ (pcm)*],
       ),
       [`M8c JEFF-3.3` (Tier 1 baseline)],
       [`Tri(1) × 40L × 33G`],
       [`Tier 1`],
       [—],
       [— / — / #sci(jeff33-summary.at(3), sig: 4)],
-      [#sci(str(float(jeff33-summary.at(3)) / 59.0), sig: 3)],
+      [#sci(str(float(jeff33-summary.at(3)) / float(jeff33-summary.at(2))), sig: 3)],
       [—],
       [`G4 Hero Regime A` (`Tier 2b` GPU TH)],
       [`Tri(1) × 40L × 33G`],
       [#hero-a-tel.at(6) $times$ #hero-a-tel.at(7)],
       [#sci(hero-a-tel.at(14), sig: 4) GiB (#sci(hero-a-tel.at(15), sig: 4) GB)],
       [#sci(hero-a-tel.at(19), sig: 4) / #sci(hero-a-tel.at(20), sig: 4) / #sci(hero-a-tel.at(18), sig: 4)],
-      [#sci(str(float(hero-a-tel.at(18)) / 59.0), sig: 3)],
+      [#sci(str(float(hero-a-tel.at(18)) / float(hero-a-tel.at(4))), sig: 3)],
       [#sci(hero-a-par.at(5), sig: 3)],
-      [`G4 Hero Regime B` (`Single-Launch`)],
+      [`G4 Hero Regime B` (`59`-Lane Concurrent)],
       [`Tri(1) × 20L × 33G`],
       [#hero-b-tel.at(6) $times$ #hero-b-tel.at(7)],
       [#sci(hero-b-tel.at(14), sig: 4) GiB (#sci(hero-b-tel.at(15), sig: 4) GB)],
       [#sci(hero-b-tel.at(19), sig: 4) / #sci(hero-b-tel.at(20), sig: 3) / #sci(hero-b-tel.at(18), sig: 4)],
-      [#sci(str(float(hero-b-tel.at(18)) / 59.0), sig: 3)],
+      [#sci(str(float(hero-b-tel.at(18)) / float(hero-b-tel.at(4))), sig: 3)],
       [#sci(hero-b-par.at(5), sig: 3)],
     )
   ],
-  caption: [G4-exclusive `> 80 GiB` VRAM multi-lane scaling (`docs/results_gpu/g4/g4_hero/`) vs. the standard-lane `M8c JEFF-3.3` Tier 1 baseline on `NVIDIA RTX PRO 6000 Blackwell` (`94.97 GiB` GDDR7). Note: when `--regime both` runs sequentially, Regime B inherits the `89.28 GiB` CUDA memory-pool high-water mark from Regime A.],
+  caption: [High-capacity multi-lane BEPU scaling (`docs/results_gpu/g4/g4_hero/`) vs. the standard-lane `M8c JEFF-3.3` Tier 1 baseline on `NVIDIA RTX PRO 6000 Blackwell` (`94.97 GiB` GDDR7, `N = 93` i.i.d. SRS, `0/93` failed).],
 ) <tab:g4-hero-scaling>
+
+== Preconditioner Ablation and Nsight Compute (`ncu`) Hardware Counters
+
+Two targeted Blackwell `sm_120` micro-benchmarks (`docs/results_gpu/g4/{precond_ablation,ncu_spmv}/`, `CUDA 13.0`, driver `580.82.07`) validate our mixed-precision preconditioner and bandwidth-bound roofline claims directly on hardware:
+
+#figure(
+  block[
+    #set text(size: 7.3pt)
+    #set table(inset: (x: 3.1pt, y: 3.2pt))
+    #table(
+      columns: (0.72fr, 0.68fr, 0.80fr, 0.78fr, 0.66fr, 0.76fr, 0.82fr, 0.78fr, 0.72fr),
+      align: (left, right, right, right, right, right, right, right, right),
+      table.header(
+        [*Precond*], [*1G Iters*], [*1G Med (ms)*], [*1G BW (GB/s)*], [*33G Cyc / It*], [*33G Total (s)*], [*33G Fine PCG (s)*], [*VRAM (MiB)*], [*$Delta k$ (pcm)*],
+      ),
+      ..for i in range(1, precond-rows.len()) {
+        let r = precond-rows.at(i)
+        (
+          raw(r.at(0)),
+          sci(r.at(1), sig: 4),
+          sci(r.at(2), sig: 4),
+          sci(r.at(3), sig: 5),
+          [#r.at(4) / #r.at(5)],
+          sci(r.at(6), sig: 4),
+          sci(r.at(7), sig: 4),
+          sci(r.at(9), sig: 5),
+          sci(r.at(11), sig: 3),
+        )
+      },
+    )
+  ],
+  caption: [Block-Jacobi preconditioner ablation (`f32` vs. `f64`, `docs/results_gpu/g4/precond_ablation/precond_ablation.csv`) on `NVIDIA RTX PRO 6000 Blackwell` (`220,560` cells, $k_"eff" = 1.0280096888$ for both): `diag_inv_f32` saves `128.0 MiB` (`-3.8%`) VRAM, `-4.2%` 1G PCG time, and `-2.7%` 33G fine-PCG time with `0.0000 pcm` eigenvalue difference.],
+) <tab:g4-precond-ablation>
+
+- *Standalone `33G` BSR `SpMV` (`sp3_bsr2x2_spmv_f64`, `ncu_spmv.csv`):* `1.29 TB/s` hardware DRAM throughput (`81.03%` of `1,597 GB/s` GDDR7 pin peak at `12.46 GHz` DRAM clock) in `39.74 µs`/launch (`ID=1`: `1.26 TB/s` / `78.77%` in `40.93 µs`), vs. only `30.0%` SM compute throughput (`40` regs/thread, `65.3%` achieved occupancy, `70.0%` L1/TEX and `28.7%` L2 hit rates).
+- *Fused `SpMV + dot` (`sp3_bsr2x2_spmv_and_dot_f64`, `ncu_spmv.csv`):* `1.21 TB/s` hardware DRAM throughput (`76.04%` of peak) in `42.37 µs` (`ID=3`: `1.20 TB/s` / `75.21%` in `42.85 µs`), `33.3%` SM throughput, `52.7%` L2 hit rate (`61.8%` L2 throughput), `67.8%`--`68.6%` occupancy.
+- *Tier 3 Cutout `SpMV` (`sp3_bsr2x2_spmv_dot_alpha_f64`, `ncu_cutout.csv`, median `ID=0..7`):* `dram__bytes.sum = 51.38 MB` vs. `lts__t_bytes.sum = 121.50 MB` (*`2.36×` L2 cache amplification*) per `48.08 µs` launch --- `1,069 GB/s` (`66.9%`) actual GDDR7 pin bandwidth alongside `2,527 GB/s` L2 cache bandwidth, explaining how analytical `device_bytes / sweep_ns` reaches `1,591.6 GB/s` (`99.7%` of pin peak) via Blackwell's `128 MiB` L2 cache reuse.
 
 = Live Tier 2b GPU Benchmark Visualizations
 

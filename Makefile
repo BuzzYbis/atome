@@ -213,7 +213,7 @@ endef
 	cuda-probe cuda-test-gpu cuda-verify-oracle gpu-kernels-bench bepu-bench-gpu bepu-hero-gpu pin-cutout-bench-gpu uq-ensemble-gpu \
 	report-assets-gpu prune-results pack-gpu-results pack-vps-openmc report-gpu bench-multi-gpu bootstrap bootstrap-dry-run \
 	colab-jeff33 colab-jeff33-dry-run \
-	docs-lint docs docs-bench report-assets report core-map openmc-tier1-decks emit-openmc-core \
+	docs-lint docs docs-papers docs-bench report-assets report core-map openmc-tier1-decks emit-openmc-core \
 	verify-contracts inspect-bundle verify-2g-kinf bepu-replot \
 	build-profiling profile profile-fast profile-detail profile-csv \
 	profile-viz profile-eigen profile-deplete profile-th \
@@ -603,12 +603,18 @@ colab-jeff33-dry-run: ## Preview JEFF-3.3 pipeline (see `make jeff-dry-run`)
 ##@ Docs, Core Maps & Bundle Tools
 # ---------------------------------------------------------------------------
 docs-lint: ## Check Typst docs for raw `#ident` leaks and subscript-call traps
-	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } close ARGV if eof; END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ $(DOCS_DIR)/common/*.typ $(DOCS_DIR)/sections_physics/*.typ $(DOCS_DIR)/sections_numerics/*.typ $(DOCS_DIR)/atome_paper.typ
+	@perl -ne 'my $$l=$$.; while (/(`[^`\n]*`)/g) { if ($$1 =~ /#[a-zA-Z]/) { print STDERR "$$ARGV:$$l: raw Typst leak in backticks: $$1\n"; $$err=1; } } if (/_"[^"]+"\(/ ) { print STDERR "$$ARGV:$$l: Typst subscript-function-call trap (add space before parenthesis): $$&\n"; $$err=1; } close ARGV if eof; END { exit($$err ? 1 : 0); }' $(DOCS_DIR)/main_*.typ $(DOCS_DIR)/common/*.typ $(DOCS_DIR)/sections_physics/*.typ $(DOCS_DIR)/sections_numerics/*.typ $(DOCS_DIR)/paper/*.typ
 
 docs: docs-lint ## Compile all 5 Typst monograph PDFs to export/
 	mkdir -p "$(EXPORT_DIR)"
 	for f in main_physics main_numerics main_results main_benchmarks main_guide; do \
 		typst compile "$(DOCS_DIR)/$$f.typ" "$(EXPORT_DIR)/$$f.pdf"; \
+	done
+
+docs-papers: docs-lint ## Compile all 3 research paper PDFs from docs/paper/ to export/
+	mkdir -p "$(EXPORT_DIR)"
+	for f in atome_paper atome_verification_paper atome_mc_paper; do \
+		typst compile --root "$(DOCS_DIR)" "$(DOCS_DIR)/paper/$$f.typ" "$(EXPORT_DIR)/$$f.pdf"; \
 	done
 
 docs-bench: docs-lint ## Compile export/main_results.pdf & export/main_benchmarks.pdf

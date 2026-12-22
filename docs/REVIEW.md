@@ -1823,7 +1823,7 @@ An external read of `ATOME-BENCH-01` v1.1 and `ATOME-REPORT-01` v1.4 after the G
 
 ## 20. M8c Start (Design Note, `C19`–`C20`, Phase 1 CPU Ensemble)
 
-The design is [M8C_DESIGN.md](M8C_DESIGN.md): an ensemble of one core with perturbed inputs, run first as independent single-core solves (Phase 1, the exact oracle) and then as warp-batched `[group][cell][comp][replica]` kernels (Phase 2). No GPU was available, so this start covers what the CPU can carry: the two missing proof obligations and the Phase 1 driver.
+The design is [BEPU_DESIGN.md](BEPU_DESIGN.md): an ensemble of one core with perturbed inputs, run first as independent single-core solves (Phase 1, the exact oracle) and then as warp-batched `[group][cell][comp][replica]` kernels (Phase 2). No GPU was available, so this start covers what the CPU can carry: the two missing proof obligations and the Phase 1 driver.
 
 ### 20.1 `C19` and `C20`
 

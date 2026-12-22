@@ -2,17 +2,17 @@ Atome M8c G4-Hero Simulation Report
 regime: regime_a
 mesh: Tri(1)x40L (220560 cells x 33 groups)
 backend: gpu | th_tier: tier2b_gpu_scaled
-replicas: 59 (failed: 0) | lanes: 32 | batches: 2
-vram: total=94.97 GiB | before=3.30 GiB | during=89.28 GiB | after=89.28 GiB | peak=89.28 GiB (95.86 GB) | th_chunk_cores=11
-physics: nominal k_hot=1.094005 (k_std=813.1 pcm) | nominal T_fuel,peak=2881.5 K | T_f95=3099.8 K
-timing: wall=549.96 s (neutronics=414.45 s, th=105.94 s) | picard_iters_total=6 | parity_abs_dk=6.457749e-9 | strict_g4=true
+replicas: 93 (failed: 0) | lanes: 32 | batches: 3
+vram: total=94.97 GiB | before=0.55 GiB | during=72.72 GiB | after=3.47 GiB | peak=72.72 GiB (78.08 GB) | th_chunk_cores=32
+physics: nominal k_hot=1.024581 (k_std=825.8 pcm) | nominal T_fuel,peak=2851.8 K | T_f95=3075.2 K | T_f95_two_sided=[2699.2, 3122.5] K
+timing: wall=319.74 s (neutronics=222.28 s, th=75.53 s) | picard_iters_total=11 | parity_abs_dk=2.407175e-8 | strict_g4=false
 
 Atome M8c G4-Hero Simulation Report
 regime: regime_b
 mesh: Tri(1)x20L (110280 cells x 33 groups)
 backend: gpu | th_tier: tier1_parallel
-replicas: 59 (failed: 0) | lanes: 59 | batches: 1
-vram: total=94.97 GiB | before=89.28 GiB | during=89.28 GiB | after=89.28 GiB | peak=89.28 GiB (95.86 GB) | th_chunk_cores=0
-physics: nominal k_hot=1.095923 (k_std=813.7 pcm) | nominal T_fuel,peak=2873.5 K | T_f95=3026.0 K
-timing: wall=202.20 s (neutronics=185.92 s, th=3.09 s) | picard_iters_total=3 | parity_abs_dk=6.362024e-9 | strict_g4=true
+replicas: 93 (failed: 0) | lanes: 59 | batches: 2
+vram: total=94.97 GiB | before=0.69 GiB | during=61.37 GiB | after=2.44 GiB | peak=61.37 GiB (65.90 GB) | th_chunk_cores=0
+physics: nominal k_hot=1.026850 (k_std=826.5 pcm) | nominal T_fuel,peak=2768.0 K | T_f95=2994.4 K | T_f95_two_sided=[2615.8, 3039.0] K
+timing: wall=115.56 s (neutronics=105.15 s, th=1.29 s) | picard_iters_total=8 | parity_abs_dk=2.464238e-8 | strict_g4=false
 

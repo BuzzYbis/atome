@@ -1,0 +1,4 @@
+rel_eps,dyadic_bits,accepted_tt,perm,ranks,dense_bytes,compressed_bytes,ratio,flux_rel_l2_err,peak_rel_err
+1.0e-3,16,true,"[1 0 2 3]","[2 2 2]",27648,352,78.545,9.244e-5,1.784e-6
+1.0e-6,23,true,"[1 0 2 3]","[4 5 3]",27648,1112,24.863,4.935e-7,2.821e-7
+1.0e-9,f64,false,"[0 2 3 1]","[]",27648,27648,1.000,0.000e0,0.000e0

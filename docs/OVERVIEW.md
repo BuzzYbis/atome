@@ -45,7 +45,7 @@ atome/
 ├── Makefile                          # Unified root build, lint, test, proof, demo & report shortcuts
 ├── README.md                         # Project entry point, quickstart & documentation index
 ├── .github/workflows/ci.yml          # GitHub Actions CI (Typst, Service A, Service B, Z3)
-├── scripts/ci.sh                     # Unified zero-Python local CI verification script
+├── scripts/ci.sh                     # Unified local CI verification script
 ├── docs/                             # Specifications, proofs, bibliography & project docs
 │   ├── LICENSE                       # CC-BY-4.0 License (documentation & non-code assets)
 │   ├── OVERVIEW.md                   # This repository & source code organization guide
@@ -179,7 +179,7 @@ All physics crates depend solely on `atome-kernel`, `atome-data`, and (where nee
 4. **Thin 1-Line `main` Entry Points:** Both `service_a/bin/main.ml` and `service_b/crates/atome-cli/src/main.rs` are single-line delegators into library modules (`Atome_bundle.Cli.run ()` and `atome_cli::run()`), making every workflow directly importable and testable from libraries.
 5. **Large-GPU FP64 Readiness:** Core arrays in `atome-data` use flat contiguous `Vec<f64>` and `u32` CSR/BSR index buffers (`indptr`, `indices`) with batched cell/zone indexing and zero pointer-chasing trees, enabling future GPU backends (`CUDA`/`wgpu`/batched SpMV & batched CRAM/TDMA) without altering physics data contracts.
 6. **Rollback-Safe State Transitions:** `ThermalHydraulicsModel::step_implicit` and Algorithm 2 decay-heat updates compute trial states from immutable $t_n$ inputs (`prev: &ThField`, $H_j^n$), committing only when PCQM accepts the macro-step.
-7. **Zero Python Policy:** Build, SMT checking, nuclear data processing, and headless `OpenMC`/benchmark orchestration use only native compiled binaries (`dune`, `cargo`, `typst`, `z3`, `njoy`, `openmc`) and shell commands.
+7. **Native Toolchain Execution:** Build, SMT checking, nuclear data processing, and headless `OpenMC`/benchmark orchestration use native compiled binaries (`dune`, `cargo`, `typst`, `z3`, `njoy`, `openmc`) and POSIX shell commands.
 
 ---
 

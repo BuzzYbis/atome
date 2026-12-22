@@ -1,2 +1,2 @@
 stage,scale,replicas,wall_s,metric_1,value_1,metric_2,value_2,metric_3,value_3
-steady,Tri(1)x40L 33G 220560 cells (covariances; failed 0),59,460.560,k_std_pcm,8.131029e2,t_fuel_peak_upper_k,3.035330e3,nominal_t_fuel_peak_k,2.881562e3
+steady,Tri(1)x40L 33G 220560 cells (covariances; failed 0),93,410.440,k_std_pcm,8.257888e2,t_fuel_peak_upper_k,3.004515e3,nominal_t_fuel_peak_k,2.776030e3

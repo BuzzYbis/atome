@@ -20,7 +20,7 @@
 
 The north-star design principle for `atome-project` is **100% deterministic autonomy in production paired with an independent Monte Carlo oracle for V&V**:
 
-- **Autonomous Deterministic Production Chain (Zero Fortran, Zero Python, Zero OpenMC):**
+- **Autonomous Deterministic Production Chain (Native OxCaml + Rust + CUDA):**
   ```text
   Raw ENDF-6 Tapes (JEFF-3.3 / ENDF/B-VIII.1 / JENDL-5)
         │
@@ -41,9 +41,9 @@ The north-star design principle for `atome-project` is **100% deterministic auto
 
 | Domain | Verified State Entering M10 |
 | :--- | :--- |
-| **Formal Assurance** | Creusot `Proved (250 files)` across `C1`–`C35`; `86` Kani bounded harnesses (`84` `atome-kernel` + `2` `atome-data`); `295` Rust workspace tests (`8` ignored heavy benches) + `34/34` OxCaml tests green |
-| **Single-Core GPU (`G4` Blackwell)** | `220,560 × 33G` `SP3` = `0.933 s` (`1,073 GB/s`), full Tier 2b `m8b` (`117,493` pins / `237,318` subchannels) = `4.46 s` (`1,281 GB/s`, `4,442 MiB` VRAM), CPU-oracle parity `1.64e-14` ($\Delta k$) & `2.18e-16` (pins) |
-| **Batched BEPU & Tier 3 (`G4` / `A100`)** | `G4`: `21`-pt `33G` S-curve `41.1 s` (`1,059 GB/s`, `1.018×` unshared CSR), `59`-rep `2G` steady BEPU `74.7 s` (`1,383 GB/s`), `100 s` `CRW`+`ULOF` `33.4 s`; `A100`: `59`-rep starter `JEFF-3.3` BEPU `1,383.8 s`, `M9` Tier 3 cutouts `464.5 s` |
+| **Formal Assurance** | Creusot `Proved (295 files)` across `C1`–`C41`; `35` Kani symbolic `f64` harnesses (`33` `atome-kernel` + `2` `atome-data`); `74/74` `CheckedLaunch` CUDA descriptors; `66/66` OxCaml tests green |
+| **Single-Core GPU (`G4` Blackwell)** | `220,560 × 33G` `SP3` = `0.950 s` (`1,106 GB/s`), full Tier 2b `m8b` (`117,493` pins / `237,318` subchannels) = `4.57 s` (`1,266 GB/s`, `3,390 MiB` VRAM), CPU-oracle parity `4.66e-15` ($\Delta k$) & `2.20e-16` (pins) |
+| **Batched BEPU & Tier 3 (`G4` / `A100`)** | `G4`: `21`-pt `33G` S-curve `32.0 s` (`1,072 GB/s`), `93`-rep `2G` steady BEPU `99.0 s` (`1,375 GB/s`), `100 s` `CRW`+`ULOF` (`93` rep) `15.2 s`, `93`-rep `JEFF-3.3` `548.4 s`; `A100`: `59`-rep starter `JEFF-3.3` BEPU `1,383.8 s`, `M9` Tier 3 cutouts `464.5 s` |
 | **Nuclear Data Pipeline** | Real 23-nuclide `JEFF-3.3` + `"inelastic"` + twin heterogeneous/homogenized OpenMC color-set `SPH` pipeline ready (`scripts/colab_jeff33_pipeline.sh`) |
 
 ---
@@ -66,8 +66,8 @@ The north-star design principle for `atome-project` is **100% deterministic auto
 Use `.github/profile/README.md` as the org landing page displaying:
 1. Centered `docs/assets/logo_atome_icon.svg` header with one-line positioning statement (*Formally verified, GPU-native multiphysics & ENDF nuclear-data stack in Rust, CUDA & OxCaml*).
 2. Interactive 3-repo map linking directly to **`core`**, **`ndgen`**, **`results`**, and latest tagged GitHub Releases (`ATOME-REPORT-01`, `JEFF-3.3` Schema `2.x` bundle).
-3. Headline verification badges: Creusot `Proved (250 files)`, `86` Kani harnesses, `0.933 s` `220,560 × 33G` `SP3` (`Blackwell`), `<= 1.64e-14` CPU-oracle parity.
+3. Headline verification badges: Creusot `Proved (295 files)`, `35` Kani harnesses, `0.950 s` `220,560 × 33G` `SP3` (`Blackwell`), `<= 6.56e-16` SpMV / `4.66e-15` `k_eff` CPU-oracle parity.
 
 ---
 
-- **Repo Paths:** [core.md](core.md) · [ndgen.md](ndgen.md) · [results.md](results.md)
+- **Repo Paths:** [core.md](core.md) · [ndgen.md](ndgen.md) · [results.md](results.md) · [sota_research.md](sota_research.md) · [atg_physics_blueprint.md](atg_physics_blueprint.md)

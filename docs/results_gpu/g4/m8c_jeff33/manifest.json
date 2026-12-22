@@ -1,10 +1,10 @@
 {
   "schema_version": "2.0.0",
-  "library_id": "JEFF-3.3-ECCO33-SPX-V20-COV",
-  "sha256_provenance": "16cedef895babefc97637c9952a05139d6d3d6b672d51db7da318afff8c8534e",
-  "bundle_sha256": "7ee0e88d808bb28313fb04c7cd835db5d620cf7fd85433a6cfd7f56ebc8ae057",
+  "library_id": "JEFF-3.3-ECCO1968-SPX-V15+LOCAL33-PCHIP+CM-superphenix_919+COV",
+  "sha256_provenance": "b5869bcebda449ce2cfb0e28249cbf9cb3c3ea14e44d0c1903461b68fa7c1272",
+  "bundle_sha256": "ae46fbfeac1bdb7d680a7a5efeaa11ce8022bd32a5488725c21299cfeca54c9e",
   "njoy_version": "NJOY2016.80",
-  "openmc_version": "OpenMC version 0.15.3",
+  "openmc_version": "OpenMC-0.15+",
   "hdf5_version": "1.10.10",
   "energy_bounds_ev": [
     19640000.0, 10000000.0, 6065300.0, 3678800.0, 2231300.0, 1353400.0,
@@ -29,7 +29,11 @@
   ],
   "region_ids": [
     "ic_mox", "oc_mox", "rad_blanket", "ax_blanket", "scp_abs", "scp_foll",
-    "sac_abs", "dimep_dil", "steel_refl", "na_plenum"
+    "sac_abs", "dimep_dil", "steel_refl", "na_plenum", "ic_mox@void",
+    "oc_mox@void", "ic_mox@600k", "oc_mox@600k", "rad_blanket@600k",
+    "ax_blanket@600k", "ic_mox@1500k", "oc_mox@1500k", "rad_blanket@1500k",
+    "ax_blanket@1500k", "ic_mox@2500k", "oc_mox@2500k", "rad_blanket@2500k",
+    "ax_blanket@2500k"
   ],
   "rx_names": [
     "total", "absorption", "capture", "fission", "n2n", "np", "nalpha",

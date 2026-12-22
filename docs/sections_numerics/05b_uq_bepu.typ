@@ -3,9 +3,9 @@
 
 = Uncertainty Quantification & Batched Ensemble Engine <sec:num-uq>
 
-This chapter specifies the Milestone 8c ensemble engine as built: the sampling of uncertain inputs, their propagation through the solvers of @sec:num-eigen, @sec:num-transients and @sec:num-th, the lockstep batched eigensolver shared by replicas of one mesh, and the order-statistic tolerance limits. The physics-independent parts (sampling, covariance factors, statistics, ensemble runner, steppable root finder) form the crate `atome-uq`, with their indexing proved in `atome-kernel` (`C19`--`C21`); the perturbation models and the three simulations of `atome-cli m8c-bench` live in `atome-cli`.
+This chapter specifies the BEPU ensemble engine as built: the sampling of uncertain inputs, their propagation through the solvers of @sec:num-eigen, @sec:num-transients and @sec:num-th, the lockstep batched eigensolver shared by replicas of one mesh, and the order-statistic tolerance limits. The physics-independent parts (sampling, covariance factors, statistics, ensemble runner, steppable root finder) form the crate `atome-uq`, with their indexing proved in `atome-kernel` (`C19`--`C21`); the perturbation models and the three simulations of `atome-cli bepu-bench` live in `atome-cli`.
 
-== Problem Statement & One-Sided Tolerance Limits <sec:num-uq-problem>
+== Problem Statement & Wilks Tolerance Limits <sec:num-uq-problem>
 
 A best-estimate-plus-uncertainty (BEPU) ensemble @glaeser2008 solves one core $N$ times: replica $r$ carries strictly positive multipliers $m_r in RR^d$ on nominal inputs and returns outputs $y_r = Y(m_r)$. The outputs are, for the coupled steady state, $k_"hot"$, the peak fuel and inner-clad temperatures, the maximum sodium outlet temperature, the minimum boiling margin, the peak pin power and the melt margin $T_"sol" - T_"f,peak"$ ($T_"sol" = 3023.4 thin "K"$ for the inner-core MOX, $y = 0.16$, $Bu = 0$); for the transients, the peak and final relative power, peak temperatures, minimum boiling margin, time to sodium boiling and seven time series; for the S-curve, $k$, reactivity, inserted worth and peaking per insertion.
 
@@ -15,10 +15,12 @@ A best-estimate-plus-uncertainty (BEPU) ensemble @glaeser2008 solves one core $N
   The engine takes the largest $m <= 3$ with $N >= N_m$: $N_1 = 59$, $N_2 = 93$, $N_3 = 124$ are the smallest sizes with $beta >= 0.95$ ($0.951505$, $0.950024$, $0.950470$). Below 59 replicas no bound is reported; $N$ counts the replicas that solved.
 ]
 
-The two bounds are separate one-sided limits: $[y_((1)), y_((59))]$ is not a two-sided 95/95 interval, since the probability that the sample range covers 95 % of the distribution, $1 - N gamma^(N-1) + (N-1) gamma^N$, first reaches $0.95$ at $N = 93$.
+The two one-sided bounds above are separate limits: $[y_((1)), y_((59))]$ is not a simultaneous two-sided 95/95 interval, since the probability that the sample range covers 95 % of the distribution,
+$ beta_("2s")(N, m) = 1 - sum_(j=0)^(2m - 1) binom(N, j) (1 - gamma)^j gamma^(N-j), $
+first reaches $0.95$ at $N = 93$ ($m = 1$) and $N = 153$ ($m = 2$). `atome-uq` (`WILKS_TWO_SIDED_95_95_SIZES = [93, 153]`, `wilks_two_sided_95_95`) computes these simultaneous two-sided limits directly and emits `two_sided_wilks_order`, `two_sided_lower_95_95` and `two_sided_upper_95_95` in `summary.csv` (plus `t_fuel_two_sided_95_95` in `g4_hero_report.txt`). For this reason, G4 hero runs (`scripts/colab_g4_hero.sh`, `G4_REPLICAS ?= 93`) default to $N = 93$ i.i.d. SRS replicas.
 
 #assumption([Independent Replicas])[
-  @eq:uq-wilks requires independent, identically distributed replicas, so every M8c stage uses simple random sampling (SRS). Latin-hypercube sampling (LHS) @mckay1979 exists only in `uq-ensemble --sampling lhs`, for means and rank sensitivities; its order statistics are not covered.
+  @eq:uq-wilks requires independent, identically distributed replicas, so every BEPU stage uses simple random sampling (SRS). Latin-hypercube sampling (LHS) @mckay1979 exists only in `uq-ensemble --sampling lhs`, for means and rank sensitivities; its order statistics are not covered.
 ]
 
 == Uncertain Inputs <sec:num-uq-inputs>
@@ -33,7 +35,7 @@ The factor $L L^T = C^+$ is the semi-definite Cholesky factor when it reproduces
 
 Service B samples from `rel_cov`, not from `factor`: `CovarianceFactor` repeats @eq:uq-psd-clip, splits $C^+$ into $sigma_p = (C^+_(p p))^(1 slash 2)$ and the correlation $R = C^+ slash (sigma sigma^T)$, and factors $R = L_R L_R^T$ (semi-definite Cholesky, pivot $10^(-12)$). The stored `factor` is checked by the cross-language test ($L L^T$ matches `rel_cov` to $3.5 times 10^(-18)$, REVIEW §22.6).
 
-*Perturbed bundle.* A steady replica solves on a revalidated copy of the bundle whose infinite-dilution data carry the per-group multipliers of @tab:uq-edits (`perturbed_bundle`); self-shielding factors are unchanged and unit multipliers reproduce the bundle bit for bit. Without covariances, `nd_model` uses the twelve energy-flat, uncorrelated multipliers of @tab:uq-params whose nuclide is in the bundle.
+*Perturbed bundle.* A steady replica solves on a revalidated copy of the bundle whose infinite-dilution data carry the per-group multipliers of @tab:uq-edits (`perturbed_bundle`, propagating perturbations across `/region_nuclides/` as well as `/nuclides/`); self-shielding factors are unchanged and unit multipliers reproduce the bundle bit for bit. When starting from a coupled 1968G $arrow.r$ 33G collapsed bundle, Service A's `attach-covariances` command attaches the 20-nuclide 33G `ERRORR` covariances and seals the bundle as Schema `2.0.0`. Without covariances, `nd_model` uses the twelve energy-flat, uncorrelated multipliers of @tab:uq-params whose nuclide is in the bundle.
 
 #figure(
   table(
@@ -44,7 +46,7 @@ Service B samples from `rel_cov`, not from `factor`: `CovarianceFactor` repeats 
     [2, 4], [scattering matrices (all orders) $times m_g$ of the source group; total $+$ the $P_0$ out-scatter change. One scattering matrix: MT 4 applies only without an MT 2 covariance],
     [1018], [$chi_(p,g) times m_g$, renormalized to its original sum],
   ),
-  caption: [Nuclear-data edits of a replica (`m8c_steady.rs`); other MT codes are ignored.],
+  caption: [Nuclear-data edits of a replica (`bepu/steady.rs`); other MT codes are ignored.],
 ) <tab:uq-edits>
 
 *Closures, kinetics and drivers.* `ClosureScales` multiplies the channels' fuel conductivity, gap conductance, Nusselt wall heat-transfer coefficient and Cheng--Todreas friction factor. Replicas run with the melt alarm off: fuel properties are evaluated at $min(T, 3100 thin "K")$, so a replica past the solidus completes with a negative melt margin. The transients rebuild the two-group M6 data with a scaled delayed fraction ($beta = 0.003707$ nominal, prompt yields $(1 - beta) nu$), Doppler departure $f - 1$ of the self-shielding factors and inverse speeds, and scale $alphaF$, the B-10 density of the CRW rod (calibrated once to 0.50~\$ on nominal data, so a replica's worth in dollars also moves with its $beff$) or the ULOF time constant $tau$.
@@ -58,7 +60,7 @@ Service B samples from `rel_cov`, not from `factor`: `CovarianceFactor` repeats 
     [TH closures, all stages], [fuel conductivity 5 %, gap conductance 15 %, wall heat transfer 10 %, bundle friction 10 %],
     [Transients], [$beff$ 3 %, Doppler 10 %, neutron speed 5 %, fuel expansion 10 %; rod worth 5 % (CRW) or flow halving time 10 % (ULOF)],
   ),
-  caption: [Uncertain parameters (`SYNTHETIC_ND`, `closure_params` in `m8c_steady.rs`; `Scenario::params` in `m8c_transient.rs`).],
+  caption: [Uncertain parameters (`SYNTHETIC_ND`, `closure_params` in `bepu/steady.rs`; `Scenario::params` in `bepu/transient.rs`).],
 ) <tab:uq-params>
 
 Every multiplier is clamped,
@@ -71,7 +73,7 @@ Every random number is a pure function of the seed $s$ and a counter (`C19`):
 $ c = (r d + p) D + j, quad w = S(S(s) plus.o c), quad u = 2^(-53) floor(w slash 2^11), $ <eq:uq-counter>
 for replica $r < N$, parameter $p < d$ and draw $j < D = 2$, with $S$ the SplitMix64 finalizer @steele2014 and $u$ clamped into $[2^(-1022), 1 - 2^(-53)]$. SRS uses $j = 0$. LHS draws per parameter a Fisher--Yates permutation $pi_p$ of the strata (partner $w mod (i + 1)$ from $j = 1$), checked by `C15`'s `invert_permutation`, and sets $u = (pi_p (r) + v) slash N$. Then $z = Phi^(-1)(u)$ (Acklam's approximation, tested to $10^(-8)$), $z <- L_R z$ with covariances, and @eq:uq-multiplier. One replica's draws can be recomputed alone from $(s, N, d)$; for `uq-ensemble` a test checks that replica 17, solved alone, reproduces its ensemble outputs bit for bit.
 
-The stages default to $s =$ `0x5EED_0812` and $N = 59$. The steady stage draws one design over the synthetic-data and closure parameters (16 with the builtin bundle), or one design per nuclide seeded with $s plus.o "ZAI"$ plus one closure design; each transient scenario draws one design of nine. Designs sharing the seed read the same stream: CRW and ULOF replica $r$ draw identical normals, and the steady and transient designs reuse uniforms at shifted positions.
+The stages default to $s =$ `0x5EED_0812`; `bepu-bench` defaults to $N = 59$ (one-sided 95/95 Wilks), while `bepu-hero` defaults to $N = 93$ (simultaneous two-sided 95/95 Wilks). The steady stage draws one design over the synthetic-data and closure parameters (16 with the builtin bundle), or one design per nuclide seeded with $s plus.o "ZAI"$ plus one closure design; each transient scenario draws one design of nine. Designs sharing the seed read the same stream: CRW and ULOF replica $r$ draw identical normals, and the steady and transient designs reuse uniforms at shifted positions.
 
 *Implementation:* `atome-uq` (`sampling.rs`, `covariance.rs`), `atome-kernel` (`uq_sampler.rs`).
 
@@ -101,11 +103,11 @@ The warm start and these statistics-grade tolerances cut a replica from six eige
 
 *Failed replicas.* A replica that fails gets a NaN row and a line in `failed.csv`; `summarize_finite` recomputes every statistic over the $N_"ok"$ finite replicas, so 59 requested replicas with one failure give no Wilks bound.
 
-*Implementation:* `atome-cli` (`m8c_steady.rs`, `m8c_transient.rs`, `m8c_cli.rs`, `sfr_bench.rs`), `atome-uq` (`ensemble.rs`, `search.rs`).
+*Implementation:* `atome-cli` (`bepu/{steady,transient,suite,hero_80gb,ensemble}.rs`, `benchmarks/spx_core.rs`), `atome-uq` (`ensemble.rs`, `stats.rs`, `search.rs`).
 
 == Batched Execution <sec:num-uq-batched>
 
-`PointProblem` (the synthetic ECCO-33 core or `SpxCoreProblem`) assembles one eigen point on the shared mesh. `CpuPoints` solves points independently on the CPU, `GpuPoints` in turn in one device session, and `CpuBatchedPoints` and `GpuBatchedPoints` in lockstep batches of at most 64 lanes (@alg:uq-lockstep).
+`PointProblem` (the synthetic ECCO-33 core or `SpxCoreProblem`) assembles one eigen point on the shared mesh. `CpuPoints` solves points independently on the CPU, `GpuPoints` in turn in one device session, and `CpuBatchedPoints` and `GpuBatchedPoints` in lockstep batches of at most 64 lanes (@alg:uq-lockstep). On >=80 GB GPU hosts (Blackwell G4 and H100 80 GB), `bepu-hero` (`bepu/hero_80gb.rs`, `G4HeroRegime`) reuses `BondarenkoXsProvider` across Picard iterations with Wave 4 pipelined streaming and active-lane Picard filtering, running two resident GPU regimes (defaulting to $N = 93$ two-sided 95/95 Wilks SRS replicas): Regime A (`32L x 3B`, `th_chunk_cores = 32`, direct device-layout Tier 2b subchannel/pin TH on GPU, `72.72 GiB` / `78.08 GB`, `320.0 s`, `3.44 s/rep`) and Regime B (`59L x 2B`, concurrent Tier 1 steady BEPU, `61.37 GiB` / `65.90 GB`, `116.0 s`, `1.25 s/rep`).
 
 #algorithm-box([Lockstep Batched Resident `odCMFD` (`solve_eigenvalue_cmfd_resident_batched`)])[
   + Build each lane's mesh cache, node aggregation and state; warm lanes upload $(Phi_0, k_0)$, cold lanes take the start-up sweeps together.
@@ -123,15 +125,15 @@ $ L_"run" &= max(1, thin min(L, thin floor(0.8 F slash b), thin floor(0.5 H slas
   b &= mu [384 N_c G + 128 N_c + G N_c (32 n_b + 16)] thin "bytes", $ <eq:uq-lanes>
 with $F$ the free device memory (device backend), $H$ the host memory, $n_b$ the BSR blocks per row and $h = N_c (12 G^2 + 200 G)$ bytes per Superphénix lane (4.3 GB at 220,560 cells × 33G). The margin is $mu = 1.5$ on the synthetic core and $mu = 1$ on the Superphénix core, which relies on the retry: a batch that runs out of device memory halves its lanes and restarts. Lanes recreate their device sessions at each batch.
 
-*Implementation:* `atome-cli` (`uq_cli.rs`), `atome-neutronics` (`cmfd/resident/batched.rs`), `atome-cuda` (`sp3_gpu/resident/batched.rs`).
+*Implementation:* `atome-cli` (`bepu/ensemble.rs`), `atome-neutronics` (`cmfd/resident/batched.rs`), `atome-cuda` (`sp3_gpu/resident/batched.rs`).
 
 == Statistics & Outputs <sec:num-uq-stats>
 
-`stats::summarize` reports, per output over the $N_"ok"$ finite replicas, the mean, the standard deviation ($N_"ok" - 1$), the Wilks order and both bounds, and the Spearman correlation with each input (ranks with ties broken by replica index; with covariances, the input is the group-averaged multiplier of each nuclide reaction). The steady stage plots empirical CDFs $F(y_((i))) = i slash N_"ok"$. Transient fan charts give, at each grid time, the mean and the Wilks bounds of that time's values (the sample range below 59 replicas) over the window every replica completed; the envelope is pointwise, not a band for whole trajectories. The steady and transient stages write `replicas.csv`, `summary.csv` and `failed.csv`; `m8c_summary.csv` holds one row per stage.
+`stats::summarize` reports, per output over the $N_"ok"$ finite replicas, the mean, the standard deviation ($N_"ok" - 1$), both the one-sided (`C20`) and simultaneous two-sided 95/95 Wilks orders and bounds (`WILKS_TWO_SIDED_95_95_SIZES = [93, 153]`), and the Spearman correlation with each input (exact mid-rank averaging on ties via `stats::ranks`, returning `0` for constant samples; with covariances, each nuclide-reaction input is collapsed via its fast-core reaction-rate-weighted group multiplier `weighted_group_mean`, falling back to flux or uniform mean). The steady stage writes a machine-readable uncertain-input specification `inputs.csv` (`write_bepu_inputs_spec_csv`) and plots empirical CDFs $F(y_((i))) = i slash N_"ok"$. Transient fan charts give, at each grid time, the mean and the Wilks bounds of that time's values (the sample range below 59 replicas) over the window every replica completed; the envelope is pointwise, not a band for whole trajectories. The steady and transient stages write `replicas.csv`, `summary.csv` and `failed.csv`; `m8c_summary.csv` holds one row per stage.
 
 == Verification Gates & Proof Obligations <sec:num-uq-verification>
 
-*Replica parity.* Host lanes match their single-lane solves bit for bit in $k$, flux, residual and cycles (`m8c_batched` test, 10 lanes); on the T4 and the L4 the six device lanes of `gpu_batched_lanes_match_single_lane_device_solves` were bit-identical to single-lane device solves (REVIEW §21.9--§21.10). The S-curve stage prints its verdict against the $|Delta k| <= 10^(-10)$ gate. On the CPU its two passes agree to $8.9 times 10^(-16)$ (`fast`); on the device the independent pass uses the device coarse solve and the lanes the host one (REVIEW §22.9), so the gate compares two solves converged to $10^(-10)$: $1.52 times 10^(-11)$ on the G4, flux-shape difference $9.1 times 10^(-9)$. The pin-power parity of the design note ($10^(-8)$) is not checked.
+*Replica parity.* Host lanes match their single-lane solves bit for bit in $k$, flux, residual and cycles (`batched_sp3` test, 10 lanes); on the T4 and the L4 the six device lanes of `gpu_batched_lanes_match_single_lane_device_solves` were bit-identical to single-lane device solves (REVIEW §21.9--§21.10). The S-curve stage prints its verdict against the $|Delta k| <= 10^(-10)$ gate. On the CPU its two passes agree to $8.9 times 10^(-16)$ (`fast`); on the device the independent pass uses the device coarse solve and the lanes the host one (REVIEW §22.9), so the gate compares two solves converged to $10^(-10)$: $1.46 times 10^(-11)$ on the G4, flux-shape difference $3.67 times 10^(-8)$. The pin-power parity of the design note ($10^(-8)$) is not checked.
 
 *Linear cross-check.* `uq-ensemble --linear-check` compares each replica's $delta k slash k$ with $sum_p S_p (m_p - 1)$ on the same samples, $S_p$ coming from the exact discrete adjoint (@eq:disc-adjoint); the variance of the predictions estimates $S^T C S$ while no draw is clamped. At $10^(-3)$ times the nominal deviations the variance ratio is $1.000004$ (REVIEW §20.3).
 
@@ -143,7 +145,7 @@ with $F$ the free device memory (device backend), $H$ the host memory, $n_b$ the
     [`C20`], [`wilks`: order switching at 59, 93, 124; order-statistic indices inside the sample], [$beta(N_m, m)$: unit test],
     [`C21`], [`batch_layout`: exact batch size or `None`, offsets in range and inverted; lane slots in range for $<= 64$ lanes; lane mask 1 exactly on active lanes], [Kani: three harnesses],
   ),
-  caption: [M8c proof obligations (`make creusot-prove`: `Proved (227 files)`). Independence, SplitMix64 quality and the floating-point parity of lanes are outside the proofs.],
+  caption: [BEPU proof obligations (`make creusot-prove`: `Proved (295 files)`). Independence, SplitMix64 quality and the floating-point parity of lanes are outside the proofs.],
 ) <tab:uq-proofs>
 
 == Measured Performance <sec:num-uq-perf>
@@ -152,21 +154,20 @@ with $F$ the free device memory (device backend), $H$ the host memory, $n_b$ the
   table(
     columns: (1.2fr, 0.55fr, 2.5fr),
     [*Stage*], [*Target*], [*G4, `extreme` tier (`docs/results_gpu/g4/m8c_bench/`)*],
-    [21-point 33G S-curve], [5 s], [batched 41.1 s (18 lanes, 2 batches, 48.6 GiB), independent 41.8 s; worth 4,744 pcm],
-    [59 coupled steady replicas], [60 s], [74.7 s; $sigma(k_"hot")$ = 1,671 pcm; upper bound of $T_"f,peak"$ 2,900 K, lower bound of the melt margin 123 K],
-    [59 × 100 s CRW / ULOF], [5 min], [24.0 s / 9.5 s (host CPU, 8 × 18 RZ); CRW upper bounds 1.448 (peak power), 2,448 K (peak fuel); ULOF: all 59 boil, lower bound of the time to boiling 16.5 s],
+    [21-point 33G S-curve], [5 s], [batched 24.8 s (20 lanes, 2 batches, 40.1 GiB), independent 20.7 s; worth 4,744 pcm],
+    [93 coupled steady replicas], [60 s], [96.3 s (synthetic; live 22-nuclide `JEFF-3.3`: 410.4 s); $sigma(k_"hot")$ = 1,582 pcm; upper bound of $T_"f,peak"$ 2,936 K (1-sided) / 2,976 K (2-sided), lower melt margin 87.8 K / 47.8 K],
+    [93 × 100 s CRW / ULOF], [5 min], [10.94 s / 7.67 s (host CPU, 8 × 18 RZ; CRW `.atgtt` `17.18x` @ `1.0e-6`); CRW 1-sided upper 1.448 / 2,448 K (2-sided 1.522 / 2,480 K); ULOF: all 93 boil, 1-sided order-2 lower boiling time 17.0 s],
   ),
-  caption: [M8c stages on the RTX PRO 6000 (G4), synthetic data, no failed replica. The targets assume batched Tier 2b steady replicas and 3D transients, which are not built.],
+  caption: [M8c stages on the RTX PRO 6000 (G4), synthetic data, no failed replica. Batched Tier 2b steady replicas are implemented in `bepu-hero` Regime A (`93` live 22-nuclide `JEFF-3.3` replicas, `72.72 GiB`, `319.7 s` / `3.44 s/rep`, `75.5 s` Tier 2b TH) alongside Regime B (`59L x 2B`, `61.37 GiB`, `115.6 s` / `1.24 s/rep`); 3D GPU transients remain unbuilt.],
 ) <tab:uq-perf>
 
 Batching has not yet paid on the large core: the batched S-curve took 203.4 s against 145.3 s independent on the L4 and 120.1 s against 104.7 s on the A100 (REVIEW §22.9--§22.10). On the 546-cell synthetic core, 59 replicas ran 3.7 times faster batched than one by one on the L4 (REVIEW §21.10).
 
 == Limitations <sec:num-uq-limits>
 
-#validity-box([M8c Engine as Built])[
-  - No covariance-driven ensemble is recorded; covariances are per nuclide, without MF34 or cross-nuclide terms, and leave self-shielding factors unperturbed.
-  - Recorded steady replicas use the two-group bundle with Tier-1 channels and no thermal expansion; transients use the Phénix RZ fixture and stop at sodium boiling.
-  - Coupled steady and transient replicas are not batched; lanes solve their coarse problems on the host. The M8c time targets are not met.
-  - Not built: Sobol sampling, Doppler/void/KGH matrices as one batch, the critical search on the Superphénix core. `m8c-bench --covariance` is parsed but unused.
-  - For an output constant over the ensemble, the Spearman values reflect the tie-breaking by replica index (e.g. $-0.33$ for $beff$ against the CRW time to boiling on the G4) and carry no information.
+#validity-box([BEPU Engine as Built])[
+  - Live 22-nuclide `JEFF-3.3` Schema `2.0.0` covariance ensembles execute via `bepu-bench --bundle` and `bepu-hero --bundle` with `/region_nuclides/` propagation. Covariances remain per nuclide, without MF34 or cross-nuclide terms, and leave self-shielding factors unperturbed.
+  - Synthetic baseline steady replicas in @tab:uq-perf use the two-group bundle with Tier-1 channels and no thermal expansion; `bepu-hero` Regime A batches explicit Tier 2b subchannel/pin TH on Blackwell GPUs. Transients use the Phénix RZ fixture and stop at sodium boiling.
+  - Batched lanes still solve their coarse problems on the host; Sobol sampling and a Superphénix critical search are not implemented. `bepu-bench --covariance` is parsed but unused.
+  - For an output constant over the ensemble, mid-rank averaging yields zero rank variance and `pearson` returns `0.0` cleanly (no artificial tie-breaking correlation).
 ]

@@ -485,7 +485,7 @@ archive_state() {
     {
       for f in "${st}/deck_meta.json" "${st}/core_lattice_index.csv" "${st}/state_summary.csv" \
                "${st}/materials.xml" "${st}/geometry.xml" "${st}/tallies.xml" "${st}/seed_01/summary.h5"; do
-        [[ -e "${f}" ]] && echo "${f}"
+        if [[ -e "${f}" ]]; then echo "${f}"; fi
       done
       find "${st}" -maxdepth 2 \( -name 'statepoint.*.h5' -o -name 'openmc.log' -o -name 'seed_metrics.csv' -o -name 'settings.xml' \) | sort
     } > "${list_file}"
@@ -573,8 +573,11 @@ wait_for_slot() {
       fi
     done
     ACTIVE_PIDS=(${new_pids[@]+"${new_pids[@]}"})
-    [[ ${#ACTIVE_PIDS[@]} -ge "${max_w}" ]] && sleep 2
+    if [[ ${#ACTIVE_PIDS[@]} -ge "${max_w}" ]]; then
+      sleep 2
+    fi
   done
+  return 0
 }
 
 # ---------- main ----------
@@ -622,6 +625,7 @@ for ((i = 0; i < ${#SCHED_STATE[@]}; i++)); do
       continue
     fi
     wait_for_slot "${WORKERS}"
+    update_state_and_global_summary "${st}" "${mode}" "${r}" "${p}" "${act}"
     run_seed "${st}" "${idx}" "${snum}" "${slot}" "${p}" "${ina}" "${act}" &
     ACTIVE_PIDS+=("$!")
     slot=$((slot + 1))
