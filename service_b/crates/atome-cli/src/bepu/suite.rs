@@ -693,7 +693,8 @@ fn solve_scurve_batched_gpu_shared_base(
                 Ok(be)
             },
             |l| {
-                MultiGroupOperator::assemble_steady_compact_with_pattern(
+                MultiGroupOperator::assemble_with_pattern(
+                    TransportMode::TransportSp3,
                     problem.mesh(),
                     &xs_all[l],
                     PrecondKind::BlockJacobi,
@@ -764,7 +765,8 @@ fn solve_scurve_batched_gpu_shared_base(
                 Ok(be)
             },
             |l| {
-                MultiGroupOperator::assemble_steady_compact_with_pattern(
+                MultiGroupOperator::assemble_with_pattern(
+                    TransportMode::TransportSp3,
                     problem.mesh(),
                     &xs_all[anchors[l]],
                     PrecondKind::BlockJacobi,
@@ -829,7 +831,8 @@ fn solve_scurve_batched_gpu_shared_base(
                 Ok(be)
             },
             |l| {
-                MultiGroupOperator::assemble_steady_compact_with_pattern(
+                MultiGroupOperator::assemble_with_pattern(
+                    TransportMode::TransportSp3,
                     problem.mesh(),
                     &xs_all[tail_idxs[l]],
                     PrecondKind::BlockJacobi,

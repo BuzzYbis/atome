@@ -2548,7 +2548,15 @@ fn gpu_shared_base_batched_matches_single_lane() {
                 )
                 .map_err(Into::into)
             },
-            |k| Ok(ops[b1_idx[k]].clone()),
+            |k| {
+                MultiGroupOperator::assemble_with_pattern(
+                    TransportMode::TransportSp3,
+                    &mesh,
+                    &xs[b1_idx[k]],
+                    PrecondKind::BlockJacobi,
+                    &pattern,
+                )
+            },
         )
         .unwrap();
     let b2_idx = [1_usize, 3];
@@ -2580,101 +2588,15 @@ fn gpu_shared_base_batched_matches_single_lane() {
                 )
                 .map_err(Into::into)
             },
-            |k| Ok(ops[b2_idx[k]].clone()),
-        )
-        .unwrap();
-    for (&l, res) in b1_idx
-        .iter()
-        .chain(&b2_idx)
-        .zip(b1_res.into_iter().chain(b2_res))
-    {
-        let b = res.unwrap();
-        let mut c_single = GpuSp3SessionCache::new();
-        let (s, _) = sp3
-            .solve_eigen_cmfd_gpu_cached(
-                &mesh,
-                &xs[l],
-                &ops[l],
-                &ecfg,
-                &cfg,
-                &tol,
-                None,
-                &mut c_single,
-            )
-            .unwrap();
-        let dk = (b.solution.keff - s.solution.keff).abs();
-        let df = rel_diff(&b.solution.flux.0, &s.solution.flux.0);
-        assert!(
-            dk <= 1.0e-12 && df <= 1.0e-11,
-            "shared-base xs lane {l}: dk={dk:.2e} df={df:.2e}"
-        );
-    }
-    // Two-batch `new_from_shared_base_xs` parity check (Batch 2 reuses `caches[0]` with xs[1] != xs[0]).
-    let mut xs_caches: Vec<GpuSp3SessionCache> =
-        (0..3).map(|_| GpuSp3SessionCache::new()).collect();
-    let mut xs_stats = vec![ResidentGpuStats::default(); 3];
-    let b1_idx = [0_usize, 2, 4];
-    let b1_xs: Vec<&MacroXsField> = b1_idx.iter().map(|&i| &xs[i]).collect();
-    let b1_g = vec![None; b1_idx.len()];
-    let (b1_res, _) =
-        atome_neutronics::solve_eigenvalue_cmfd_resident_batched_shared_base(
-            &mesh,
-            &xs[0],
-            &ops[0],
-            &b1_xs,
-            &b1_g,
-            &ecfg,
-            &cfg,
-            &tol,
-            |tables| {
-                GpuBatchedResidentCmfd::new_from_shared_base_xs(
-                    &g.rt,
-                    &g.lib,
-                    &mut xs_caches,
-                    &mut xs_stats,
+            |k| {
+                MultiGroupOperator::assemble_with_pattern(
+                    TransportMode::TransportSp3,
                     &mesh,
-                    &xs[0],
-                    &ops[0],
+                    &xs[b2_idx[k]],
+                    PrecondKind::BlockJacobi,
                     &pattern,
-                    &b1_xs,
-                    tables,
-                    false,
                 )
-                .map_err(Into::into)
             },
-            |k| Ok(ops[b1_idx[k]].clone()),
-        )
-        .unwrap();
-    let b2_idx = [1_usize, 3];
-    let b2_xs: Vec<&MacroXsField> = b2_idx.iter().map(|&i| &xs[i]).collect();
-    let b2_g = vec![None; b2_idx.len()];
-    let (b2_res, _) =
-        atome_neutronics::solve_eigenvalue_cmfd_resident_batched_shared_base(
-            &mesh,
-            &xs[0],
-            &ops[0],
-            &b2_xs,
-            &b2_g,
-            &ecfg,
-            &cfg,
-            &tol,
-            |tables| {
-                GpuBatchedResidentCmfd::new_from_shared_base_xs(
-                    &g.rt,
-                    &g.lib,
-                    &mut xs_caches[..2],
-                    &mut xs_stats[..2],
-                    &mesh,
-                    &xs[0],
-                    &ops[0],
-                    &pattern,
-                    &b2_xs,
-                    tables,
-                    true,
-                )
-                .map_err(Into::into)
-            },
-            |k| Ok(ops[b2_idx[k]].clone()),
         )
         .unwrap();
     for (&l, res) in b1_idx

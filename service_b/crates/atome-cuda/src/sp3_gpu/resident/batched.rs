@@ -406,7 +406,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             mesh, base_xs, base_op, xs_lanes, pattern, &map,
         )?;
         let mut shared_geom: Option<Arc<SharedResidentGeom>> = None;
-        let mut shared_xs: Option<SharedConstantXs> = None;
+        let mut shared_xs: Option<SharedConstantXs<'_>> = None;
         let mut caches_it = caches.iter_mut();
         let mut stats_it = stats.iter_mut();
         let mut lanes = Vec::with_capacity(n);

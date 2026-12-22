@@ -331,50 +331,32 @@ impl SharedResidentGeom {
 }
 
 /// Immutable constant-XS device slices shared across lanes whose tables are bitwise identical.
-pub(super) struct SharedConstantXs {
-    prod_key: (usize, usize, u64),
+/// Borrows lane 0's live host slices so no temporary buffer address can ever be reused after free.
+pub(super) struct SharedConstantXs<'t> {
+    prod_src: &'t [f64],
     prod: Arc<CudaSlice<f64>>,
-    f_emit_key: (usize, usize, u64),
+    f_emit_src: &'t [f64],
     f_emit: Arc<CudaSlice<f64>>,
-    chi_cell_key: (usize, usize, u64),
+    chi_cell_src: &'t [f64],
     chi_cell: Arc<CudaSlice<f64>>,
-    bnd_h_key: (usize, usize, u64),
+    bnd_h_src: &'t [[f64; 2]],
     bnd_h: Arc<CudaSlice<f64>>,
 }
 
-/// Computes a lightweight order-sensitive hash over an `f64` slice's raw bits.
-fn hash_f64_bits(src: &[f64]) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for &v in src {
-        v.to_bits().hash(&mut h);
-    }
-    h.finish()
+/// Returns `true` when two `f64` slices are the same allocation or bitwise identical.
+fn f64_slice_bits_eq(a: &[f64], b: &[f64]) -> bool {
+    std::ptr::eq(a, b)
+        || (a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()))
 }
 
-/// Returns a shared `Arc<CudaSlice<f64>>` matching `src`, uploading only on cache miss.
-/// Checks pointer + length first so lanes borrowing `&base_op` hit in `O(1)` without hashing.
-fn get_or_upload_f64(
-    stream: &Arc<CudaStream>,
-    src: &[f64],
-    what: &str,
-    cached_key: &mut (usize, usize, u64),
-    cached_buf: &mut Arc<CudaSlice<f64>>,
-) -> Result<Arc<CudaSlice<f64>>, CudaError> {
-    let ptr = src.as_ptr().addr();
-    let len = src.len();
-    if ptr == cached_key.0 && len == cached_key.1 {
-        return Ok(Arc::clone(cached_buf));
-    }
-    let h = hash_f64_bits(src);
-    // Also check bitwise content match when slices have different host allocations (e.g. `bnd_h`).
-    if len == cached_key.1 && h == cached_key.2 {
-        return Ok(Arc::clone(cached_buf));
-    }
-    let buf = Arc::new(up(stream, src, what)?);
-    *cached_key = (ptr, len, h);
-    *cached_buf = Arc::clone(&buf);
-    Ok(buf)
+/// Returns `true` when two boundary Marshak tables are the same allocation or bitwise identical.
+fn bnd_h_bits_eq(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    std::ptr::eq(a, b)
+        || (a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits()
+            }))
 }
 
 /// Static device tables of the restriction and fission kernels.
@@ -409,11 +391,11 @@ impl DevTables {
     // constructors
     /// Uploads static restriction, coarse-face, boundary, and fission cross-section tables; swaps
     /// `chi` and `nu_sig_f` in adjoint mode so `cmfd_fission_f64` applies `F^T`.
-    fn upload(
+    fn upload<'t>(
         stream: &Arc<CudaStream>,
-        t: &ResidentTables<'_>,
+        t: &'t ResidentTables<'_>,
         shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
-        shared_xs: Option<&mut Option<SharedConstantXs>>,
+        shared_xs: Option<&mut Option<SharedConstantXs<'t>>>,
     ) -> Result<Self, CudaError> {
         let geom = if let Some(slot) = shared_geom {
             if let Some(existing) = slot.as_ref()
@@ -435,73 +417,53 @@ impl DevTables {
             None
         };
         let f_emit_src = if t.adjoint { t.nu_sig_f } else { t.chi };
-        let bnd_h_flat: Vec<f64> = t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
         let (prod, f_emit, chi_cell, bnd_h) = if let Some(slot) = shared_xs {
-            if let Some(s) = slot.as_mut() {
-                (
-                    get_or_upload_f64(
-                        stream,
-                        t.prod,
-                        "prod",
-                        &mut s.prod_key,
-                        &mut s.prod,
-                    )?,
-                    get_or_upload_f64(
-                        stream,
-                        f_emit_src,
-                        "fission spectrum",
-                        &mut s.f_emit_key,
-                        &mut s.f_emit,
-                    )?,
-                    get_or_upload_f64(
-                        stream,
-                        t.chi_cell,
-                        "chi_cell",
-                        &mut s.chi_cell_key,
-                        &mut s.chi_cell,
-                    )?,
-                    get_or_upload_f64(
-                        stream,
-                        &bnd_h_flat,
-                        "bnd_h",
-                        &mut s.bnd_h_key,
-                        &mut s.bnd_h,
-                    )?,
-                )
+            if let Some(s) = slot.as_ref() {
+                let prod = if f64_slice_bits_eq(t.prod, s.prod_src) {
+                    Arc::clone(&s.prod)
+                } else {
+                    Arc::new(up(stream, t.prod, "prod")?)
+                };
+                let f_emit = if f64_slice_bits_eq(f_emit_src, s.f_emit_src) {
+                    Arc::clone(&s.f_emit)
+                } else {
+                    Arc::new(up(stream, f_emit_src, "fission spectrum")?)
+                };
+                let chi_cell = if f64_slice_bits_eq(t.chi_cell, s.chi_cell_src) {
+                    Arc::clone(&s.chi_cell)
+                } else {
+                    Arc::new(up(stream, t.chi_cell, "chi_cell")?)
+                };
+                let bnd_h = if bnd_h_bits_eq(&t.bnd_h, s.bnd_h_src) {
+                    Arc::clone(&s.bnd_h)
+                } else {
+                    let bnd_h_flat: Vec<f64> =
+                        t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
+                    Arc::new(up(stream, &bnd_h_flat, "bnd_h")?)
+                };
+                (prod, f_emit, chi_cell, bnd_h)
             } else {
+                let bnd_h_flat: Vec<f64> =
+                    t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
                 let prod = Arc::new(up(stream, t.prod, "prod")?);
                 let f_emit = Arc::new(up(stream, f_emit_src, "fission spectrum")?);
                 let chi_cell = Arc::new(up(stream, t.chi_cell, "chi_cell")?);
                 let bnd_h = Arc::new(up(stream, &bnd_h_flat, "bnd_h")?);
                 *slot = Some(SharedConstantXs {
-                    prod_key: (
-                        t.prod.as_ptr().addr(),
-                        t.prod.len(),
-                        hash_f64_bits(t.prod),
-                    ),
+                    prod_src: t.prod,
                     prod: Arc::clone(&prod),
-                    f_emit_key: (
-                        f_emit_src.as_ptr().addr(),
-                        f_emit_src.len(),
-                        hash_f64_bits(f_emit_src),
-                    ),
+                    f_emit_src,
                     f_emit: Arc::clone(&f_emit),
-                    chi_cell_key: (
-                        t.chi_cell.as_ptr().addr(),
-                        t.chi_cell.len(),
-                        hash_f64_bits(t.chi_cell),
-                    ),
+                    chi_cell_src: t.chi_cell,
                     chi_cell: Arc::clone(&chi_cell),
-                    bnd_h_key: (
-                        bnd_h_flat.as_ptr().addr(),
-                        bnd_h_flat.len(),
-                        hash_f64_bits(&bnd_h_flat),
-                    ),
+                    bnd_h_src: &t.bnd_h,
                     bnd_h: Arc::clone(&bnd_h),
                 });
                 (prod, f_emit, chi_cell, bnd_h)
             }
         } else {
+            let bnd_h_flat: Vec<f64> =
+                t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
             (
                 Arc::new(up(stream, t.prod, "prod")?),
                 Arc::new(up(stream, f_emit_src, "fission spectrum")?),
@@ -856,15 +818,15 @@ impl<'a> GpuResidentCmfd<'a> {
         clippy::too_many_arguments,
         reason = "leader lane constructor threading base operator, reuse flag, shared geom, and shared XS"
     )]
-    pub(super) fn new_shared_base_leader_from_xs(
+    pub(super) fn new_shared_base_leader_from_xs<'t>(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
         cache: &'a mut GpuSp3SessionCache,
         base_op: &MultiGroupOperator,
         xs_lane0: &atome_data::MacroXsField,
-        tables: &ResidentTables<'_>,
+        tables: &'t ResidentTables<'_>,
         shared_geom: &mut Option<Arc<SharedResidentGeom>>,
-        shared_xs: &mut Option<SharedConstantXs>,
+        shared_xs: &mut Option<SharedConstantXs<'t>>,
         reuse_base_cache: bool,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
@@ -906,16 +868,16 @@ impl<'a> GpuResidentCmfd<'a> {
         clippy::too_many_arguments,
         reason = "follower lane constructor sharing geometry, constant XS, and lane 0 cached metadata"
     )]
-    pub(super) fn new_shared_base_follower_from_xs(
+    pub(super) fn new_shared_base_follower_from_xs<'t>(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
         cache: &'a mut GpuSp3SessionCache,
         base_cached: &super::cache::CachedBsrOperator,
         cell_volumes: &[f64],
         xs: &atome_data::MacroXsField,
-        tables: &ResidentTables<'_>,
+        tables: &'t ResidentTables<'_>,
         shared_geom: &mut Option<Arc<SharedResidentGeom>>,
-        shared_xs: &mut Option<SharedConstantXs>,
+        shared_xs: &mut Option<SharedConstantXs<'t>>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
         let t0 = std::time::Instant::now();
@@ -1002,7 +964,7 @@ impl<'a> GpuResidentCmfd<'a> {
         clippy::too_many_arguments,
         reason = "finishes device table upload and resident buffer allocation across constructors"
     )]
-    fn finish_init(
+    fn finish_init<'t>(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
         stream: Arc<CudaStream>,
@@ -1010,9 +972,9 @@ impl<'a> GpuResidentCmfd<'a> {
         stored_op: Option<&'a MultiGroupOperator>,
         has_upscatter: bool,
         c: Counts,
-        tables: &ResidentTables<'_>,
+        tables: &'t ResidentTables<'_>,
         shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
-        shared_xs: Option<&mut Option<SharedConstantXs>>,
+        shared_xs: Option<&mut Option<SharedConstantXs<'t>>>,
         stats: &'a mut ResidentGpuStats,
         t0: std::time::Instant,
     ) -> Result<Self, CudaError> {

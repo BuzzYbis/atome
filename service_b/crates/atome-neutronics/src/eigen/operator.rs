@@ -2079,17 +2079,33 @@ impl MultiGroupOperator {
     > {
         Ok(if adjoint {
             let adj = self.adjoint_parts()?;
-            (
-                &adj.within_group[g],
-                adj.compact[g].as_ref(),
-                &self.adjoint_preconds()?[g],
-            )
+            let preconds = self.adjoint_preconds()?;
+            let op = adj.within_group.get(g).ok_or_else(|| {
+                NeutronicsError::InvalidInput(format!(
+                    "adjoint group {g} missing within-group operator"
+                ))
+            })?;
+            let compact = adj.compact.get(g).and_then(Option::as_ref);
+            let precond = preconds.get(g).ok_or_else(|| {
+                NeutronicsError::InvalidInput(format!(
+                    "adjoint group {g} missing preconditioner"
+                ))
+            })?;
+            (op, compact, precond)
         } else {
-            (
-                &self.within_group[g],
-                self.compact[g].as_ref(),
-                &self.forward_preconds()?[g],
-            )
+            let preconds = self.forward_preconds()?;
+            let op = self.within_group.get(g).ok_or_else(|| {
+                NeutronicsError::InvalidInput(format!(
+                    "forward group {g} missing within-group operator"
+                ))
+            })?;
+            let compact = self.compact.get(g).and_then(Option::as_ref);
+            let precond = preconds.get(g).ok_or_else(|| {
+                NeutronicsError::InvalidInput(format!(
+                    "forward group {g} missing preconditioner"
+                ))
+            })?;
+            (op, compact, precond)
         })
     }
 
