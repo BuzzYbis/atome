@@ -2632,6 +2632,159 @@ fn gpu_shared_base_batched_matches_single_lane() {
 }
 
 #[test]
+fn gpu_batched_device_coarse_matches_single_lane() {
+    let Some(g) = gpu("gpu_batched_device_coarse_matches_single_lane") else {
+        return;
+    };
+    let coords = hex_ring_coords(3);
+    let n_hex = coords.len();
+    let (nz, ng, cph) = (4_usize, 3_usize, 6_usize);
+    let z_edges: Vec<f64> = (0..=nz)
+        .map(|k| 100.0 * usize_to_f64(k) / usize_to_f64(nz))
+        .collect();
+    let base = Hex2dMesh::new(
+        &coords,
+        &vec![0_usize; n_hex],
+        17.90,
+        HexSubdivision::Tri(1),
+        None,
+        BoundaryCond::Vacuum,
+    )
+    .unwrap();
+    let mesh = HexZMesh::new(
+        base,
+        z_edges,
+        Some(vec![0_usize; nz * n_hex * cph]),
+        BoundaryCond::Vacuum,
+    )
+    .unwrap();
+    let pattern = atome_neutronics::MeshSparsityPattern::build(&mesh).unwrap();
+    let nc = atome_mesh::GeometryEngine::num_cells(&mesh);
+    let lanes = 5_usize;
+    let xs: Vec<MacroXsField> = (0..lanes)
+        .map(|rod_layers| {
+            let mut regs = vec![0_usize; nc];
+            for iz in 0..rod_layers.min(nz) {
+                for s in 0..cph {
+                    regs[iz * n_hex * cph + s] = 1;
+                }
+            }
+            build_xs(&regs, ng, false)
+        })
+        .collect();
+    let base_op = MultiGroupOperator::assemble_steady_compact_with_pattern(
+        &mesh,
+        &xs[0],
+        PrecondKind::BlockJacobi,
+        &pattern,
+    )
+    .unwrap();
+    let ecfg = EigenConfig {
+        precond: PrecondKind::BlockJacobi,
+        ..eigen_cfg()
+    };
+    let cfg = CmfdConfig {
+        spatial_block: cph,
+        ..Default::default()
+    };
+    let tol = test_tol();
+    let xs_refs: Vec<&MacroXsField> = xs.iter().collect();
+    let guesses = vec![None; lanes];
+    let mut xs_caches: Vec<GpuSp3SessionCache> =
+        (0..lanes).map(|_| GpuSp3SessionCache::new()).collect();
+    let mut xs_stats = vec![ResidentGpuStats::default(); lanes];
+    let (batched, _) =
+        atome_neutronics::solve_eigenvalue_cmfd_resident_batched_shared_base(
+            &mesh,
+            &xs[0],
+            &base_op,
+            &xs_refs,
+            &guesses,
+            &ecfg,
+            &cfg,
+            &tol,
+            |tables| {
+                GpuBatchedResidentCmfd::new_from_shared_base_xs(
+                    &g.rt,
+                    &g.lib,
+                    &mut xs_caches,
+                    &mut xs_stats,
+                    &mesh,
+                    &xs[0],
+                    &base_op,
+                    &pattern,
+                    &xs_refs,
+                    tables,
+                    false,
+                )
+                .map(|b| b.with_device_coarse(true))
+                .map_err(Into::into)
+            },
+            |l| {
+                MultiGroupOperator::assemble_with_pattern(
+                    TransportMode::TransportSp3,
+                    &mesh,
+                    &xs[l],
+                    PrecondKind::BlockJacobi,
+                    &pattern,
+                )
+            },
+        )
+        .unwrap();
+    for (l, res) in batched.into_iter().enumerate() {
+        let b = res.unwrap();
+        let op_l = MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &mesh,
+            &xs[l],
+            PrecondKind::BlockJacobi,
+            &pattern,
+        )
+        .unwrap();
+        let mut c_single = GpuSp3SessionCache::new();
+        let mut st_single = ResidentGpuStats::default();
+        let s = solve_eigenvalue_cmfd_resident(
+            &mesh,
+            &xs[l],
+            &op_l,
+            &ecfg,
+            &cfg,
+            &tol,
+            None,
+            |t| {
+                Ok(GpuResidentCmfd::new(
+                    &g.rt,
+                    &g.lib,
+                    &mut c_single,
+                    &op_l,
+                    t,
+                    &mut st_single,
+                )?
+                .with_device_coarse(true))
+            },
+        )
+        .unwrap();
+        let dk = (b.solution.keff - s.solution.keff).abs();
+        let df = rel_diff(&b.solution.flux.0, &s.solution.flux.0);
+        assert_eq!(
+            b.cmfd_cycles, s.cmfd_cycles,
+            "device coarse lane {l} cycles"
+        );
+        assert!(
+            dk <= 1.0e-12 && df <= 1.0e-11,
+            "device coarse lane {l}: dk={dk:.2e} df={df:.2e}"
+        );
+        assert!(
+            xs_stats[l].coarse_outers > 0 && xs_stats[l].coarse_inner_iters > 0,
+            "device coarse lane {l} did not execute GPU coarse solves: {:?}",
+            xs_stats[l]
+        );
+    }
+    eprintln!(
+        "[gpu-test] batched multi-stream device coarse ({lanes} lanes): matches single-lane <= 1e-12"
+    );
+}
+
+#[test]
 fn gpu_space_time_linear_matches_cpu() {
     use atome_data::DecayHeatMetadata;
     use atome_neutronics::{

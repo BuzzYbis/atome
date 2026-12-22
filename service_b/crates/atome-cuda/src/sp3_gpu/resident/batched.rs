@@ -23,20 +23,23 @@ use std::sync::Arc;
 use crate::CudaError;
 use atome_kernel::batch_layout::{MAX_BATCH, lane_mask, lane_slot, table_slot};
 use atome_neutronics::{
-    BatchedResidentBackend, CoarseRestriction, HostRestrict, InnerCfg,
-    MultiGroupOperator, ResidentCmfdBackend, ResidentTables, StreamingBatchedBackend,
+    BatchedResidentBackend, CoarseOutcome, CoarseRequest, CoarseRestriction,
+    CoarseSystem, HostRestrict, InnerCfg, MultiGroupOperator, ResidentCmfdBackend,
+    ResidentTables, StreamingBatchedBackend, coarse_eigen_iterate,
 };
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
 
+use super::super::coarse::{DeviceCoarseBuffers, DeviceCoarseLinAlg};
 use super::{
     GpuResidentCmfd, Kern, ResidentGpuStats, SharedConstantXs, SharedResidentGeom,
     dev_err, elapsed_ns,
 };
 use crate::kernels::GpuKernelLibrary;
 use crate::sp3_gpu::{
-    GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS, SharedBaseOverlay, SharedBasePertMap,
-    WARM_PCG_BATCH_CAP, build_shared_base_pert_map, build_shared_base_pert_map_from_xs,
-    extract_shared_base_overlay, extract_shared_base_overlay_from_xs,
+    DEVICE_COARSE_MIN_NODES, GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS,
+    SharedBaseOverlay, SharedBasePertMap, WARM_PCG_BATCH_CAP, build_shared_base_pert_map,
+    build_shared_base_pert_map_from_xs, extract_shared_base_overlay,
+    extract_shared_base_overlay_from_xs, gpu_device_coarse_enabled,
     gpu_shared_base_enabled,
 };
 
@@ -69,6 +72,21 @@ fn batched_pcg_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("ATOME_GPU_BATCHED_PCG").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Maximum number of concurrent non-blocking CUDA streams used for batched coarse eigensolves.
+fn coarse_stream_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(raw) = std::env::var("ATOME_GPU_COARSE_STREAMS")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n.clamp(1, 16);
+        }
+        std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(1, 8)
     })
 }
 
@@ -193,11 +211,68 @@ impl SharedBaseDevice {
     }
 }
 
+/// Result record returned by one coarse-worker thread per solved lane.
+type CoarseWorkerDone = Vec<(usize, Vec<f64>, CoarseOutcome, usize, u64)>;
+
+/// Runs all assigned coarse eigensolves sequentially on one worker's dedicated CUDA stream.
+fn run_coarse_worker(
+    rt: &crate::context::CudaRuntime,
+    lib: &GpuKernelLibrary,
+    worker: &mut CoarseWorker,
+    worker_jobs: Vec<(usize, Vec<f64>)>,
+    systems: &[Option<CoarseSystem<'_>>],
+    reqs: &[CoarseRequest],
+) -> Result<CoarseWorkerDone, atome_neutronics::NeutronicsError> {
+    rt.context()
+        .bind_to_thread()
+        .map_err(|e| dev_err("coarse worker bind", e))?;
+    let mut done = Vec::with_capacity(worker_jobs.len());
+    for (l, mut phi) in worker_jobs {
+        let Some(sys) = systems[l] else {
+            return Err(atome_neutronics::NeutronicsError::InvalidInput(format!(
+                "missing coarse system for active lane {l}"
+            )));
+        };
+        let t0 = std::time::Instant::now();
+        let nnz = sys.indices.len();
+        if !worker.bufs.as_ref().is_some_and(|b| b.fits(sys.n, nnz)) {
+            worker.bufs = Some(DeviceCoarseBuffers::new(&worker.stream, sys.n, nnz)?);
+        }
+        let buffers = worker.bufs.as_mut().ok_or_else(|| {
+            atome_neutronics::NeutronicsError::InvalidInput(
+                "device coarse worker buffers".to_owned(),
+            )
+        })?;
+        let mut bytes = 0_usize;
+        let mut la = DeviceCoarseLinAlg {
+            lib,
+            stream: &worker.stream,
+            b: buffers,
+            bytes: &mut bytes,
+        };
+        let outcome = coarse_eigen_iterate(&mut la, &sys, &reqs[l], &mut phi)?;
+        done.push((l, phi, outcome, bytes, elapsed_ns(t0)));
+    }
+    Ok(done)
+}
+
+/// Dedicated non-blocking CUDA stream and persistent coarse workspace for concurrent batched
+/// node eigensolves (`~6.7 MiB` per worker on 36,760 nodes; `<= 8` workers => `~54 MiB` total).
+struct CoarseWorker {
+    stream: Arc<CudaStream>,
+    bufs: Option<DeviceCoarseBuffers>,
+}
+
 /// Lane-batched device resident CMFD backend (see the module docs).
 pub struct GpuBatchedResidentCmfd<'a> {
     lanes: Vec<GpuResidentCmfd<'a>>,
+    rt: &'a crate::context::CudaRuntime,
     lib: &'a GpuKernelLibrary,
     stream: Arc<CudaStream>,
+    enable_device_coarse: bool,
+    coarse_workers: Vec<CoarseWorker>,
+    /// Per-group warm PCG initial batch length hint (100% bit-exact adaptive batching).
+    group_step_hint: Vec<usize>,
     /// `[lane][8]` PCG scalars of the batch.
     scalars: CudaSlice<f64>,
     host_scalars: Vec<f64>,
@@ -231,6 +306,9 @@ impl Drop for GpuBatchedResidentCmfd<'_> {
         // Ensure all asynchronous lane-batched kernels referencing raw pointers in `vec_table` /
         // `mat_table` have completed before any lane `CudaSlice` in `self.lanes` is dropped.
         let _ = self.stream.synchronize();
+        for w in &self.coarse_workers {
+            let _ = w.stream.synchronize();
+        }
     }
 }
 
@@ -756,6 +834,8 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         let vec_table = stream
             .clone_htod(&vec_ptrs)
             .map_err(|e| dev_err("batched vector table", e))?;
+        let enable_device_coarse =
+            gpu_device_coarse_enabled() && lanes[0].c.n_nodes >= DEVICE_COARSE_MIN_NODES;
         Ok(Self {
             scalars: alloc_f64(8 * n, "batched scalars")?,
             host_scalars: vec![0.0; 8 * n],
@@ -778,10 +858,124 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             tols: alloc_f64(n, "batched tolerances")?,
             vec_table,
             lanes,
+            rt,
             lib,
             stream,
+            enable_device_coarse,
+            coarse_workers: Vec::new(),
+            group_step_hint: vec![4; ng],
             pcg_launches: 0,
         })
+    }
+
+    /// Enables or disables multi-stream GPU coarse eigensolves (`false`: CPU host coarse solve).
+    #[must_use]
+    pub fn with_device_coarse(mut self, on: bool) -> Self {
+        self.enable_device_coarse = on;
+        self
+    }
+
+    /// Solves the masked lanes' assembled coarse eigenproblems concurrently across up to
+    /// `coarse_stream_cap()` non-blocking CUDA streams, reusing one persistent
+    /// [`DeviceCoarseBuffers`] workspace per stream.
+    fn solve_coarse_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, atome_neutronics::NeutronicsError> {
+        let n = self.lanes.len();
+        let mut outcomes = vec![CoarseOutcome::NotOffered; n];
+        if !self.enable_device_coarse {
+            return Ok(outcomes);
+        }
+        let active_lanes: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(l, &on)| on.then_some(l))
+            .collect();
+        if active_lanes.is_empty() {
+            return Ok(outcomes);
+        }
+        let n_workers = active_lanes.len().min(coarse_stream_cap()).max(1);
+        while self.coarse_workers.len() < n_workers {
+            let stream = self
+                .rt
+                .context()
+                .new_stream()
+                .map_err(|e| dev_err("coarse worker stream", e))?;
+            self.coarse_workers
+                .push(CoarseWorker { stream, bufs: None });
+        }
+        let mut jobs: Vec<Vec<(usize, Vec<f64>)>> =
+            (0..n_workers).map(|_| Vec::new()).collect();
+        for (idx, l) in active_lanes.into_iter().enumerate() {
+            jobs[idx % n_workers].push((l, std::mem::take(&mut phis[l])));
+        }
+        let (rt, lib) = (self.rt, self.lib);
+        let worker_results: Vec<
+            Result<CoarseWorkerDone, atome_neutronics::NeutronicsError>,
+        > = std::thread::scope(|scope| {
+            let handles: Vec<_> = self.coarse_workers[..n_workers]
+                .iter_mut()
+                .zip(jobs)
+                .map(|(worker, worker_jobs)| {
+                    scope.spawn(move || {
+                        run_coarse_worker(rt, lib, worker, worker_jobs, systems, reqs)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(atome_neutronics::NeutronicsError::NonConverged(
+                            "coarse worker thread panicked".to_owned(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut first_err = None;
+        for res in worker_results {
+            match res {
+                Ok(done) => {
+                    for (l, phi, outcome, bytes, ns) in done {
+                        phis[l] = phi;
+                        outcomes[l] = outcome;
+                        let st = &mut *self.lanes[l].stats;
+                        st.bytes_moved = st.bytes_moved.saturating_add(bytes);
+                        st.coarse_ns = st.coarse_ns.saturating_add(ns);
+                        match outcome {
+                            CoarseOutcome::Solved {
+                                outers,
+                                inner_iters,
+                                ..
+                            } => {
+                                st.coarse_outers =
+                                    st.coarse_outers.saturating_add(outers);
+                                st.coarse_inner_iters =
+                                    st.coarse_inner_iters.saturating_add(inner_iters);
+                            }
+                            CoarseOutcome::Failed => {
+                                st.coarse_failed = st.coarse_failed.saturating_add(1);
+                            }
+                            CoarseOutcome::NotOffered => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(outcomes)
     }
 
     /// Device statistics of lane `l` so far.
@@ -1011,12 +1205,36 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         };
         let iter_bytes = mat_bytes + nc * 16 + ndof * 88;
         let init_vec_bytes = ndof * 56 + mat_bytes;
+        self.record_group_lane_stats(
+            mask,
+            g,
+            lane_max_iters,
+            init_vec_bytes,
+            iter_bytes,
+        )?;
+        self.update_lanes(g)
+    }
+
+    /// Updates per-lane byte counters, restarts stalled zero-iter lanes from zero, and refreshes
+    /// `group_step_hint[g]` from the observed maximum active PCG iteration count.
+    fn record_group_lane_stats(
+        &mut self,
+        mask: &[bool],
+        g: usize,
+        lane_max_iters: &[usize],
+        init_vec_bytes: usize,
+        iter_bytes: usize,
+    ) -> Result<(), CudaError> {
+        let n = self.lanes.len();
         // A lane that ran no iteration from a start above its tolerance restarts from zero, as
         // the single-lane solve does.
+        let mut max_active_u = 0_usize;
+        let mut any_masked = false;
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if !mask[l] {
                 continue;
             }
+            any_masked = true;
             let (s0, s7) = (slot(lane_slot(n, 8, l, 0))?, slot(lane_slot(n, 8, l, 7))?);
             let s = &self.host_scalars[s0..=s7];
             let max_it_f = atome_kernel::cast::usize_to_f64(lane_max_iters[l]);
@@ -1027,6 +1245,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 reason = "device iteration counter explicitly clamped into 0..=lane_max_iters[l]"
             )]
             let active_u = s[6].clamp(0.0, max_it_f).round() as usize;
+            max_active_u = max_active_u.max(active_u);
             lane.stats.device_bytes = lane
                 .stats
                 .device_bytes
@@ -1041,7 +1260,10 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                     .map_err(|e| dev_err("batched zero x", e))?;
             }
         }
-        self.update_lanes(g)
+        if any_masked && let Some(h) = self.group_step_hint.get_mut(g) {
+            *h = max_active_u.clamp(1, WARM_PCG_BATCH_CAP);
+        }
+        Ok(())
     }
 
     /// Launches `sp3_copy_lanes_f64` and `sp3_group_scatter_rhs_lanes_f64` for group `g`
@@ -1503,7 +1725,13 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         let mut mask_dirty = false;
         let mut ever_dirty = false;
         let mut batch_start = 0_usize;
-        let mut step_len = 3_usize;
+        let mut step_len = self
+            .group_step_hint
+            .get(g)
+            .copied()
+            .unwrap_or(4)
+            .clamp(1, WARM_PCG_BATCH_CAP);
+        let mut first_batch = true;
         loop {
             let mut min_rem = usize::MAX;
             for l in 0..n {
@@ -1702,7 +1930,12 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 ever_dirty = true;
             }
             batch_start += batch_len;
-            step_len = (step_len * 2).min(WARM_PCG_BATCH_CAP);
+            step_len = if first_batch {
+                2
+            } else {
+                (step_len * 2).min(WARM_PCG_BATCH_CAP)
+            };
+            first_batch = false;
         }
         Ok(ever_dirty)
     }
@@ -1841,9 +2074,17 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
                 lane.copy_phi_to_work()?;
             }
         }
+        // Drain all D2H norm reads before queuing `scale_pair` launches to avoid serial
+        // sync-launch-sync GPU stalls across active lanes.
+        let mut norms = vec![None; n];
         for (l, lane) in self.lanes.iter_mut().enumerate() {
             if let Some(g) = pending[l] {
-                out[l] = lane.finish_prolong_work(g)?;
+                norms[l] = Some(lane.read_prolong_norm(g)?);
+            }
+        }
+        for (l, lane) in self.lanes.iter_mut().enumerate() {
+            if let Some(qn) = norms[l] {
+                out[l] = lane.apply_prolong_norm(qn)?;
             }
         }
         Ok(out)
@@ -1941,6 +2182,20 @@ impl BatchedResidentBackend for GpuBatchedResidentCmfd<'_> {
     ) -> Result<(), atome_neutronics::NeutronicsError> {
         self.lanes[lane].download(best, out)
     }
+
+    fn offers_coarse_eigen_batch(&self) -> bool {
+        self.enable_device_coarse
+    }
+
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, atome_neutronics::NeutronicsError> {
+        self.solve_coarse_batch(mask, systems, reqs, phis)
+    }
 }
 
 /// Forwards every shared method of [`StreamingBatchedBackend`] directly to
@@ -1959,6 +2214,20 @@ impl StreamingBatchedBackend for GpuBatchedResidentCmfd<'_> {
     // required functions
     fn lanes(&self) -> usize {
         BatchedResidentBackend::lanes(self)
+    }
+
+    fn offers_coarse_eigen_batch(&self) -> bool {
+        BatchedResidentBackend::offers_coarse_eigen_batch(self)
+    }
+
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, atome_neutronics::NeutronicsError> {
+        BatchedResidentBackend::coarse_eigen_batch(self, mask, systems, reqs, phis)
     }
 
     fn restrict_streaming(

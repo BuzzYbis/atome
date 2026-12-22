@@ -23,15 +23,16 @@ use crate::sp3::TransportMode;
 
 use super::{
     AggPlan, AggState, CMFD_NO_PROGRESS_CYCLES, CMFD_RESIDUAL_FLOOR, CmfdConfig,
-    CmfdEigenSolution, CmfdMeshCache, CmfdMeshTopology, CoarseGroupMap,
-    CoarseRestriction, Direction, EigenConfig, EigenSolution, EigenTol, FluxVec,
-    GeometryEngine, HostResidentBackend, HostRestrict, Instant, MacroXsField,
-    MultiGroupOperator, ResidentBuffers, ResidentCmfdBackend, ResidentProblem,
-    ResidentState, ResidentTables, SpatialAgg, build_tables, canonicalize_sign_meta,
-    coarse_adaptive_schedule, coarse_solve_state, damping_accepts_convergence,
-    damping_level_next, damping_omega, eisenstat_walker_tol, elapsed_ns, no_progress,
-    node_prolong_ratios, progress_best_cycle, resident_cmfd_unsupported,
-    restart_progress_on_failed_check, validate_cmfd_inputs, wielandt_fallback_solution,
+    CmfdEigenSolution, CmfdMeshCache, CmfdMeshTopology, CoarseGroupMap, CoarseOutcome,
+    CoarseRequest, CoarseRestriction, CoarseSystem, Direction, EigenConfig,
+    EigenSolution, EigenTol, FluxVec, GeometryEngine, HostResidentBackend, HostRestrict,
+    Instant, MacroXsField, MultiGroupOperator, ResidentBuffers, ResidentCmfdBackend,
+    ResidentProblem, ResidentState, ResidentTables, SpatialAgg, assemble_coarse_state,
+    build_tables, canonicalize_sign_meta, coarse_adaptive_schedule, coarse_solve_state,
+    damping_accepts_convergence, damping_level_next, damping_omega, eisenstat_walker_tol,
+    elapsed_ns, no_progress, node_prolong_ratios, progress_best_cycle,
+    resident_cmfd_unsupported, restart_progress_on_failed_check, solve_assembled_state,
+    validate_cmfd_inputs, wielandt_fallback_solution,
 };
 
 // - types section                                                                    - //
@@ -138,6 +139,27 @@ pub trait BatchedResidentBackend {
         best: bool,
         out: &mut [f64],
     ) -> Result<(), NeutronicsError>;
+
+    // functions
+    /// Whether [`Self::coarse_eigen_batch`] solves the masked lanes' node problems.
+    fn offers_coarse_eigen_batch(&self) -> bool {
+        false
+    }
+
+    /// Batched device-shaped eigensolve of the masked lanes' assembled node problems.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] on a kernel or transfer failure.
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, NeutronicsError> {
+        let _ = (systems, reqs, phis);
+        Ok(vec![CoarseOutcome::NotOffered; mask.len()])
+    }
 }
 
 /// Streaming variant of [`BatchedResidentBackend`] whose `restrict_streaming` operates solely
@@ -234,6 +256,27 @@ pub trait StreamingBatchedBackend {
         best: bool,
         out: &mut [f64],
     ) -> Result<(), NeutronicsError>;
+
+    // functions
+    /// Whether [`Self::coarse_eigen_batch`] solves the masked lanes' node problems.
+    fn offers_coarse_eigen_batch(&self) -> bool {
+        false
+    }
+
+    /// Batched device-shaped eigensolve of the masked lanes' assembled node problems.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] on a kernel or transfer failure.
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, NeutronicsError> {
+        let _ = (systems, reqs, phis);
+        Ok(vec![CoarseOutcome::NotOffered; mask.len()])
+    }
 }
 
 // - structures section                                                               - //
@@ -661,6 +704,9 @@ trait CycleLaneState {
     fn ratio_slice(&self) -> &[f64];
     fn take_restriction(&mut self) -> CoarseRestriction;
     fn put_restriction(&mut self, r: CoarseRestriction);
+    fn coarse_system(&self) -> CoarseSystem<'_>;
+    fn take_node_phi(&mut self) -> Vec<f64>;
+    fn put_node_phi(&mut self, phi: Vec<f64>);
 }
 
 impl CycleLaneState for Lane<'_> {
@@ -710,6 +756,18 @@ impl CycleLaneState for Lane<'_> {
 
     fn put_restriction(&mut self, r: CoarseRestriction) {
         self.bufs.restriction = r;
+    }
+
+    fn coarse_system(&self) -> CoarseSystem<'_> {
+        self.agg.coarse_system()
+    }
+
+    fn take_node_phi(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.bufs.node_phi)
+    }
+
+    fn put_node_phi(&mut self, phi: Vec<f64>) {
+        self.bufs.node_phi = phi;
     }
 }
 
@@ -771,6 +829,18 @@ impl CycleLaneState for StreamedLane<'_> {
     fn put_restriction(&mut self, r: CoarseRestriction) {
         self.bufs.restriction = r;
     }
+
+    fn coarse_system(&self) -> CoarseSystem<'_> {
+        self.agg.coarse_system()
+    }
+
+    fn take_node_phi(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.bufs.node_phi)
+    }
+
+    fn put_node_phi(&mut self, phi: Vec<f64>) {
+        self.bufs.node_phi = phi;
+    }
 }
 
 // - traits section                                                                   - //
@@ -808,6 +878,14 @@ trait CycleBackendOps {
         best: bool,
         out: &mut [f64],
     ) -> Result<(), NeutronicsError>;
+    fn offers_coarse_eigen_batch(&self) -> bool;
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, NeutronicsError>;
 }
 
 impl<B: BatchedResidentBackend> CycleBackendOps for B {
@@ -864,6 +942,18 @@ impl<B: BatchedResidentBackend> CycleBackendOps for B {
         out: &mut [f64],
     ) -> Result<(), NeutronicsError> {
         BatchedResidentBackend::download(self, lane, best, out)
+    }
+    fn offers_coarse_eigen_batch(&self) -> bool {
+        BatchedResidentBackend::offers_coarse_eigen_batch(self)
+    }
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, NeutronicsError> {
+        BatchedResidentBackend::coarse_eigen_batch(self, mask, systems, reqs, phis)
     }
 }
 
@@ -927,6 +1017,18 @@ impl<B: StreamingBatchedBackend> CycleBackendOps for StreamingAdapter<'_, B> {
     ) -> Result<(), NeutronicsError> {
         self.0.download(lane, best, out)
     }
+    fn offers_coarse_eigen_batch(&self) -> bool {
+        self.0.offers_coarse_eigen_batch()
+    }
+    fn coarse_eigen_batch(
+        &mut self,
+        mask: &[bool],
+        systems: &[Option<CoarseSystem<'_>>],
+        reqs: &[CoarseRequest],
+        phis: &mut [Vec<f64>],
+    ) -> Result<Vec<CoarseOutcome>, NeutronicsError> {
+        self.0.coarse_eigen_batch(mask, systems, reqs, phis)
+    }
 }
 
 // - functions section                                                                - //
@@ -960,33 +1062,133 @@ fn lane_coarse_half<L: CycleLaneState>(
     }
 }
 
-/// Runs host-side coarse-node aggregation and eigenvalue solves in parallel across all active lanes.
-fn finish_coarse_half<L: CycleLaneState + Send>(
+/// Assembles coarse operators on the host, solves active lanes via `backend.coarse_eigen_batch`,
+/// and computes prolongation ratios in parallel.
+fn finish_coarse_half_device<L: CycleLaneState + Send, B: CycleBackendOps>(
     lanes: &mut [L],
+    backend: &mut B,
+    active: &[bool],
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+) -> Result<(Vec<f64>, Vec<bool>), NeutronicsError> {
+    let preps: Vec<Option<((f64, usize), CoarseRequest)>> = lanes
+        .par_iter_mut()
+        .zip(active.par_iter())
+        .map(|(lane, &on)| {
+            if !on {
+                return None;
+            }
+            let (agg, bufs, st, _, group_map) = lane.coarse_refs();
+            let sched = coarse_adaptive_schedule(
+                st.outer_rel,
+                tol.fiss_tol,
+                cmfd_cfg.coarse_max_outer,
+            );
+            agg.load_restriction(&bufs.restriction);
+            assemble_coarse_state(agg, group_map, cmfd_cfg);
+            agg.prepare_coarse_system();
+            Some((
+                sched,
+                CoarseRequest::new(st.k, sched.0, sched.1, cmfd_cfg.coarse_max_inner),
+            ))
+        })
+        .collect();
+    let mut phis: Vec<Vec<f64>> = lanes
+        .iter_mut()
+        .map(CycleLaneState::take_node_phi)
+        .collect();
+    let reqs: Vec<CoarseRequest> = preps
+        .iter()
+        .map(|p| p.map_or_else(|| CoarseRequest::new(1.0, 1.0, 0, 0), |(_, r)| r))
+        .collect();
+    let outcomes_res = {
+        let systems: Vec<Option<CoarseSystem<'_>>> = lanes
+            .iter()
+            .zip(active)
+            .map(|(lane, &on)| on.then(|| lane.coarse_system()))
+            .collect();
+        backend.coarse_eigen_batch(active, &systems, &reqs, &mut phis)
+    };
+    for (lane, phi) in lanes.iter_mut().zip(phis) {
+        lane.put_node_phi(phi);
+    }
+    let outcomes = outcomes_res?;
+    Ok(lanes
+        .par_iter_mut()
+        .zip(active.par_iter())
+        .zip(preps.par_iter())
+        .zip(outcomes.par_iter())
+        .map(|(((lane, &on), prep), outcome)| {
+            if !on {
+                return (0.0, false);
+            }
+            let Some((sched, _)) = *prep else {
+                return (0.0, false);
+            };
+            let (agg, bufs, st, cell_volumes, group_map) = lane.coarse_refs();
+            let solved = match *outcome {
+                CoarseOutcome::Solved { k, .. } => {
+                    agg.store_coarse_solution(&bufs.node_phi);
+                    Some(k)
+                }
+                CoarseOutcome::Failed => None,
+                CoarseOutcome::NotOffered => {
+                    solve_assembled_state(agg, group_map, cmfd_cfg, sched, st.k)
+                }
+            };
+            let Some(k_c) = solved else {
+                return (st.k, false);
+            };
+            let omega = damping_omega(st.omega_level);
+            if node_prolong_ratios(
+                cell_volumes,
+                agg.spatial_agg(),
+                agg.node_fluxes(),
+                cmfd_cfg,
+                omega,
+                &mut bufs.ratio,
+            ) {
+                (k_c, true)
+            } else {
+                (st.k, false)
+            }
+        })
+        .unzip())
+}
+
+/// Runs coarse-node aggregation and eigenvalue solves across all active lanes (on device when
+/// `backend.offers_coarse_eigen_batch()`, otherwise in parallel on the host).
+fn finish_coarse_half<L: CycleLaneState + Send, B: CycleBackendOps>(
+    lanes: &mut [L],
+    backend: &mut B,
     active: &[bool],
     cmfd_cfg: &CmfdConfig,
     tol: &EigenTol,
     t_cmfd: Instant,
-) -> (Vec<f64>, Vec<bool>) {
-    // The lanes' node solves are independent: they run in parallel on the host.
-    let (k_est, prolonged): (Vec<f64>, Vec<bool>) = lanes
-        .par_iter_mut()
-        .zip(active.par_iter())
-        .map(|(lane, &on)| {
-            if on {
-                lane_coarse_half(lane, cmfd_cfg, tol)
-            } else {
-                (0.0, false)
-            }
-        })
-        .unzip();
+) -> Result<(Vec<f64>, Vec<bool>), NeutronicsError> {
+    let (k_est, prolonged) = if backend.offers_coarse_eigen_batch() {
+        finish_coarse_half_device(lanes, backend, active, cmfd_cfg, tol)?
+    } else {
+        // The lanes' node solves are independent: they run in parallel on the host.
+        lanes
+            .par_iter_mut()
+            .zip(active.par_iter())
+            .map(|(lane, &on)| {
+                if on {
+                    lane_coarse_half(lane, cmfd_cfg, tol)
+                } else {
+                    (0.0, false)
+                }
+            })
+            .unzip()
+    };
     let cmfd_ns = elapsed_ns(t_cmfd);
     for (lane, _) in lanes.iter_mut().zip(active).filter(|(_, a)| **a) {
         let st = lane.st_mut();
         st.cmfd_wall_ns = st.cmfd_wall_ns.saturating_add(cmfd_ns);
         st.cmfd_cycles += 1;
     }
-    (k_est, prolonged)
+    Ok((k_est, prolonged))
 }
 
 /// CPU Wielandt fallback of a stalled lane from its best iterate.
@@ -1170,7 +1372,7 @@ fn batched_coarse_half<B: BatchedResidentBackend>(
         lane.put_restriction(out);
     }
     res?;
-    Ok(finish_coarse_half(lanes, active, cmfd_cfg, tol, t_cmfd))
+    finish_coarse_half(lanes, backend, active, cmfd_cfg, tol, t_cmfd)
 }
 
 /// Coarse half of a streaming cycle (restriction runs in backend without host operators).
@@ -1191,7 +1393,8 @@ fn streaming_coarse_half<B: StreamingBatchedBackend>(
         lane.put_restriction(out);
     }
     res?;
-    Ok(finish_coarse_half(lanes, active, cmfd_cfg, tol, t_cmfd))
+    let mut adapter = StreamingAdapter(backend);
+    finish_coarse_half(lanes, &mut adapter, active, cmfd_cfg, tol, t_cmfd)
 }
 
 /// Fine half of a cycle: prolongation, sweeps, deltas and the convergence checks of every active

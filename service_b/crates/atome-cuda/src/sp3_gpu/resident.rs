@@ -1479,9 +1479,9 @@ impl<'a> GpuResidentCmfd<'a> {
         k.launch_dot3_partials(&self.q_w, &self.q_w, &mut self.part)
     }
 
-    /// Reads the prolongation fission-norm partials queued by [`Self::launch_prolong_work_async`]
-    /// and either normalizes `(phi_w, q_w)` or copies `(phi, q)` into the work pair.
-    pub(super) fn finish_prolong_work(&mut self, g: usize) -> Result<bool, CudaError> {
+    /// Downloads prolongation fission-norm partials queued by [`Self::launch_prolong_work_async`]
+    /// and returns `||q_w||_2`.
+    pub(super) fn read_prolong_norm(&mut self, g: usize) -> Result<f64, CudaError> {
         let k = Kern {
             lib: self.lib,
             stream: &self.stream,
@@ -1489,13 +1489,24 @@ impl<'a> GpuResidentCmfd<'a> {
             t: &self.t,
         };
         k.read(&self.part, &mut self.host_part[..3 * g], self.stats)?;
-        let qn = Kern::sum_dot3_host(&self.host_part[..3 * g])[0].sqrt();
+        Ok(Kern::sum_dot3_host(&self.host_part[..3 * g])[0].sqrt())
+    }
+
+    /// Normalizes `(phi_w, q_w)` by `1 / qn` when valid, or falls back to copying `(phi, q)`.
+    pub(super) fn apply_prolong_norm(&mut self, qn: f64) -> Result<bool, CudaError> {
         if qn > 1.0e-30 && qn.is_finite() {
             self.scale_pair(true, 1.0 / qn)?;
             return Ok(true);
         }
         self.copy_phi_to_work()?;
         Ok(false)
+    }
+
+    /// Reads the prolongation fission-norm partials queued by [`Self::launch_prolong_work_async`]
+    /// and either normalizes `(phi_w, q_w)` or copies `(phi, q)` into the work pair.
+    pub(super) fn finish_prolong_work(&mut self, g: usize) -> Result<bool, CudaError> {
+        let qn = self.read_prolong_norm(g)?;
+        self.apply_prolong_norm(qn)
     }
 
     /// Copies `(phi, q)` into the work pair (`d_x_all`, `q_w`) on device.

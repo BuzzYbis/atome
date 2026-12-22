@@ -609,7 +609,8 @@ fn interp_anchor_guess(
     (FluxVec(flux), k)
 }
 
-/// Shared-base 4-anchor (`K=4` single tile) + piecewise-linear warm Batch 2 GPU S-curve driver.
+/// Shared-base GPU S-curve driver (`n <= MAX_BATCH` single batch by default; 4-anchor +
+/// piecewise-linear warm Batch 2 when `n > MAX_BATCH` or `ATOME_SCURVE_TWOBATCH=1`).
 /// Assembles only ONE full base `CompactSp3` operator on host, skips redundant per-lane uploads
 /// and validation, reuses lane 0's resident base operator across Batch 1 & Batch 2, and emits
 /// `scurve_stage_timings.csv`.
@@ -662,7 +663,10 @@ fn solve_scurve_batched_gpu_shared_base(
         }
     };
 
-    if !warm || n < 6 {
+    let force_two_batch =
+        std::env::var("ATOME_SCURVE_TWOBATCH").is_ok_and(|v| v.trim() == "1");
+    let single_batch = !force_two_batch && n <= atome_kernel::batch_layout::MAX_BATCH;
+    if single_batch || !warm || n < 6 {
         let xs_refs: Vec<&MacroXsField> = xs_all.iter().collect();
         let guesses = vec![None; n];
         let t_b = Instant::now();
@@ -705,28 +709,30 @@ fn solve_scurve_batched_gpu_shared_base(
         .map_err(|e| format!("scurve shared-base batch: {e:?}"))?;
         let batch_s = t_b.elapsed().as_secs_f64();
         let t_pk = Instant::now();
-        let mut out = Vec::with_capacity(n);
-        for res in sols {
-            let sol = res.map_err(|e| format!("scurve lane: {e:?}"))?;
-            let peak = fission_peaking(problem.mesh(), &base_op, &sol.solution.flux)?;
-            out.push(PointState {
-                k: sol.solution.keff,
-                flux: sol.solution.flux,
-                cycles: sol.cmfd_cycles,
-                peak,
-            });
-        }
+        let out: Vec<PointState> = sols
+            .into_par_iter()
+            .map(|res| {
+                let sol = res.map_err(|e| format!("scurve lane: {e:?}"))?;
+                let peak = fission_peaking(problem.mesh(), &base_op, &sol.solution.flux)?;
+                Ok(PointState {
+                    k: sol.solution.keff,
+                    flux: sol.solution.flux,
+                    cycles: sol.cmfd_cycles,
+                    peak,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let peak_s = t_pk.elapsed().as_secs_f64();
         let csv = format!(
             "phase,lanes,wall_s,tables_s,backend_setup_s,init_s,coarse_s,fine_s\n\
              base_asm,1,{base_asm_s:.4},0,0,0,0,0\n\
-             batch_cold,{n},{batch_s:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n\
+             batch_single,{n},{batch_s:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n\
              peaking,{n},{peak_s:.4},0,0,0,0,0\n",
             tm.tables_s, tm.backend_setup_s, tm.init_s, tm.coarse_s, tm.fine_s
         );
         let _ = fs::write(out_dir.join("scurve_stage_timings.csv"), csv);
         println!(
-            "[m8c_bench] S-curve stages: base_asm={base_asm_s:.3}s batch_cold={batch_s:.3}s (tables={:.3} setup={:.3} init={:.3} coarse={:.3} fine={:.3}) peaking={peak_s:.3}s",
+            "[m8c_bench] S-curve stages: base_asm={base_asm_s:.3}s batch_single={batch_s:.3}s (tables={:.3} setup={:.3} init={:.3} coarse={:.3} fine={:.3}) peaking={peak_s:.3}s",
             tm.tables_s, tm.backend_setup_s, tm.init_s, tm.coarse_s, tm.fine_s
         );
         return Ok((out, n, peak_bytes));
