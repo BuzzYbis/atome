@@ -56,11 +56,12 @@ struct KernelSelection {
     pcie: bool,
     spx33g: bool,
     precond_ablation: bool,
+    atg_int8: bool,
 }
 
 impl KernelSelection {
     // constructors
-    /// Enables every standard micro-benchmark and stage profile.
+    /// Enables every standard micro-benchmark and stage profile (Wave 4 default set).
     const fn all() -> Self {
         Self {
             spmv: true,
@@ -73,6 +74,7 @@ impl KernelSelection {
             pcie: true,
             spx33g: true,
             precond_ablation: false,
+            atg_int8: false,
         }
     }
 
@@ -89,6 +91,7 @@ impl KernelSelection {
             pcie: false,
             spx33g: false,
             precond_ablation: false,
+            atg_int8: false,
         }
     }
 
@@ -143,9 +146,10 @@ fn parse_kernel_selection(spec: &str) -> Result<KernelSelection, String> {
             "pcie" | "pcie_116mb" | "pcie_h2d" | "pcie_d2h" => sel.pcie = true,
             "spx33g" | "spx33g_stages" | "cmfd" => sel.spx33g = true,
             "precond_ablation" | "precond" => sel.precond_ablation = true,
+            "atg_int8" | "atg" => sel.atg_int8 = true,
             other => {
                 return Err(format!(
-                    "profile-gpu: unknown kernel '{other}' (expected all | spmv | spmv_dot | pcg | scatter | pin_recon | cram | th | pcie | spx33g | precond_ablation)"
+                    "profile-gpu: unknown kernel '{other}' (expected all | spmv | spmv_dot | pcg | scatter | pin_recon | cram | th | pcie | spx33g | precond_ablation | atg_int8)"
                 ));
             }
         }
@@ -838,6 +842,19 @@ fn run_profile_gpu_impl(opts: &ProfileGpuOpts) -> Result<(), String> {
     run_aux_kernel_benches(&mut ctx, opts, &spec, &mut rows)?;
     run_th_split_benches(&mut ctx, opts, &spec, &mut rows)?;
 
+    let mut atg_summary = String::new();
+    if opts.kernels.atg_int8 {
+        let eng = atome_cuda::GpuAtgInt8Engine::new(&ctx.rt, &ctx.lib);
+        let atg_rows = eng
+            .benchmark_atg_int8_vs_fp64(opts.warmup, opts.iters)
+            .map_err(|e| format!("atg_int8 bench: {e}"))?;
+        let csv_path = opts.out_dir.join("atg_int8_bench.csv");
+        atome_cuda::write_atg_int8_csv(&csv_path, &atg_rows)
+            .map_err(|e| format!("write atg_int8_bench.csv: {e}"))?;
+        atg_summary.push_str("\nATG Blackwell INT8 -> i64 -> FP64 vs. Native FP64:\n");
+        atg_summary.push_str(&atome_cuda::format_atg_int8_csv(&atg_rows));
+    }
+
     let compare = match &opts.compare_dir {
         Some(dir) => {
             let base_csv = if dir.is_file() {
@@ -863,6 +880,9 @@ fn run_profile_gpu_impl(opts: &ProfileGpuOpts) -> Result<(), String> {
         write_precond_ablation_csv(&opts.out_dir.join("precond_ablation.csv"), &ablation)
             .map_err(|e| format!("write precond ablation CSV: {e:?}"))?;
         summary_txt.push_str(&format_precond_ablation_summary(&ablation));
+    }
+    if !atg_summary.is_empty() {
+        summary_txt.push_str(&atg_summary);
     }
     fs::write(opts.out_dir.join("gpu_bench_summary.txt"), &summary_txt)
         .map_err(|e| format!("write summary txt: {e}"))?;

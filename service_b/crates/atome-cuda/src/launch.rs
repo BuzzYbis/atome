@@ -44,6 +44,8 @@ pub enum ParamKind {
     ConstF32,
     /// `int*`.
     MutI32,
+    /// `long long*`.
+    MutI64,
     /// `signed char*`.
     MutI8,
     /// `double*`.
@@ -118,7 +120,7 @@ pub struct KernelSig {
 
 use ParamKind::{
     ConstF32, ConstF64, ConstI8, ConstI32, ConstU64, F64, I32, I64, MutF32, MutF64,
-    MutI32,
+    MutI32, MutI64,
 };
 
 // - constants section                                                                - //
@@ -199,6 +201,8 @@ pub const KERNEL_SIGS: &[KernelSig] = &[
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_s_z_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, F64, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64] },
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_spmv_ts_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, F64, ConstI32, ConstI32, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutI32] },
     KernelSig { module: "cmfd_resident", name: "coarse_bicg_xr_rho_f64", block: BlockRule::Exact(256), grid: GridRule::Any, params: &[I32, ConstF64, ConstF64, ConstF64, ConstF64, ConstF64, MutF64, MutF64, MutF64, MutF64, MutI32] },
+    KernelSig { module: "atg_int8_kernels", name: "atg_ozaki_gemm_batched_s8_f64", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, I32, ConstI32, ConstI32, ConstI32, ConstI32, MutF64, MutI64] },
+    KernelSig { module: "atg_int8_kernels", name: "atg_fp64_gemm_batched_ref", block: BlockRule::Any, grid: GridRule::Any, params: &[I32, I32, I32, I32, ConstF64, ConstF64, MutF64] },
 ];
 
 // - functions section                                                                - //
@@ -224,6 +228,7 @@ fn kind_of_c_type(ty: &str) -> Option<ParamKind> {
         "const double*" | "const atome::f64*" => ParamKind::ConstF64,
         "const float*" | "const atome::f32*" => ParamKind::ConstF32,
         "int*" | "atome::int32_t*" => ParamKind::MutI32,
+        "long long*" | "atome::int64_t*" => ParamKind::MutI64,
         "signed char*" | "atome::int8_t*" => ParamKind::MutI8,
         "double*" | "atome::f64*" => ParamKind::MutF64,
         "float*" | "atome::f32*" => ParamKind::MutF32,
@@ -722,6 +727,18 @@ impl<'a> CheckedLaunch<'a> {
         self
     }
 
+    /// Pushes a written `long long` buffer the kernel indexes below `need`.
+    pub(crate) fn dst_i64(
+        mut self,
+        s: &'a mut cudarc::driver::CudaSlice<i64>,
+        need: usize,
+    ) -> Self {
+        self.cover(s.len(), need);
+        cudarc::driver::PushKernelArg::arg(&mut self.args, s);
+        self.kinds.push(ParamKind::MutI64);
+        self
+    }
+
     /// Launches on `grid` blocks of `block` threads (`grid == 0` launches nothing).
     ///
     /// # Errors
@@ -811,8 +828,8 @@ impl<'a> CheckedLaunch<'a> {
 mod tests {
     use super::*;
     use crate::kernels::{
-        CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC,
-        SUBCHANNEL_TH_KERNEL_SRC,
+        ATG_INT8_KERNEL_SRC, CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC,
+        SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC,
     };
 
     fn is_pointer_kind(kind: ParamKind) -> bool {
@@ -825,6 +842,7 @@ mod tests {
                 | ParamKind::ConstF64
                 | ParamKind::ConstF32
                 | ParamKind::MutI32
+                | ParamKind::MutI64
                 | ParamKind::MutI8
                 | ParamKind::MutF64
                 | ParamKind::MutF32
@@ -839,6 +857,7 @@ mod tests {
             ("cram16_batched", CRAM16_BATCHED_KERNEL_SRC),
             ("subchannel_th", SUBCHANNEL_TH_KERNEL_SRC),
             ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
+            ("atg_int8_kernels", ATG_INT8_KERNEL_SRC),
         ] {
             for (name, kinds, block, grid) in parse_cu_signatures(src).unwrap() {
                 parsed.push((module, name, kinds, block, grid));
@@ -904,6 +923,7 @@ mod tests {
             ("cram16_batched", CRAM16_BATCHED_KERNEL_SRC),
             ("subchannel_th", SUBCHANNEL_TH_KERNEL_SRC),
             ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
+            ("atg_int8_kernels", ATG_INT8_KERNEL_SRC),
         ] {
             let mut rest = src;
             while let Some(open) = rest.find("/*@") {
@@ -973,6 +993,7 @@ mod tests {
                             matches!(
                                 kind,
                                 ParamKind::MutI32
+                                    | ParamKind::MutI64
                                     | ParamKind::MutI8
                                     | ParamKind::MutF64
                                     | ParamKind::MutF32

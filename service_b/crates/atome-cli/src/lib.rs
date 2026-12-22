@@ -377,6 +377,7 @@ pub fn run() -> ExitCode {
         "uq-ensemble" => bepu::ensemble::dispatch_uq_ensemble(&args),
         "bepu-bench" => bepu::suite::dispatch_bepu_bench(&args),
         "bepu-hero" => bepu::hero_80gb::dispatch_bepu_hero(&args),
+        "atg-bench" => benchmarks::atg_bench::dispatch_atg_bench(&args),
         "bepu-replot" => bepu::figures::dispatch_bepu_replot(&args),
         "dump-oracle" => gpu::oracle::dispatch_dump_oracle(&args),
         "cuda-probe" => dispatch_cuda_only_cmd("cuda-probe", &args),

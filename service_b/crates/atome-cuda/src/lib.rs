@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use atome_data::GpuBufferLayout;
 
+pub mod atg_gpu;
 pub mod context;
 pub mod cram_gpu;
 pub mod error;
@@ -24,6 +25,12 @@ pub mod telemetry;
 
 pub use error::{CudaError, Result as CudaResult};
 
+#[cfg(feature = "cuda")]
+pub use atg_gpu::GpuAtgInt8Engine;
+pub use atg_gpu::{
+    AtgInt8BenchRow, build_deterministic_gemm_inputs, format_atg_int8_csv,
+    write_atg_int8_csv,
+};
 #[cfg(feature = "cuda")]
 pub use context::CudaRuntime;
 pub use context::{GpuArch, GpuDeviceInfo};
@@ -45,9 +52,9 @@ pub use gpu_bench::{query_device_peak_spec, sample_used_vram_mib, time_cuda_even
 #[cfg(feature = "cuda")]
 pub use kernels::GpuKernelLibrary;
 pub use kernels::{
-    CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, SP3_BSR_KERNEL_SRC,
-    SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d, is_nvrtc_header_free_clean,
-    validate_embedded_kernels_metadata,
+    ATG_INT8_KERNEL_SRC, CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC,
+    SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC, checked_grid_1d,
+    is_nvrtc_header_free_clean, validate_embedded_kernels_metadata,
 };
 pub use launch::{
     BlockRule, GridRule, KERNEL_SIGS, KernelSig, ParamKind, kernel_sig,

@@ -749,6 +749,35 @@ let run () =
          "usage: atome_service_a pin-recon-from-openmc <statepoint.h5> <tally_id> \
           <region_id> <n_pins> <out.json>\n";
        exit 2)
+  | [ _; "atg-analyze-bundle"; bundle_dir ] ->
+    (match Reader.read_bundle bundle_dir with
+     | Error err ->
+       [%log.t.error
+         log
+           "atg-analyze-bundle read failed"
+           (bundle_dir : string)
+           ~error:(Atome_error.Reader.to_string err : string)];
+       exit 1
+     | Ok b ->
+       let rep = Atg_compress.analyze_bundle ~tolerances:[| 1.0e-3; 1.0e-6; 1.0e-9 |] b in
+       print_string (Atg_compress.format_csv rep))
+  | [ _; "atg-analyze-bundle"; bundle_dir; out_csv ] ->
+    (match Reader.read_bundle bundle_dir with
+     | Error err ->
+       [%log.t.error
+         log
+           "atg-analyze-bundle read failed"
+           (bundle_dir : string)
+           ~error:(Atome_error.Reader.to_string err : string)];
+       exit 1
+     | Ok b ->
+       let rep = Atg_compress.analyze_bundle ~tolerances:[| 1.0e-3; 1.0e-6; 1.0e-9 |] b in
+       Atg_compress.write_csv ~path:out_csv rep;
+       Printf.printf
+         "wrote ATG bundle analysis (%d bondarenko, %d scatter) to %s\n"
+         (List.length rep.bondarenko)
+         (List.length rep.scatter)
+         out_csv)
   | _ ->
     Printf.eprintf
       "usage: atome_service_a [--log-level <debug|info|warn|error|off>] [--log-format \
@@ -759,11 +788,12 @@ let run () =
        [--no-channel-streaming] [--channel-colorset] [--pchip-s0] [--linear-s0] \
        [--rr-preserve] [--subgroup-mutual <0|2|3>] [--void-mox] [--fuel-temp <K>] \
        [--branches] [--core-map <json>] | attach-covariances <base_dir> <cov_dir> \
-       <out_dir> | sph-from-openmc <ref.h5> <tid> <hom.h5> <regs> <vols> <G> <out.json> \
-       | sph-vw-from-openmc <ref.h5> <tid> <hom.h5> <regs> <G> <out.json> | \
-       pin-recon-from-openmc <sp.h5> <tid> <reg> <n_pins> <out.json> | emit-njoy-deck \
-       <za> <mat> <file> | emit-njoy-ecco1968-deck <za> <mat> <file> | \
-       emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | inspect-errorr <tape> | \
-       emit-openmc-supercell <dir> | emit-openmc-tier1-decks <dir>>\n";
+       <out_dir> | atg-analyze-bundle <bundle_dir> [out_csv] | sph-from-openmc <ref.h5> \
+       <tid> <hom.h5> <regs> <vols> <G> <out.json> | sph-vw-from-openmc <ref.h5> <tid> \
+       <hom.h5> <regs> <G> <out.json> | pin-recon-from-openmc <sp.h5> <tid> <reg> \
+       <n_pins> <out.json> | emit-njoy-deck <za> <mat> <file> | emit-njoy-ecco1968-deck \
+       <za> <mat> <file> | emit-njoy-errorr-deck <za> <mat> <file> [33,31,35] | \
+       inspect-errorr <tape> | emit-openmc-supercell <dir> | emit-openmc-tier1-decks \
+       <dir>>\n";
     exit 2
 ;;

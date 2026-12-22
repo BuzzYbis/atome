@@ -23,6 +23,7 @@ module External_decks = External_decks
 module Par = Par
 module Covariance = Covariance
 module Pipeline = Pipeline
+module Atg_compress = Atg_compress
 module Cli = Cli
 
 (* - functions section - *)

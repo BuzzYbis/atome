@@ -33,8 +33,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use atome_cuda::{
-    BlockRule, CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC, KERNEL_SIGS,
-    ParamKind, SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC,
+    ATG_INT8_KERNEL_SRC, BlockRule, CMFD_RESIDENT_KERNEL_SRC, CRAM16_BATCHED_KERNEL_SRC,
+    KERNEL_SIGS, ParamKind, SP3_BSR_KERNEL_SRC, SUBCHANNEL_TH_KERNEL_SRC,
 };
 use atome_data::{CsrMatrixF64, EigenTol, MacroXsField};
 use atome_kernel::cast::{usize_to_f64, usize_to_u32};
@@ -111,6 +111,7 @@ template <class T> static inline T __ldcg(const T* p) { return *p; }
 #include "sp3_bsr_kernels.cu"
 #include "cram16_batched.cu"
 #include "subchannel_th.cu"
+#include "atg_int8_kernels.cu"
 
 template <class F> static void launch_serial(unsigned grid, unsigned grid_y, unsigned block, F f) {
     gridDim = {grid, grid_y, 1};
@@ -171,10 +172,12 @@ struct Arg { int32_t i = 0; long long l = 0; double d = 0.0; void* p = nullptr; 
 struct Buf {
     std::vector<double> f;
     std::vector<int32_t> i;
+    std::vector<long long> l;
     std::vector<float> s;
     std::vector<unsigned long long> u;
     std::vector<signed char> c;
     bool is_i = false;
+    bool is_l = false;
     bool is_s = false;
     bool is_u = false;
     bool is_c = false;
@@ -184,6 +187,7 @@ static std::vector<Buf> bufs;
 static void dispatch(const std::string& name, unsigned grid, unsigned grid_y, unsigned block, const std::vector<Arg>& a);
 static void* buf_ptr(Buf& b) {
     if (b.is_i) return static_cast<void*>(b.i.data());
+    if (b.is_l) return static_cast<void*>(b.l.data());
     if (b.is_s) return static_cast<void*>(b.s.data());
     if (b.is_u) return static_cast<void*>(b.u.data());
     if (b.is_c) return static_cast<void*>(b.c.data());
@@ -204,16 +208,19 @@ int main(int argc, char** argv) {
             if (bufs.size() <= id) bufs.resize(id + 1);
             Buf& b = bufs[id];
             b.is_i = (ty == "i");
+            b.is_l = (ty == "l");
             b.is_s = (ty == "s");
             b.is_u = false;
             b.is_c = (ty == "c");
             if (b.is_i) b.i.assign(n, 0);
+            else if (b.is_l) b.l.assign(n, 0);
             else if (b.is_s) b.s.assign(n, 0.0f);
             else if (b.is_c) b.c.assign(n, 0);
             else b.f.assign(n, 0.0);
             if (path != "-") {
                 std::ifstream f(path, std::ios::binary);
                 if (b.is_i) f.read(reinterpret_cast<char*>(b.i.data()), static_cast<std::streamsize>(n * 4));
+                else if (b.is_l) f.read(reinterpret_cast<char*>(b.l.data()), static_cast<std::streamsize>(n * 8));
                 else if (b.is_s) f.read(reinterpret_cast<char*>(b.s.data()), static_cast<std::streamsize>(n * 4));
                 else if (b.is_c) f.read(reinterpret_cast<char*>(b.c.data()), static_cast<std::streamsize>(n));
                 else f.read(reinterpret_cast<char*>(b.f.data()), static_cast<std::streamsize>(n * 8));
@@ -267,6 +274,8 @@ int main(int argc, char** argv) {
                 std::vector<double> widened(b.s.size());
                 for (size_t k = 0; k < b.s.size(); ++k) widened[k] = static_cast<double>(b.s[k]);
                 f.write(reinterpret_cast<const char*>(widened.data()), static_cast<std::streamsize>(widened.size() * 8));
+            } else if (b.is_l) {
+                f.write(reinterpret_cast<const char*>(b.l.data()), static_cast<std::streamsize>(b.l.size() * 8));
             } else {
                 f.write(reinterpret_cast<const char*>(b.f.data()), static_cast<std::streamsize>(b.f.size() * 8));
             }
@@ -292,6 +301,9 @@ fn cxx_arg(kind: ParamKind, k: usize) -> String {
         ParamKind::ConstI64 => {
             format!("static_cast<const long long*>(a[{k}].p)")
         }
+        ParamKind::MutI64 => {
+            format!("static_cast<long long*>(a[{k}].p)")
+        }
         ParamKind::ConstU64 => {
             format!("static_cast<const unsigned long long*>(a[{k}].p)")
         }
@@ -306,6 +318,8 @@ fn cxx_arg(kind: ParamKind, k: usize) -> String {
 fn kernel_body<'s>(src: &'s str, name: &str) -> &'s str {
     let start = src
         .find(&format!("void {name}("))
+        .or_else(|| src.find(&format!("void\n{name}(")))
+        .or_else(|| src.find(&format!("{name}(")))
         .unwrap_or_else(|| panic!("kernel {name} not in the source"));
     let open = start + src[start..].find('{').unwrap();
     let mut depth = 0_i32;
@@ -325,11 +339,12 @@ fn kernel_body<'s>(src: &'s str, name: &str) -> &'s str {
 }
 
 /// Emulated modules and their sources.
-const EMULATED: [(&str, &str); 4] = [
+const EMULATED: [(&str, &str); 5] = [
     ("cmfd_resident", CMFD_RESIDENT_KERNEL_SRC),
     ("sp3_bsr_kernels", SP3_BSR_KERNEL_SRC),
     ("cram16_batched", CRAM16_BATCHED_KERNEL_SRC),
     ("subchannel_th", SUBCHANNEL_TH_KERNEL_SRC),
+    ("atg_int8_kernels", ATG_INT8_KERNEL_SRC),
 ];
 
 /// Generated dispatcher over every kernel of the [`EMULATED`] modules in `KERNEL_SIGS`.
@@ -531,6 +546,13 @@ impl Script {
         let id = self.bufs;
         self.bufs += 1;
         self.lines.push(format!("buf {id} s {n} -"));
+        id
+    }
+
+    fn zeros_i64(&mut self, n: usize) -> usize {
+        let id = self.bufs;
+        self.bufs += 1;
+        self.lines.push(format!("buf {id} l {} -", n.max(1)));
         id
     }
 
@@ -4341,6 +4363,117 @@ fn emulated_coarse_bicgstab_multiblock_matches_host_bitwise() {
         eprintln!(
             "[emu] coarse_bicgstab_multiblock({label}) n={n} (blocks={rg}, state={}, iters={}): BIT-EXACT vs 1block",
             got["scalars"][5], got["scalars"][6]
+        );
+    }
+}
+
+#[test]
+fn emulated_atg_ozaki_int8_gemm_matches_fp64_and_host_bitwise() {
+    use atome_cuda::build_deterministic_gemm_inputs;
+    use atome_neutronics::atg::{
+        PackedOzakiMatrix, ozaki_gemm_packed_cpu_ref, rel_l2_err,
+    };
+
+    let Some(emu) = emulator() else { return };
+    let (batch, m, n, k) = (2_usize, 11_usize, 9_usize, 33_usize);
+    let k_words = k.div_ceil(4);
+    let total = batch * m * n;
+    let (a_host, b_t_host) = build_deterministic_gemm_inputs(batch, m, n, k);
+    let grid = total.div_ceil(64);
+
+    let mut sc_ref = Script::new("atg_ozaki_ref");
+    let ba_f = sc_ref.f64s(emu, &a_host);
+    let bb_f = sc_ref.f64s(emu, &b_t_host);
+    let bc_ref = sc_ref.zeros(total);
+    sc_ref.launch(
+        "atg_fp64_gemm_batched_ref",
+        grid,
+        64,
+        &[
+            Arg::I(i32::try_from(batch).unwrap()),
+            Arg::I(i32::try_from(m).unwrap()),
+            Arg::I(i32::try_from(n).unwrap()),
+            Arg::I(i32::try_from(k).unwrap()),
+            Arg::B(ba_f),
+            Arg::B(bb_f),
+            Arg::B(bc_ref),
+        ],
+    );
+    sc_ref.dump(emu, "c_ref", bc_ref);
+    let ref_out = &sc_ref.run(emu)["c_ref"];
+
+    for (n_slices, tol) in [(4_usize, 1.0e-7), (6, 1.0e-11), (8, 1.0e-14)] {
+        let mut a_packed = Vec::new();
+        let mut b_packed = Vec::new();
+        let mut exp_a = Vec::new();
+        let mut exp_b = Vec::new();
+        let mut host_c = Vec::with_capacity(total);
+        let mut host_max_acc = 0_i64;
+        for b in 0..batch {
+            let pa = PackedOzakiMatrix::from_row_major_f64(
+                &a_host[b * m * k..(b + 1) * m * k],
+                m,
+                k,
+                n_slices,
+            )
+            .unwrap();
+            let pb = PackedOzakiMatrix::from_row_major_f64(
+                &b_t_host[b * n * k..(b + 1) * n * k],
+                n,
+                k,
+                n_slices,
+            )
+            .unwrap();
+            let (hc, hacc) = ozaki_gemm_packed_cpu_ref(&pa, &pb, n_slices).unwrap();
+            host_c.extend_from_slice(&hc);
+            host_max_acc = host_max_acc.max(hacc);
+            a_packed.extend_from_slice(&pa.packed_s8x4);
+            b_packed.extend_from_slice(&pb.packed_s8x4);
+            exp_a.extend_from_slice(&pa.row_exps);
+            exp_b.extend_from_slice(&pb.row_exps);
+        }
+
+        let mut sc = Script::new(&format!("atg_ozaki_s{n_slices}"));
+        let ba_p = sc.i32s(emu, &a_packed);
+        let bb_p = sc.i32s(emu, &b_packed);
+        let bea = sc.i32s(emu, &exp_a);
+        let beb = sc.i32s(emu, &exp_b);
+        let bc = sc.zeros(total);
+        let bacc = sc.zeros_i64(total);
+        sc.launch(
+            "atg_ozaki_gemm_batched_s8_f64",
+            grid,
+            64,
+            &[
+                Arg::I(i32::try_from(batch).unwrap()),
+                Arg::I(i32::try_from(m).unwrap()),
+                Arg::I(i32::try_from(n).unwrap()),
+                Arg::I(i32::try_from(k_words).unwrap()),
+                Arg::I(i32::try_from(n_slices).unwrap()),
+                Arg::B(ba_p),
+                Arg::B(bb_p),
+                Arg::B(bea),
+                Arg::B(beb),
+                Arg::B(bc),
+                Arg::B(bacc),
+            ],
+        );
+        sc.dump(emu, "c", bc);
+        sc.dump(emu, "acc", bacc);
+        let got = sc.run(emu);
+        assert_bits(&format!("atg_ozaki_s{n_slices}"), &got["c"], &host_c);
+        let err = rel_l2_err(ref_out, &got["c"]);
+        assert!(
+            err < tol,
+            "atg_ozaki S={n_slices} err={err:.3e} >= {tol:.1e}"
+        );
+        let max_acc: i64 = got["acc"]
+            .iter()
+            .map(|&v| i64::from_ne_bytes(v.to_ne_bytes()))
+            .fold(0_i64, i64::max);
+        assert_eq!(max_acc, host_max_acc, "max_abs_i64_acc mismatch");
+        eprintln!(
+            "[emu] atg_ozaki_gemm_batched_s8_f64 S={n_slices}: BIT-EXACT vs host | rel_err vs fp64 = {err:.3e} | max|i64_acc| = {max_acc}"
         );
     }
 }

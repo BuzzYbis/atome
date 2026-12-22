@@ -266,7 +266,30 @@ impl SnPrismSolver {
         )
         .entered();
         let state = SnProblem::build(mesh, xs, aniso, &self.config)?;
-        state.solve(tol, init_guess)
+        let (sol, _, _) = state.solve_impl(tol, init_guess, false)?;
+        Ok(sol)
+    }
+
+    /// Solves the 3D multigroup `k`-eigenvalue transport problem and also returns the
+    /// converged cell-averaged angular flux `psi[cell * n_angles * ng + ang * ng + g]`
+    /// and quadrature angles for opt-in `ATG-TT` compression diagnostics.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] on invalid geometry, cyclic BCs, missing anisotropic
+    /// tables, or non-converged linear solves.
+    pub fn solve_eigenvalue_with_angular_flux(
+        &self,
+        mesh: &HexZMesh,
+        xs: &MacroXsField,
+        aniso: Option<&SnAnisoScatter>,
+        tol: &EigenTol,
+    ) -> Result<(SnEigenSolution, Vec<f64>, Vec<DiscreteAngle>), NeutronicsError> {
+        let state = SnProblem::build(mesh, xs, aniso, &self.config)?;
+        let (sol, psi_opt, angles) = state.solve_impl(tol, None, true)?;
+        let psi = psi_opt.ok_or_else(|| {
+            NeutronicsError::InvalidInput("missing captured S_N angular flux".to_owned())
+        })?;
+        Ok((sol, psi, angles))
     }
 }
 
@@ -1096,6 +1119,8 @@ struct GroupCmfdData {
 
 /// Output of [`build_scaled_scatter_mats`]: `(cell_mat, mats_scaled, sig_t_eff)`.
 type ScaledMatsBuild = (Vec<u32>, Vec<Vec<Vec<f64>>>, Vec<f64>);
+/// Output of [`SnProblem::solve_impl`]: `(solution, optional angular flux, angles)`.
+type SnSolveOut = (SnEigenSolution, Option<Vec<f64>>, Vec<DiscreteAngle>);
 
 // - structures section                                                               - //
 
@@ -1106,6 +1131,7 @@ struct AngleGroupAcc {
     ax_j0: Vec<f64>,
     lat_buf: Vec<[f64; 3]>,
     ax_buf: Vec<[f64; 3]>,
+    psi_w: Vec<f64>,
 }
 
 /// Precomputed mesh geometry, quadrature, topological sweep orders, and scaled scatter tables
@@ -1264,6 +1290,7 @@ impl<'a> SnProblem<'a> {
         phi_g_out: &mut [[f64; 4]],
         lat_j0_out: &mut [f64],
         ax_j0_out: &mut [f64],
+        mut psi_g_out: Option<&mut [f64]>,
     ) {
         let n2d = self.geom2d.n2d;
         let nf2 = self.geom2d.lat_faces.len();
@@ -1271,8 +1298,10 @@ impl<'a> SnProblem<'a> {
         let n_moms = self.n_moms;
         let z_edges = self.mesh.z_edges();
         let ng = self.ng;
+        let n_ang = self.angles.len();
         let n_workers = workers.len();
-        let chunk = self.angles.len().div_ceil(n_workers).max(1);
+        let chunk = n_ang.div_ceil(n_workers).max(1);
+        let capture_psi = psi_g_out.is_some();
 
         workers.par_iter_mut().enumerate().for_each(|(wid, acc)| {
             acc.phi.fill([0.0; 4]);
@@ -1281,8 +1310,10 @@ impl<'a> SnProblem<'a> {
                 acc.ax_j0.fill(0.0);
             }
             let a_start = wid * chunk;
-            let a_end = ((wid + 1) * chunk).min(self.angles.len());
+            let a_end = ((wid + 1) * chunk).min(n_ang);
+            let w_ang = a_end.saturating_sub(a_start);
             for m_idx in a_start..a_end {
+                let m_local = m_idx - a_start;
                 let ang = &self.angles[m_idx];
                 let order = &self.topo_orders[m_idx];
                 acc.ax_buf.fill([0.0; 3]);
@@ -1318,6 +1349,9 @@ impl<'a> SnProblem<'a> {
                             &mut acc.ax_buf[c2d],
                             sigma_out,
                         );
+                        if capture_psi {
+                            acc.psi_w[cell * w_ang + m_local] = c[0];
+                        }
                         let p_base = cell * n_moms;
                         for mom in 0..n_moms {
                             let rw = ang.weight * ang.sh[mom];
@@ -1390,6 +1424,20 @@ impl<'a> SnProblem<'a> {
                 }
                 for (d, &s) in ax_j0_out.iter_mut().zip(&w.ax_j0) {
                     *d += s;
+                }
+            }
+        }
+        if let Some(ref mut dst) = psi_g_out {
+            for (wid, w) in workers.iter().enumerate() {
+                let a_start = wid * chunk;
+                let a_end = ((wid + 1) * chunk).min(n_ang);
+                let w_ang = a_end.saturating_sub(a_start);
+                for cell in 0..self.n_cells {
+                    for m_local in 0..w_ang {
+                        let m_idx = a_start + m_local;
+                        dst[(cell * n_ang + m_idx) * ng + g] =
+                            w.psi_w[cell * w_ang + m_local];
+                    }
                 }
             }
         }
@@ -1528,18 +1576,26 @@ impl<'a> SnProblem<'a> {
     /// Runs the main `S_N` outer eigenvalue loop with optional `odCMFD` nonlinear acceleration.
     #[allow(
         clippy::too_many_lines,
+        clippy::cognitive_complexity,
         reason = "main S_N + CMFD outer eigenvalue loop with optional warm start and preallocated workers"
     )]
-    fn solve(
+    fn solve_impl(
         &self,
         tol: &EigenTol,
         init_guess: Option<(&[f64], f64)>,
-    ) -> Result<SnEigenSolution, NeutronicsError> {
+        capture_psi: bool,
+    ) -> Result<SnSolveOut, NeutronicsError> {
         let nc = self.n_cells;
         let ng = self.ng;
         let nz = self.nz;
         let n2d = self.geom2d.n2d;
         let nf2 = self.geom2d.lat_faces.len();
+        let n_ang = self.angles.len();
+        let mut psi_cap = if capture_psi {
+            Some(vec![0.0_f64; nc * n_ang * ng])
+        } else {
+            None
+        };
 
         let mut phi_lm: Vec<Vec<[f64; 4]>> = vec![vec![[0.0; 4]; nc * self.n_moms]; ng];
         let valid_guess =
@@ -1576,13 +1632,24 @@ impl<'a> SnProblem<'a> {
         // Fixed thread-count-independent angle-partition count preserves Gate 3 thread-invariant
         // FP64 reduction order (`ATOME-FP-CONTRACT`) and bounds scratch RAM on high-core hosts.
         let n_workers = 8_usize.min(self.angles.len()).max(1);
+        let ang_chunk = self.angles.len().div_ceil(n_workers).max(1);
         let mut workers: Vec<AngleGroupAcc> = (0..n_workers)
-            .map(|_| AngleGroupAcc {
-                phi: vec![[0.0; 4]; nc * self.n_moms],
-                lat_j0: vec![0.0; nz * nf2],
-                ax_j0: vec![0.0; (nz + 1) * n2d],
-                lat_buf: vec![[0.0; 3]; nf2],
-                ax_buf: vec![[0.0; 3]; n2d],
+            .map(|wid| {
+                let a_start = wid * ang_chunk;
+                let a_end = ((wid + 1) * ang_chunk).min(self.angles.len());
+                let w_ang = a_end.saturating_sub(a_start);
+                AngleGroupAcc {
+                    phi: vec![[0.0; 4]; nc * self.n_moms],
+                    lat_j0: vec![0.0; nz * nf2],
+                    ax_j0: vec![0.0; (nz + 1) * n2d],
+                    lat_buf: vec![[0.0; 3]; nf2],
+                    ax_buf: vec![[0.0; 3]; n2d],
+                    psi_w: if capture_psi {
+                        vec![0.0; nc * w_ang]
+                    } else {
+                        Vec::new()
+                    },
+                }
             })
             .collect();
 
@@ -1624,6 +1691,11 @@ impl<'a> SnProblem<'a> {
                         &mut phi_g_new,
                         &mut lat_j0[g * nz * nf2..(g + 1) * nz * nf2],
                         &mut ax_j0[g * (nz + 1) * n2d..(g + 1) * (nz + 1) * n2d],
+                        if record_currents {
+                            psi_cap.as_deref_mut()
+                        } else {
+                            None
+                        },
                     );
                     phi_lm[g].copy_from_slice(&phi_g_new);
                 }
@@ -1711,15 +1783,19 @@ impl<'a> SnProblem<'a> {
         let (_, leak_final) =
             self.global_balance_keff(&phi_lm, &fiss_dofs, &lat_j0, &ax_j0);
 
-        Ok(SnEigenSolution {
-            keff,
-            phi0,
-            face_j0,
-            leakage_total: leak_final,
-            outer_iters,
-            total_sweeps,
-            converged,
-        })
+        Ok((
+            SnEigenSolution {
+                keff,
+                phi0,
+                face_j0,
+                leakage_total: leak_final,
+                outer_iters,
+                total_sweeps,
+                converged,
+            },
+            psi_cap,
+            self.angles.clone(),
+        ))
     }
 
     /// Returns `(keff, total_leakage)` from exact global neutron balance `P / (net_removal + leakage)`.

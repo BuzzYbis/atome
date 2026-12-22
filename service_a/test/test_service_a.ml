@@ -20,6 +20,7 @@ let () =
     ; "subgroup", Test_subgroup.suite
     ; "bundle_io_and_validate", Test_bundle_io.suite
     ; "oxcaml_parallel", Test_par.suite
+    ; "atg_compress", Test_atg_compress.suite
     ; "logging", Test_log.suite
     ]
 ;;

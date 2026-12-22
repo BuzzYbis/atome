@@ -21,6 +21,9 @@ pub const SUBCHANNEL_TH_KERNEL_SRC: &str = include_str!("../kernels/subchannel_t
 /// Embedded self-contained CUDA C++20 source of the device-resident `odCMFD` cycle (fission
 /// sources, node/face restriction, prolongation, deterministic partial reductions).
 pub const CMFD_RESIDENT_KERNEL_SRC: &str = include_str!("../kernels/cmfd_resident.cu");
+/// Embedded self-contained CUDA C++20 source for ATG multi-slice `INT8 -> i64 -> FP64` GEMM
+/// (`atg_ozaki_gemm_batched_s8_f64`) and its matched FP64 reference kernel.
+pub const ATG_INT8_KERNEL_SRC: &str = include_str!("../kernels/atg_int8_kernels.cu");
 /// NVRTC option of the resident module: no multiply-add contraction, so the device arithmetic
 /// equals the host mirrors of `atome-neutronics` bit for bit.
 pub const CMFD_RESIDENT_NVRTC_FMAD: &str = "--fmad=false";
@@ -95,6 +98,7 @@ pub fn validate_embedded_kernels_metadata() -> bool {
         CRAM16_BATCHED_KERNEL_SRC,
         SUBCHANNEL_TH_KERNEL_SRC,
         CMFD_RESIDENT_KERNEL_SRC,
+        ATG_INT8_KERNEL_SRC,
     ];
     srcs.iter().all(|s| {
         !s.contains("#include")
@@ -259,6 +263,10 @@ pub struct GpuKernelLibrary {
     pub coarse_bicg_spmv_ts_f64: cudarc::driver::CudaFunction,
     /// Coarse solver (G2): multi-block `BiCGSTAB` `x`/`r` update + `<r, r0>` + `beta`.
     pub coarse_bicg_xr_rho_f64: cudarc::driver::CudaFunction,
+    /// ATG multi-slice signed `INT8 -> i64 -> FP64` batched GEMM (`C = A * B^T`).
+    pub atg_ozaki_gemm_batched_s8_f64: cudarc::driver::CudaFunction,
+    /// Matched FP64 reference batched GEMM (`C = A * B^T`).
+    pub atg_fp64_gemm_batched_ref: cudarc::driver::CudaFunction,
     /// Total time spent compiling/loading NVRTC PTX modules during initialization `[s]`.
     pub nvrtc_init_s: f64,
     /// Number of NVRTC modules served from SHA-256 disk PTX cache.
@@ -373,9 +381,16 @@ impl GpuKernelLibrary {
             CMFD_RESIDENT_KERNEL_SRC,
             &[CMFD_RESIDENT_NVRTC_FMAD.to_owned()],
         )?;
+        let (m_atg, h_atg) = compile_and_load_module(
+            rt,
+            cache,
+            "atg_int8_kernels",
+            ATG_INT8_KERNEL_SRC,
+            &[CMFD_RESIDENT_NVRTC_FMAD.to_owned()],
+        )?;
         let mut hits = 0_usize;
         let mut misses = 0_usize;
-        for hit in [h_sp3, h_cram, h_sub, h_res] {
+        for hit in [h_sp3, h_cram, h_sub, h_res, h_atg] {
             if hit {
                 hits += 1;
             } else {
@@ -543,6 +558,11 @@ impl GpuKernelLibrary {
             coarse_bicg_s_z_f64: load_fn(&m_res, "coarse_bicg_s_z_f64")?,
             coarse_bicg_spmv_ts_f64: load_fn(&m_res, "coarse_bicg_spmv_ts_f64")?,
             coarse_bicg_xr_rho_f64: load_fn(&m_res, "coarse_bicg_xr_rho_f64")?,
+            atg_ozaki_gemm_batched_s8_f64: load_fn(
+                &m_atg,
+                "atg_ozaki_gemm_batched_s8_f64",
+            )?,
+            atg_fp64_gemm_batched_ref: load_fn(&m_atg, "atg_fp64_gemm_batched_ref")?,
             nvrtc_init_s: t_init.elapsed().as_secs_f64(),
             ptx_cache_hits: hits,
             ptx_cache_misses: misses,

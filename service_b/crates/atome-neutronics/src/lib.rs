@@ -7,6 +7,7 @@
 //! Internal helpers cover envelope/nested-dissection `2x2` block Cholesky (`envelope`, `ndchol`)
 //! and slab-parallel coarse `ILU(0)` `BiCGSTAB` (`coarse_krylov`).
 
+pub mod atg;
 pub mod cmfd;
 mod coarse_krylov;
 pub mod eigen;
@@ -24,6 +25,14 @@ pub mod xs;
 
 pub use error::{NeutronicsError, Result as NeutronicsResult};
 
+pub use atg::{
+    ANTI_BLOAT_RATIO_CAP, AtgCompressedTrajectory, AtgDyadicCertifier, AtgLayoutDecision,
+    AtgLayoutOptimizer, AtgTrajectoryManifest, BipartitionRank, OZAKI_GUARD_BITS_MIN,
+    OZAKI_MAX_SLICES, OZAKI_SCALE_F64, OZAKI_SLICE_BITS, PackedOzakiMatrix,
+    SnAtgCompressionRow, ThinSvd, TtTensor, TwoErrorBudget, analyze_sn_angular_flux_atg,
+    bipartition_eps_rank, compress_flux_trajectory_atg, dp4a_packed_ref,
+    ozaki_gemm_packed_cpu_ref, quantize_dyadic,
+};
 pub use cmfd::coarse_iter::{
     COARSE_REDUCE_BLOCK, COARSE_REDUCE_MAX_BLOCKS, CoarseEigenSolver, CoarseLinAlg,
     CoarseOutcome, CoarseRequest, CoarseSlot, CoarseSystem, HostCoarseEigen,

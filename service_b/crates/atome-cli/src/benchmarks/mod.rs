@@ -2,6 +2,7 @@
 
 //! Core, nodal, subchannel, pin-cutout, and coupled CPU benchmark drivers.
 
+pub(crate) mod atg_bench;
 pub(crate) mod cpu_drivers;
 pub(crate) mod nem_cmfd;
 pub(crate) mod pin_cutout;

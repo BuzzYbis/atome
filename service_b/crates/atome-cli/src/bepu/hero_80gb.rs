@@ -68,7 +68,7 @@ use atome_th::{
 
 // - constants section                                                                - //
 /// Usage string printed on CLI argument errors for `atome-cli bepu-hero`.
-const HERO_USAGE: &str = "usage: atome-cli bepu-hero <out_dir> [--regime a|b|both] [--precision fast|standard|fine|ultra|extreme] [--replicas N] [--lanes B] [--seed S] [--bundle <dir>] [--backend cpu|gpu] [--device N] [--ptx-cache <dir>] [--no-parity] [--strict-g4]";
+const HERO_USAGE: &str = "usage: atome-cli bepu-hero <out_dir> [--regime a|b|both] [--precision fast|standard|fine|ultra|extreme] [--replicas N] [--lanes B] [--seed S] [--bundle <dir>] [--backend cpu|gpu] [--device N] [--ptx-cache <dir>] [--no-parity] [--strict-g4] [--atg-screen] [--atg-pilot N] [--atg-verify-margin K]";
 
 /// Bytes per gibibyte (`2^30`).
 const GIB_F64: f64 = 1_073_741_824.0;
@@ -122,6 +122,9 @@ pub(crate) struct G4HeroOpts {
     pub(crate) ptx_cache: Option<PathBuf>,
     pub(crate) parity: bool,
     pub(crate) strict_g4: bool,
+    pub(crate) atg_screen: bool,
+    pub(crate) atg_pilot: Option<usize>,
+    pub(crate) atg_verify_margin: usize,
 }
 
 impl G4HeroOpts {
@@ -142,6 +145,9 @@ impl G4HeroOpts {
             ptx_cache: None,
             parity: true,
             strict_g4: false,
+            atg_screen: false,
+            atg_pilot: None,
+            atg_verify_margin: 12,
         }
     }
 }
@@ -279,6 +285,29 @@ pub(crate) fn parse_g4_hero_args(args: &[String]) -> Result<G4HeroOpts, String> 
                 opts.strict_g4 = true;
                 i += 1;
             }
+            "--atg-screen" => {
+                opts.atg_screen = true;
+                i += 1;
+            }
+            "--atg-pilot" => {
+                let v = next_arg(args, &mut i, flag)?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("{flag} {v}: {e}\n{HERO_USAGE}"))?;
+                if n < 4 {
+                    return Err(format!(
+                        "--atg-pilot must be >= 4, got {n}\n{HERO_USAGE}"
+                    ));
+                }
+                opts.atg_pilot = Some(n);
+            }
+            "--atg-verify-margin" => {
+                let v = next_arg(args, &mut i, flag)?;
+                let k = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("{flag} {v}: {e}\n{HERO_USAGE}"))?;
+                opts.atg_verify_margin = k;
+            }
             other => {
                 return Err(format!("unknown bepu-hero option '{other}'\n{HERO_USAGE}"));
             }
@@ -323,17 +352,17 @@ fn regime_grid(
 // - structures section                                                               - //
 /// Shared geometry, baseline `TH` model, solver config, and nominal state reused by all replicas
 /// within one [`G4HeroRegime`].
-struct G4HeroCore {
+pub(super) struct G4HeroCore {
     #[cfg_attr(
         not(feature = "cuda"),
         allow(dead_code, reason = "dispatches Tier 2b GPU TH under --features cuda")
     )]
     regime: G4HeroRegime,
-    mesh_label: String,
-    bundle: NuclearDataBundle,
+    pub(super) mesh_label: String,
+    pub(super) bundle: NuclearDataBundle,
     lut: SpxRegionIndices,
-    map: CoreMap,
-    mesh: HexZMesh,
+    pub(super) map: CoreMap,
+    pub(super) mesh: HexZMesh,
     pattern: MeshSparsityPattern,
     regs_conf1: Vec<usize>,
     mapper: ThSpatialMapper,
@@ -355,7 +384,7 @@ struct G4HeroCore {
     nominal_th: ThField,
     nominal_flux: FluxVec,
     nominal_k: f64,
-    nominal_out: SpxBepuOut,
+    pub(super) nominal_out: SpxBepuOut,
 }
 
 impl G4HeroCore {
@@ -383,7 +412,7 @@ impl G4HeroCore {
 // - functions section                                                                - //
 /// Loads the nuclear-data bundle, builds the regime mesh and `TH` model, and solves the cold
 /// nominal coupled state for `regime`.
-fn build_g4_hero_core(
+pub(super) fn build_g4_hero_core(
     opts: &G4HeroOpts,
     regime: G4HeroRegime,
     backend: &mut ComputeBackend,
@@ -719,12 +748,12 @@ struct LaneStateVec<'a> {
 
 /// Tracks GPU VRAM high-water marks `[bytes]` across batch setup, active solve, and teardown.
 #[derive(Default)]
-struct VramTracker {
-    total: usize,
-    before: usize,
-    during: usize,
-    after: usize,
-    peak: usize,
+pub(super) struct VramTracker {
+    pub(super) total: usize,
+    pub(super) before: usize,
+    pub(super) during: usize,
+    pub(super) after: usize,
+    pub(super) peak: usize,
 }
 
 impl VramTracker {
@@ -737,15 +766,15 @@ impl VramTracker {
         used
     }
 
-    fn total_gib(&self) -> f64 {
+    pub(super) fn total_gib(&self) -> f64 {
         usize_to_f64(self.total) / GIB_F64
     }
 
-    fn peak_gib(&self) -> f64 {
+    pub(super) fn peak_gib(&self) -> f64 {
         usize_to_f64(self.peak) / GIB_F64
     }
 
-    fn peak_gb(&self) -> f64 {
+    pub(super) fn peak_gb(&self) -> f64 {
         usize_to_f64(self.peak) / 1.0e9
     }
 }
@@ -1551,20 +1580,21 @@ fn run_replica0_parity(
 // - structures section                                                               - //
 /// `BatchSolver` adapter executing Picard-coupled batched `1G-odCMFD` and `TH` across replica
 /// lanes while tracking VRAM and timing totals.
-struct G4HeroBatchSolver<'a> {
-    core: &'a G4HeroCore,
-    backend: &'a mut ComputeBackend,
-    edits: Vec<Vec<NdEdit>>,
-    closures: Vec<ClosureScales>,
-    lanes: usize,
-    parity: bool,
-    failed: Vec<(usize, String)>,
-    vram: VramTracker,
-    th_chunk_cores: usize,
-    picard_iters_total: usize,
-    neutronics_s: f64,
-    th_s: f64,
-    parity_abs_dk: Option<(f64, f64, f64)>,
+pub(super) struct G4HeroBatchSolver<'a> {
+    pub(super) core: &'a G4HeroCore,
+    pub(super) backend: &'a mut ComputeBackend,
+    pub(super) edits: Vec<Vec<NdEdit>>,
+    pub(super) closures: Vec<ClosureScales>,
+    pub(super) lanes: usize,
+    pub(super) parity: bool,
+    pub(super) failed: Vec<(usize, String)>,
+    pub(super) vram: VramTracker,
+    pub(super) th_chunk_cores: usize,
+    pub(super) picard_iters_total: usize,
+    pub(super) neutronics_s: f64,
+    pub(super) th_s: f64,
+    pub(super) parity_abs_dk: Option<(f64, f64, f64)>,
+    pub(super) capture_nodal_powers: Option<Vec<Vec<f64>>>,
 }
 
 /// Per-replica perturbed nuclear-data bundles, `TH` models, and closure scales for one batch.
@@ -1817,6 +1847,10 @@ impl G4HeroBatchSolver<'_> {
 
     /// Runs the coupled Picard fixed-point loop for replicas `first..first + b_len` and returns
     /// their [`OUTPUTS`] rows.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "drives batch Picard fixed-point loop with optional parity and nodal-power capture"
+    )]
     fn solve_batch_impl(
         &mut self,
         first: usize,
@@ -1905,6 +1939,14 @@ impl G4HeroBatchSolver<'_> {
             )?;
             self.th_s += t_th.elapsed().as_secs_f64();
 
+            if let Some(ref mut cap) = self.capture_nodal_powers {
+                for (local_l, &orig_l) in active_lanes.iter().enumerate() {
+                    if first + orig_l < cap.len() {
+                        cap[first + orig_l].clone_from(&proj.powers[local_l].p_nodes_w);
+                    }
+                }
+            }
+
             let all_done =
                 st.update_and_check_active(iter, &active_lanes, proj, th_next, &outs);
             #[cfg(feature = "cuda")]
@@ -1972,18 +2014,18 @@ impl BatchSolver for G4HeroBatchSolver<'_> {
 }
 
 /// Seeded nuclear-data and `TH`-closure perturbation design shared across batches of a regime.
-struct EnsembleDesign {
-    model: NdModel,
-    names: Vec<String>,
-    inputs: Vec<Vec<f64>>,
-    edits: Vec<Vec<NdEdit>>,
-    closures: Vec<ClosureScales>,
+pub(super) struct EnsembleDesign {
+    pub(super) model: NdModel,
+    pub(super) names: Vec<String>,
+    pub(super) inputs: Vec<Vec<f64>>,
+    pub(super) edits: Vec<Vec<NdEdit>>,
+    pub(super) closures: Vec<ClosureScales>,
 }
 
 // - functions section                                                                - //
 /// Samples nuclear-data edits (covariance or synthetic) and `TH` closure multipliers for
 /// `replicas` using `seed`.
-fn prepare_ensemble_design(
+pub(super) fn prepare_ensemble_design(
     core: &G4HeroCore,
     replicas: usize,
     seed: u64,
@@ -2058,7 +2100,7 @@ fn write_parity_csv(
 }
 
 /// Writes `g4_hero_telemetry.csv` and human-readable `g4_hero_report.txt` for one regime.
-fn write_g4_hero_outputs(
+pub(super) fn write_g4_hero_outputs(
     out_dir: &Path,
     s: &G4HeroRegimeSummary,
     backend_name: &str,
@@ -2145,7 +2187,7 @@ fn write_g4_hero_outputs(
 
 /// Queries total GPU VRAM `[GiB]` and rejects non-CUDA or `< 85 GiB` devices when `--strict-g4`
 /// is set.
-fn check_strict_g4_pre(
+pub(super) fn check_strict_g4_pre(
     opts: &G4HeroOpts,
     backend: &ComputeBackend,
 ) -> Result<f64, String> {
@@ -2173,7 +2215,7 @@ fn check_strict_g4_pre(
 
 /// Solves a 1-lane coupled Tier 2b GPU nominal for Regime A (fixes Catch #3 nominal mismatch
 /// and directly benchmarks Feat 4 row 2: full-core coupled Tier 2b steady-state solve).
-fn solve_regime_a_tier2b_nominal(
+pub(super) fn solve_regime_a_tier2b_nominal(
     core: &G4HeroCore,
     backend: &mut ComputeBackend,
 ) -> Result<SpxBepuOut, String> {
@@ -2192,6 +2234,7 @@ fn solve_regime_a_tier2b_nominal(
         neutronics_s: 0.0,
         th_s: 0.0,
         parity_abs_dk: None,
+        capture_nodal_powers: None,
     };
     let nom_rows = nom_solver.solve_batch_impl(0, 1)?;
     let nom_wall = t_nom2b.elapsed().as_secs_f64();
@@ -2219,6 +2262,10 @@ fn solve_regime_a_tier2b_nominal(
 
 /// Executes a full ensemble run for one [`G4HeroRegime`], writes CSV/report/CDF artifacts, and
 /// returns its summary telemetry.
+#[allow(
+    clippy::too_many_lines,
+    reason = "dispatches opt-in ATG screening or standard Wave 4 coupled ensemble run"
+)]
 fn run_single_regime(
     out_dir: &Path,
     opts: &G4HeroOpts,
@@ -2226,6 +2273,15 @@ fn run_single_regime(
     total_vram_gib_pre: f64,
     backend: &mut ComputeBackend,
 ) -> Result<G4HeroRegimeSummary, String> {
+    if opts.atg_screen {
+        return crate::bepu::atg_screen::run_single_regime_atg_screened(
+            out_dir,
+            opts,
+            regime,
+            total_vram_gib_pre,
+            backend,
+        );
+    }
     let t0 = Instant::now();
     backend.begin_stage();
     fs::create_dir_all(out_dir)
@@ -2270,6 +2326,7 @@ fn run_single_regime(
             neutronics_s: 0.0,
             th_s: 0.0,
             parity_abs_dk: None,
+            capture_nodal_powers: None,
         };
         let mut run = run_ensemble(&design.names, design.inputs, &mut solver)
             .map_err(|e| e.to_string())?;
@@ -2716,6 +2773,9 @@ mod tests {
             ptx_cache: None,
             parity: true,
             strict_g4: false,
+            atg_screen: false,
+            atg_pilot: None,
+            atg_verify_margin: 12,
         };
         let mut cpu = ComputeBackend::Cpu;
         let summaries =
