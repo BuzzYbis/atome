@@ -45,28 +45,15 @@ pub(super) struct GpuDedupScatter {
 #[cfg(feature = "cuda")]
 impl GpuDedupScatter {
     // constructors
-    /// Deduplicates `op`'s off-diagonal scatter table (transposed if `adjoint`) and uploads it if
-    /// it fits within [`MAX_DEDUP_SCATTER_BYTES`].
-    pub(super) fn from_op(
+    /// Validates and uploads an already-deduplicated scatter table.
+    fn from_table(
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        op: &MultiGroupOperator,
-        adjoint: bool,
-    ) -> Result<Option<Self>, CudaError> {
-        let view = op.state_scatter_parts(adjoint)?;
-        let Some(table) = deduplicate_state_scatter(
-            op.n_cells,
-            op.n_groups,
-            view.cell_to_state,
-            view.state_indptr,
-            view.state_other,
-            view.state_values,
-            MAX_DEDUP_SCATTER_BYTES,
-        )?
-        else {
-            return Ok(None);
-        };
-        let n_mats = table.mat_indptr.len().saturating_sub(1) / op.n_groups.max(1);
-        let expected_rows = atome_kernel::launch::checked_extent2(n_mats, op.n_groups)
+        cell_volumes: &[f64],
+        n_groups: usize,
+        table: &DedupScatterTable,
+    ) -> Result<Self, CudaError> {
+        let n_mats = table.mat_indptr.len().saturating_sub(1) / n_groups.max(1);
+        let expected_rows = atome_kernel::launch::checked_extent2(n_mats, n_groups)
             .ok_or_else(|| {
                 CudaError::InvalidInput("dedup scatter row count overflow".to_owned())
             })?;
@@ -86,7 +73,7 @@ impl GpuDedupScatter {
         }
         if !atome_kernel::subchannel::validate_pin_subchannel_map_i32(
             expected_rows,
-            op.n_groups,
+            n_groups,
             &table.mat_indptr,
             &table.mat_other,
         ) {
@@ -95,7 +82,7 @@ impl GpuDedupScatter {
             ));
         }
         let d_cell_volumes = stream
-            .clone_htod(op.cell_volumes())
+            .clone_htod(cell_volumes)
             .map_err(|e| CudaError::Device(format!("dedup htod vol: {e:?}")))?;
         let d_cell_mat_id = stream
             .clone_htod(&table.cell_mat_id)
@@ -119,10 +106,10 @@ impl GpuDedupScatter {
         let d_mat_vals = stream
             .clone_htod(vals_host)
             .map_err(|e| CudaError::Device(format!("dedup htod vals: {e:?}")))?;
-        let upload_bytes = op.cell_volumes().len() * 8
+        let upload_bytes = cell_volumes.len() * 8
             + (table.cell_mat_id.len() + table.mat_indptr.len() + other_host.len()) * 4
             + vals_host.len() * 8;
-        Ok(Some(Self {
+        Ok(Self {
             n_mats,
             d_cell_volumes,
             d_cell_mat_id,
@@ -130,7 +117,64 @@ impl GpuDedupScatter {
             d_mat_other,
             d_mat_vals,
             upload_bytes,
-        }))
+        })
+    }
+
+    /// Deduplicates `op`'s off-diagonal scatter table (transposed if `adjoint`) and uploads it if
+    /// it fits within [`MAX_DEDUP_SCATTER_BYTES`].
+    pub(super) fn from_op(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+    ) -> Result<Option<Self>, CudaError> {
+        let view = op.state_scatter_parts(adjoint)?;
+        let Some(table) = deduplicate_state_scatter(
+            op.n_cells,
+            op.n_groups,
+            view.cell_to_state,
+            view.state_indptr,
+            view.state_other,
+            view.state_values,
+            MAX_DEDUP_SCATTER_BYTES,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_table(
+            stream,
+            op.cell_volumes(),
+            op.n_groups,
+            &table,
+        )?))
+    }
+
+    /// Deduplicates and uploads a forward scatter table directly from `xs` without assembling a
+    /// full [`MultiGroupOperator`].
+    pub(super) fn from_xs(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        xs: &atome_data::MacroXsField,
+        cell_volumes: &[f64],
+    ) -> Result<Option<Self>, CudaError> {
+        let scatter = atome_neutronics::StateScatter::build(xs)?;
+        let view = scatter.view();
+        let Some(table) = deduplicate_state_scatter(
+            xs.n_cells,
+            xs.n_groups,
+            view.cell_to_state,
+            view.state_indptr,
+            view.state_other,
+            view.state_values,
+            MAX_DEDUP_SCATTER_BYTES,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_table(
+            stream,
+            cell_volumes,
+            xs.n_groups,
+            &table,
+        )?))
     }
 }
 

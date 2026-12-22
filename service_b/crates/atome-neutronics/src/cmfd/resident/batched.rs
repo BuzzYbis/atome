@@ -1581,6 +1581,31 @@ impl SharedStreamingGeom {
     }
 }
 
+/// Per-stage wall-clock timing breakdown `[s]` of [`solve_eigenvalue_cmfd_resident_batched_shared_base`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BatchedStageTimings {
+    /// Parallel host build of streaming restriction/fission tables.
+    pub tables_s: f64,
+    /// Backend construction, shared-base overlay extraction, and H2D upload.
+    pub backend_setup_s: f64,
+    /// Initial warm/cold setup sweeps and `save_best`.
+    pub init_s: f64,
+    /// Batched restriction plus parallel host coarse eigensolves.
+    pub coarse_s: f64,
+    /// Batched prolongation, fine sweeps, deltas, and residual checks.
+    pub fine_s: f64,
+}
+
+/// Borrowed XS arrays extracted from [`OwnedStreamingTables`] so `cif_tau`/`bnd_h` can move
+/// into [`ResidentTables`] without cloning.
+struct OwnedStreamingXs {
+    sig_t: Vec<f64>,
+    d0: Vec<f64>,
+    scat_col: Vec<f64>,
+    sum_s_unw: Vec<f64>,
+    chi_coarse: Vec<f64>,
+}
+
 /// Per-lane XS-dependent streaming tables (skips intra-node interior faces and topology clones).
 struct OwnedStreamingTables {
     sig_t: Vec<f64>,
@@ -1645,6 +1670,63 @@ impl OwnedStreamingTables {
     }
 
     // functions
+    /// Splits this table into borrowed XS arrays and owned face/boundary tables for zero-copy upload.
+    fn into_parts(self) -> (OwnedStreamingXs, Vec<f64>, Vec<[f64; 2]>) {
+        (
+            OwnedStreamingXs {
+                sig_t: self.sig_t,
+                d0: self.d0,
+                scat_col: self.scat_col,
+                sum_s_unw: self.sum_s_unw,
+                chi_coarse: self.chi_coarse,
+            },
+            self.cif_tau,
+            self.bnd_h,
+        )
+    }
+
+    /// Borrows `xs` while moving `cif_tau` and `bnd_h` into [`ResidentTables`] without cloning.
+    fn take_resident_tables<'a>(
+        xs: &'a OwnedStreamingXs,
+        (cif_tau, bnd_h): (Vec<f64>, Vec<[f64; 2]>),
+        topo: &'a CmfdMeshTopology,
+        geom: &'a SharedStreamingGeom,
+        (nu_sig_f, chi): (&'a [f64], &'a [f64]),
+        n_groups: usize,
+        cmfd_cfg: &CmfdConfig,
+    ) -> ResidentTables<'a> {
+        ResidentTables {
+            adjoint: false,
+            n_cells: topo.n_cells,
+            n_groups,
+            block: geom.block,
+            n_nodes: geom.n_nodes,
+            flux_floor: cmfd_cfg.flux_floor,
+            bz2: topo.bz2,
+            cell_volumes: &topo.cell_volumes,
+            node_volumes: &geom.node_volumes,
+            sig_t: &xs.sig_t,
+            d0: &xs.d0,
+            scat_col: &xs.scat_col,
+            prod: nu_sig_f,
+            sum_s_unw: &xs.sum_s_unw,
+            chi_cell: &xs.chi_coarse,
+            nu_sig_f,
+            chi,
+            cif_ptr: geom.cif_ptr.clone(),
+            cif_owner: geom.cif_owner.clone(),
+            cif_neighbor: geom.cif_neighbor.clone(),
+            cif_sign: geom.cif_sign.clone(),
+            cif_tau,
+            cif_area: geom.cif_area.clone(),
+            bnd_owner: geom.bnd_owner.clone(),
+            bnd_area: geom.bnd_area.clone(),
+            bnd_h,
+            node_indptr: geom.node_indptr.clone(),
+            cell_to_node: geom.cell_to_node.clone(),
+        }
+    }
+
     fn as_resident_tables<'a>(
         &'a self,
         topo: &'a CmfdMeshTopology,
@@ -1994,12 +2076,27 @@ where
     Ok((gm, staged))
 }
 
-/// Shared lockstep execution loop over already-staged streaming lanes.
+/// Per-lane results and `(init_s, coarse_s, fine_s)` wall times for a staged streaming batch.
+type StagedBatchTimedOut = (
+    Vec<Result<CmfdEigenSolution, NeutronicsError>>,
+    (f64, f64, f64),
+);
+
+/// Built streaming XS tables, moved face/boundary tables, and optional per-lane fission tables.
+type SharedBaseLaneBuilt = (
+    OwnedStreamingXs,
+    Vec<f64>,
+    Vec<[f64; 2]>,
+    Option<(Vec<f64>, Vec<f64>)>,
+);
+
+/// Shared lockstep execution loop over already-staged streaming lanes, returning
+/// `(results, (init_s, coarse_s, fine_s))`.
 #[allow(
     clippy::too_many_arguments,
-    reason = "runs lockstep resident CMFD cycles over pre-staged streaming lanes"
+    reason = "runs lockstep resident CMFD cycles over pre-staged streaming lanes with stage timing"
 )]
-fn run_staged_streaming_batch<B, FB, RF>(
+fn run_staged_streaming_batch_timed<B, FB, RF>(
     mesh: &dyn GeometryEngine,
     group_map: &CoarseGroupMap,
     staged: Vec<StagedStreamLane>,
@@ -2009,7 +2106,7 @@ fn run_staged_streaming_batch<B, FB, RF>(
     tol: &EigenTol,
     finish_backend: FB,
     mut rebuild_fallback_op: RF,
-) -> Result<Vec<Result<CmfdEigenSolution, NeutronicsError>>, NeutronicsError>
+) -> Result<StagedBatchTimedOut, NeutronicsError>
 where
     B: StreamingBatchedBackend,
     FB: FnOnce() -> Result<B, NeutronicsError>,
@@ -2041,16 +2138,22 @@ where
     let mut results: Vec<Option<Result<CmfdEigenSolution, NeutronicsError>>> =
         (0..n_lanes).map(|_| None).collect();
     let mut active = vec![true; n_lanes];
+    let t_init = Instant::now();
     {
         let mut backend = StreamingAdapter(&mut raw_backend);
         cycle_init(guesses, &mut lanes, &mut backend, eigen_cfg, cmfd_cfg, tol)?;
     }
+    let init_s = t_init.elapsed().as_secs_f64();
+    let (mut coarse_s, mut fine_s) = (0.0_f64, 0.0_f64);
     for cycle in 0..cmfd_cfg.max_cycles {
         if !active.iter().any(|&a| a) {
             break;
         }
+        let t_c = Instant::now();
         let coarse =
             streaming_coarse_half(&mut lanes, &mut raw_backend, &active, cmfd_cfg, tol)?;
+        coarse_s += t_c.elapsed().as_secs_f64();
+        let t_f = Instant::now();
         let mut backend = StreamingAdapter(&mut raw_backend);
         let dq = cycle_fine_half(
             &mut lanes,
@@ -2062,6 +2165,7 @@ where
             cmfd_cfg,
             tol,
         )?;
+        fine_s += t_f.elapsed().as_secs_f64();
         for l in cycle_end_stalled(&mut lanes, &mut active, cycle, &dq, cmfd_cfg, tol) {
             let op_l = rebuild_fallback_op(l)?;
             results[l] = Some(lane_fallback_with_op(
@@ -2075,7 +2179,7 @@ where
         }
     }
     let mut backend = StreamingAdapter(&mut raw_backend);
-    Ok(results
+    let out = results
         .into_iter()
         .zip(&lanes)
         .enumerate()
@@ -2090,7 +2194,232 @@ where
                 cmfd_cfg.max_cycles, lane.st.k
             ))),
         })
-        .collect())
+        .collect();
+    Ok((out, (init_s, coarse_s, fine_s)))
+}
+
+/// Shared lockstep execution loop over already-staged streaming lanes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "runs lockstep resident CMFD cycles over pre-staged streaming lanes"
+)]
+fn run_staged_streaming_batch<B, FB, RF>(
+    mesh: &dyn GeometryEngine,
+    group_map: &CoarseGroupMap,
+    staged: Vec<StagedStreamLane>,
+    guesses: &[Option<(&FluxVec, f64)>],
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    finish_backend: FB,
+    rebuild_fallback_op: RF,
+) -> Result<Vec<Result<CmfdEigenSolution, NeutronicsError>>, NeutronicsError>
+where
+    B: StreamingBatchedBackend,
+    FB: FnOnce() -> Result<B, NeutronicsError>,
+    RF: FnMut(usize) -> Result<MultiGroupOperator, NeutronicsError>,
+{
+    Ok(run_staged_streaming_batch_timed(
+        mesh,
+        group_map,
+        staged,
+        guesses,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        finish_backend,
+        rebuild_fallback_op,
+    )?
+    .0)
+}
+
+/// Returns `true` when every cell whose state differs from `base_xs` has bitwise-identical
+/// `nu_sig_f` and `chi` (allowing zero-copy sharing of `base_op`'s fission tables).
+fn fission_tables_match_base(base_xs: &MacroXsField, lane_xs: &MacroXsField) -> bool {
+    let ng = base_xs.n_groups;
+    if lane_xs.n_cells != base_xs.n_cells || lane_xs.n_groups != ng {
+        return false;
+    }
+    let (bn, bc) = (base_xs.state_nu_sig_f(), base_xs.state_chi());
+    let (ln, lc) = (lane_xs.state_nu_sig_f(), lane_xs.state_chi());
+    let n_b = base_xs.n_states();
+    let n_l = lane_xs.n_states();
+    let mut same_pair = vec![false; n_b.saturating_mul(n_l)];
+    if same_pair.len() <= 65_536 {
+        for sb in 0..n_b {
+            for sl in 0..n_l {
+                let (ob, ol) = (sb * ng, sl * ng);
+                let ok = (0..ng).all(|g| {
+                    bn[ob + g].to_bits() == ln[ol + g].to_bits()
+                        && bc[ob + g].to_bits() == lc[ol + g].to_bits()
+                });
+                same_pair[sb * n_l + sl] = ok;
+            }
+        }
+        return (0..base_xs.n_cells).all(|c| {
+            let (sb, sl) = (base_xs.state_of_cell(c), lane_xs.state_of_cell(c));
+            same_pair[sb * n_l + sl]
+        });
+    }
+    (0..base_xs.n_cells).all(|c| {
+        let (sb, sl) = (base_xs.state_of_cell(c), lane_xs.state_of_cell(c));
+        let (ob, ol) = (sb * ng, sl * ng);
+        (0..ng).all(|g| {
+            bn[ob + g].to_bits() == ln[ol + g].to_bits()
+                && bc[ob + g].to_bits() == lc[ol + g].to_bits()
+        })
+    })
+}
+
+/// Forward eigenpairs of a shared-base batch constructed directly from one base `(base_xs, base_op)`
+/// plus per-lane `lane_xs` (skipping redundant full fine-mesh operator assemblies).
+///
+/// Returns `(per_lane_results, stage_timings)`.
+///
+/// # Errors
+/// Returns [`NeutronicsError`] on invalid inputs, mismatched lane sizes, backend errors, or
+/// non-convergence without fallback.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared-base batched driver threading base operator, lane XS, guesses, and backend factory"
+)]
+pub fn solve_eigenvalue_cmfd_resident_batched_shared_base<B, FB, RF>(
+    mesh: &dyn GeometryEngine,
+    base_xs: &MacroXsField,
+    base_op: &MultiGroupOperator,
+    lane_xs: &[&MacroXsField],
+    guesses: &[Option<(&FluxVec, f64)>],
+    eigen_cfg: &EigenConfig,
+    cmfd_cfg: &CmfdConfig,
+    tol: &EigenTol,
+    make_backend: FB,
+    rebuild_fallback_op: RF,
+) -> Result<
+    (
+        Vec<Result<CmfdEigenSolution, NeutronicsError>>,
+        BatchedStageTimings,
+    ),
+    NeutronicsError,
+>
+where
+    B: StreamingBatchedBackend,
+    FB: FnOnce(&[ResidentTables<'_>]) -> Result<B, NeutronicsError>,
+    RF: FnMut(usize) -> Result<MultiGroupOperator, NeutronicsError>,
+{
+    let n_lanes = lane_xs.len();
+    if n_lanes == 0 {
+        return Ok((Vec::new(), BatchedStageTimings::default()));
+    }
+    if guesses.len() != n_lanes {
+        return Err(NeutronicsError::InvalidInput(format!(
+            "shared-base batched CMFD guesses length {} != {n_lanes}",
+            guesses.len()
+        )));
+    }
+    validate_cmfd_inputs(base_xs, base_op, eigen_cfg, cmfd_cfg, tol)?;
+    if let Some(why) = resident_cmfd_unsupported(base_op, cmfd_cfg) {
+        return Err(NeutronicsError::InvalidInput(why.to_string()));
+    }
+    let t_tables = Instant::now();
+    let (group_map, topo, shared_plan, shared_geom) =
+        init_streaming_shared(mesh, base_xs, base_op, cmfd_cfg)?;
+    let ng = base_op.n_groups;
+    let built: Vec<SharedBaseLaneBuilt> = lane_xs
+        .par_iter()
+        .map(|&xs| {
+            let owned = OwnedStreamingTables::build(
+                mesh,
+                &topo,
+                &shared_geom,
+                xs,
+                base_op.mode,
+                &group_map,
+            )?;
+            let own_fiss = if fission_tables_match_base(base_xs, xs) {
+                None
+            } else {
+                Some((
+                    crate::cmfd::mesh_cache::expand_state_array_par(
+                        xs,
+                        xs.state_nu_sig_f(),
+                        ng,
+                    ),
+                    crate::cmfd::mesh_cache::expand_state_array_par(
+                        xs,
+                        xs.state_chi(),
+                        ng,
+                    ),
+                ))
+            };
+            let (ox, tau, bnd) = owned.into_parts();
+            Ok((ox, tau, bnd, own_fiss))
+        })
+        .collect::<Result<Vec<_>, NeutronicsError>>()?;
+    let mut xs_parts = Vec::with_capacity(n_lanes);
+    let mut faces = Vec::with_capacity(n_lanes);
+    let mut fiss_parts = Vec::with_capacity(n_lanes);
+    for (ox, tau, bnd, own_fiss) in built {
+        xs_parts.push(ox);
+        faces.push((tau, bnd));
+        fiss_parts.push(own_fiss);
+    }
+    let mut tables = Vec::with_capacity(n_lanes);
+    for ((ox, (tau, bnd)), own_fiss) in xs_parts.iter().zip(faces).zip(fiss_parts.iter())
+    {
+        let fiss_pair = match own_fiss {
+            Some((nf, ch)) => (nf.as_slice(), ch.as_slice()),
+            None => (base_op.nu_sig_f.as_slice(), base_op.chi.as_slice()),
+        };
+        tables.push(OwnedStreamingTables::take_resident_tables(
+            ox,
+            (tau, bnd),
+            &topo,
+            &shared_geom,
+            fiss_pair,
+            ng,
+            cmfd_cfg,
+        ));
+    }
+    let tables_s = t_tables.elapsed().as_secs_f64();
+    let t_setup = Instant::now();
+    let backend = make_backend(&tables)?;
+    let backend_setup_s = t_setup.elapsed().as_secs_f64();
+    drop(tables);
+    drop((xs_parts, fiss_parts));
+    let staged: Vec<StagedStreamLane> = (0..n_lanes)
+        .map(|_| {
+            make_staged_lane(
+                &shared_plan,
+                base_op.n_cells,
+                base_op.n_groups,
+                base_op.total_dof(),
+                base_op.mode,
+                &group_map,
+                cmfd_cfg,
+            )
+        })
+        .collect();
+    let (res, (init_s, coarse_s, fine_s)) = run_staged_streaming_batch_timed(
+        mesh,
+        &group_map,
+        staged,
+        guesses,
+        eigen_cfg,
+        cmfd_cfg,
+        tol,
+        || Ok(backend),
+        rebuild_fallback_op,
+    )?;
+    Ok((
+        res,
+        BatchedStageTimings {
+            tables_s,
+            backend_setup_s,
+            init_s,
+            coarse_s,
+            fine_s,
+        },
+    ))
 }
 
 /// Forward eigenpairs of a batch of replicas streamed one `(MacroXsField, MultiGroupOperator)`

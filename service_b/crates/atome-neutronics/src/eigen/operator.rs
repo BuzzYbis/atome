@@ -268,7 +268,7 @@ pub struct MultiGroupOperator {
 /// State-indexed inter-group off-diagonal (`g' != g`) scattering CSR storing one matrix per
 /// unique XS state (`O(n_states)` memory and transpose cost) plus `cell_to_state`.
 #[derive(Clone, Debug, Default)]
-pub(super) struct StateScatter {
+pub struct StateScatter {
     pub(super) cell_to_state: Vec<u32>,
     pub(super) state_indptr: Vec<u32>,
     pub(super) state_other: Vec<u32>,
@@ -277,7 +277,11 @@ pub(super) struct StateScatter {
 
 impl StateScatter {
     // constructors
-    pub(super) fn build(xs: &MacroXsField) -> Result<Self, NeutronicsError> {
+    /// Builds the state-indexed off-diagonal (`g' != g`) scattering CSR from `xs`.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] if scatter CSR indices overflow `u32`.
+    pub fn build(xs: &MacroXsField) -> Result<Self, NeutronicsError> {
         let n_groups = xs.n_groups;
         let s0_states = xs.state_sig_s0();
         let mut total_nnz = 0_usize;
@@ -322,6 +326,17 @@ impl StateScatter {
     }
 
     // functions
+    /// Returns a borrowed read-only [`StateScatterView`] over this state scatter table.
+    #[must_use]
+    pub fn view(&self) -> StateScatterView<'_> {
+        StateScatterView {
+            cell_to_state: &self.cell_to_state,
+            state_indptr: &self.state_indptr,
+            state_other: &self.state_other,
+            state_values: &self.state_values,
+        }
+    }
+
     /// Returns `true` when there are no off-diagonal inter-group scattering entries.
     #[inline]
     pub(super) fn is_empty(&self) -> bool {

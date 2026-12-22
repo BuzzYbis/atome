@@ -390,6 +390,30 @@ impl MeshSparsityPattern {
         Arc::clone(&self.compact_off_cols)
     }
 
+    /// Compact `C18` row pointers of length `n_cells + 1`.
+    #[must_use]
+    pub fn compact_off_ptr(&self) -> &[u32] {
+        &self.compact_off_ptr
+    }
+
+    /// Compact `C18` strict lower-end indices of length `n_cells`.
+    #[must_use]
+    pub fn compact_lower_end(&self) -> &[u32] {
+        &self.compact_lower_end
+    }
+
+    /// Compact `C18` off-diagonal column indices.
+    #[must_use]
+    pub fn compact_off_cols(&self) -> &[u32] {
+        &self.compact_off_cols
+    }
+
+    /// Returns `true` if this pattern carries a validated `C18` compact `SP3` layout.
+    #[must_use]
+    pub fn has_compact_layout(&self) -> bool {
+        self.compact_valid
+    }
+
     #[must_use]
     pub(crate) fn diag_slot(&self, cell: usize) -> usize {
         self.diag_slot[cell]
@@ -1037,6 +1061,211 @@ pub(crate) fn assemble_compact_sp3_with_pattern_no_rhs(
         Arc::clone(&pattern.compact_off_cols),
         off_vals,
     ))
+}
+
+/// Assembled `CompactSp3` diagonal and off-diagonal values strictly over a perturbed cell subset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactSp3CellSubset {
+    /// `[g][n_pert]` `2x2` diagonal blocks of the perturbed cells.
+    pub diag: Vec<Vec<[f64; 4]>>,
+    /// `[g][total_pert_off]` diagonal off-diagonal couplings of the perturbed cells.
+    pub off_vals: Vec<Vec<[f64; 2]>>,
+}
+
+/// Returns ascending face indices incident on any cell with `pert_slot[cell] >= 0`.
+#[must_use]
+pub fn collect_incident_faces(
+    mesh: &dyn GeometryEngine,
+    pert_slot: &[i32],
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (f_idx, f) in mesh.faces().iter().enumerate() {
+        let hit_owner = pert_slot.get(f.owner).is_some_and(|&s| s >= 0);
+        let hit_nei = matches!(
+            f.kind,
+            FaceKind::Interior { neighbor, .. }
+                if pert_slot.get(neighbor).is_some_and(|&s| s >= 0)
+        );
+        if hit_owner || hit_nei {
+            out.push(f_idx);
+        }
+    }
+    out
+}
+
+/// Per-group `(diag, off_vals)` subset assembly output.
+type CompactSubsetGroup = (Vec<[f64; 4]>, Vec<[f64; 2]>);
+
+/// Assembles symmetric `times-5` scaled `CompactSp3` entries strictly for the cells in
+/// `pert_cells`, reading `d0`/`d2` directly from state tables without `O(n_cells)` scratch.
+///
+/// Entries are bitwise identical to `MultiGroupOperator::assemble_steady_compact_with_pattern`
+/// on every `(g, cell)` in `pert_cells` (ascending `incident_faces` preserves accumulation order).
+///
+/// # Errors
+/// Returns [`NeutronicsError`] if `pattern` lacks a valid `C18` compact layout, dimensions
+/// mismatch, face geometry is invalid, or any assembled value is non-finite.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "incremental subset assembly shares precomputed pattern, slot map, and incident faces"
+)]
+pub fn assemble_compact_sp3_cell_subset(
+    mesh: &dyn GeometryEngine,
+    xs: &MacroXsField,
+    pattern: &MeshSparsityPattern,
+    pert_cells: &[usize],
+    pert_slot: &[i32],
+    pert_off_ptr: &[i32],
+    incident_faces: &[usize],
+) -> Result<CompactSp3CellSubset, NeutronicsError> {
+    if !pattern.compact_valid {
+        return Err(NeutronicsError::InvalidInput(
+            "MeshSparsityPattern does not carry a valid C18 compact SP3 layout"
+                .to_string(),
+        ));
+    }
+    pattern.check_mesh_compat(mesh)?;
+    let n_cells = mesh.num_cells();
+    let ng = xs.n_groups;
+    let n_pert = pert_cells.len();
+    if pert_slot.len() != n_cells || pert_off_ptr.len() != n_pert + 1 {
+        return Err(NeutronicsError::InvalidInput(
+            "compact cell subset map dimensions mismatch".to_string(),
+        ));
+    }
+    let total_pert_off = usize::try_from(pert_off_ptr[n_pert]).map_err(|_| {
+        NeutronicsError::InvalidInput("negative pert_off_ptr total".to_string())
+    })?;
+    let n_states = xs.n_states();
+    let s0_states = xs.state_sig_s0();
+    let mut sig_s0_diag = vec![0.0_f64; n_states * ng];
+    for (s, s0) in s0_states.iter().enumerate().take(n_states) {
+        let base = s * ng;
+        for g in 0..ng {
+            sig_s0_diag[base + g] = s0.diag_entry(g);
+        }
+    }
+    let volumes = mesh.cell_volumes();
+    let bz2 = mesh.axial_buckling_sq().unwrap_or(0.0);
+    let faces = mesh.faces();
+    let st_arr = xs.state_sig_t();
+    let st2_arr = xs.state_sig_t2();
+    let d0_arr = xs.state_d0();
+    let d2_arr = xs.state_d2();
+
+    let assemble_group = |g: usize| -> Result<CompactSubsetGroup, NeutronicsError> {
+        let mut diag = vec![[0.0_f64; 4]; n_pert];
+        let mut off_vals = vec![[0.0_f64; 2]; total_pert_off];
+        for (ps, &c) in pert_cells.iter().enumerate() {
+            let v = volumes[c];
+            let s = xs.state_of_cell(c);
+            let idx = s * ng + g;
+            let sig_t = st_arr[idx];
+            let sig_r = sig_t - sig_s0_diag[idx];
+            let sig_t2 = st2_arr[idx];
+            let d0 = d0_arr[idx];
+            let d2 = d2_arr[idx];
+            let blk = &mut diag[ps];
+            blk[0] += v * (sig_r + d0 * bz2);
+            blk[1] += -2.0 * v * sig_r;
+            blk[2] += -2.0 * v * sig_r;
+            blk[3] += v * (4.0 * sig_r + 5.0 * sig_t2 + 5.0 * d2 * bz2);
+        }
+        for &f_idx in incident_faces {
+            let f = &faces[f_idx];
+            let area = f.area_cm2;
+            if area == 0.0 {
+                continue;
+            }
+            validate_face_geom(f)?;
+            let i = f.owner;
+            let d0_i = d0_arr[xs.state_of_cell(i) * ng + g];
+            let d2_i = d2_arr[xs.state_of_cell(i) * ng + g];
+            match (&f.kind, pattern.compact_face_slots[f_idx]) {
+                (
+                    FaceKind::Interior {
+                        neighbor,
+                        d_neighbor_cm,
+                    },
+                    CompactFaceSlots::Interior { k_off_ij, k_off_ji },
+                ) => {
+                    let j = *neighbor;
+                    let dj = *d_neighbor_cm;
+                    if dj <= 0.0 || !dj.is_finite() {
+                        return Err(NeutronicsError::InvalidInput(
+                            "invalid interior neighbor distance".to_string(),
+                        ));
+                    }
+                    let d0_j = d0_arr[xs.state_of_cell(j) * ng + g];
+                    let d2_j = d2_arr[xs.state_of_cell(j) * ng + g];
+                    let tau0 = area / (f.d_owner_cm / d0_i + dj / d0_j);
+                    let five_tau2 = 5.0 * (area / (f.d_owner_cm / d2_i + dj / d2_j));
+                    if pert_slot[i] >= 0 {
+                        let ps_i = usize::try_from(pert_slot[i]).unwrap_or(0);
+                        diag[ps_i][0] += tau0;
+                        diag[ps_i][3] += five_tau2;
+                        let off_i = usize::try_from(pert_off_ptr[ps_i]).unwrap_or(0)
+                            + (k_off_ij - u32_to_usize(pattern.compact_off_ptr[i]));
+                        off_vals[off_i][0] -= tau0;
+                        off_vals[off_i][1] -= five_tau2;
+                    }
+                    if pert_slot[j] >= 0 {
+                        let ps_j = usize::try_from(pert_slot[j]).unwrap_or(0);
+                        diag[ps_j][0] += tau0;
+                        diag[ps_j][3] += five_tau2;
+                        let off_j = usize::try_from(pert_off_ptr[ps_j]).unwrap_or(0)
+                            + (k_off_ji - u32_to_usize(pattern.compact_off_ptr[j]));
+                        off_vals[off_j][0] -= tau0;
+                        off_vals[off_j][1] -= five_tau2;
+                    }
+                }
+                (FaceKind::Boundary(bc), CompactFaceSlots::Boundary) => {
+                    if pert_slot[i] >= 0 {
+                        let ps_i = usize::try_from(pert_slot[i]).unwrap_or(0);
+                        assemble_sp3_boundary_face(
+                            bc,
+                            (g, ng),
+                            (area, f.d_owner_cm, d0_i, d2_i),
+                            i,
+                            &mut diag[ps_i],
+                            None,
+                        )?;
+                    }
+                }
+                _ => {
+                    return Err(NeutronicsError::InvalidInput(
+                        "MeshSparsityPattern compact face kind mismatch".to_string(),
+                    ));
+                }
+            }
+        }
+        if diag.iter().flatten().any(|v| !v.is_finite())
+            || off_vals.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "within-group compact SP3 subset: non-finite entry".to_string(),
+            ));
+        }
+        Ok((diag, off_vals))
+    };
+
+    let use_par = ng >= 2 && n_pert >= 256 && rayon::current_thread_index().is_none();
+    let per_g: Vec<CompactSubsetGroup> = if use_par {
+        (0..ng)
+            .into_par_iter()
+            .map(assemble_group)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        (0..ng).map(assemble_group).collect::<Result<Vec<_>, _>>()?
+    };
+    let mut diag = Vec::with_capacity(ng);
+    let mut off_vals = Vec::with_capacity(ng);
+    for (gd, go) in per_g {
+        diag.push(gd);
+        off_vals.push(go);
+    }
+    Ok(CompactSp3CellSubset { diag, off_vals })
 }
 
 /// Assembles the symmetric `times-5` scaled within-group 2x2 BSR operator using flat
@@ -2928,6 +3157,164 @@ mod tests {
                     .all(|(x, y)| x.to_bits() == y.to_bits()),
                 "{label} off_vals bits mismatch"
             );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "builds base/perturbed hex meshes and checks every cell entry bit-for-bit"
+    )]
+    fn compact_sp3_cell_subset_matches_full_assembly_bit_exact() {
+        let coords = hex_ring_coords(2);
+        let n_hex = coords.len();
+        let nz = 3_usize;
+        let base_2d = Hex2dMesh::new(
+            &coords,
+            &vec![0_usize; n_hex],
+            17.9,
+            HexSubdivision::Tri(1),
+            None,
+            BoundaryCond::Vacuum,
+        )
+        .unwrap();
+        let mesh = HexZMesh::new(
+            base_2d,
+            vec![0.0, 10.0, 20.0, 30.0],
+            Some(vec![0_usize; n_hex * 6 * nz]),
+            BoundaryCond::Vacuum,
+        )
+        .unwrap();
+        let pat = MeshSparsityPattern::build(&mesh).unwrap();
+        let nc = mesh.num_cells();
+        let ng = 3_usize;
+        let mat_a = CsrMatrixF64 {
+            n_rows: 3,
+            n_cols: 3,
+            indptr: vec![0, 2, 4, 6],
+            indices: vec![0, 1, 0, 1, 1, 2],
+            values: vec![0.10, 0.02, 0.03, 0.12, 0.04, 0.15],
+        };
+        let s0_a = Arc::new(mat_a.clone());
+        let mut s0_b = mat_a;
+        s0_b.values = vec![0.08, 0.01, 0.02, 0.09, 0.03, 0.11];
+        let s0_b = Arc::new(s0_b);
+        let make_xs = |pert: bool| {
+            let mut c2s = vec![0_u32; nc];
+            if pert {
+                for slot in c2s.iter_mut().take(6) {
+                    *slot = 1;
+                }
+            }
+            let mut arr = atome_data::MacroXsArrays::with_capacity(2, ng, 1);
+            arr.sig_t
+                .extend_from_slice(&[0.3, 0.4, 0.5, 0.45, 0.55, 0.65]);
+            arr.sig_tr
+                .extend_from_slice(&[0.3, 0.4, 0.5, 0.45, 0.55, 0.65]);
+            arr.sig_t2
+                .extend_from_slice(&[0.35, 0.45, 0.55, 0.50, 0.60, 0.70]);
+            arr.d0.extend_from_slice(&[1.2, 0.9, 0.7, 0.8, 0.6, 0.5]);
+            arr.d2.extend_from_slice(&[0.4, 0.3, 0.2, 0.3, 0.2, 0.15]);
+            arr.sig_a
+                .extend_from_slice(&[0.05, 0.06, 0.07, 0.10, 0.12, 0.14]);
+            arr.sig_s0.push(Arc::clone(&s0_a));
+            arr.sig_s0.push(Arc::clone(&s0_b));
+            arr.nu_sig_f
+                .extend_from_slice(&[0.05, 0.02, 0.01, 0.0, 0.0, 0.0]);
+            arr.chi.extend_from_slice(&[0.8, 0.2, 0.0, 0.8, 0.2, 0.0]);
+            arr.chi_p.extend_from_slice(&[0.8, 0.2, 0.0, 0.8, 0.2, 0.0]);
+            arr.chi_d.extend_from_slice(&[0.8, 0.2, 0.0, 0.8, 0.2, 0.0]);
+            arr.beta_i.extend_from_slice(&[0.0035, 0.0035]);
+            arr.kappa_prompt_sig_f.extend_from_slice(&[1.0; 6]);
+            arr.kappa_decay_sig_f.extend_from_slice(&[0.0; 6]);
+            arr.inv_vel.extend_from_slice(&[1.0e-8; 6]);
+            MacroXsField::from_state_arrays(c2s, ng, 1, arr).unwrap()
+        };
+        let base_xs = make_xs(false);
+        let pert_xs = make_xs(true);
+        let base_op = crate::MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &mesh,
+            &base_xs,
+            crate::PrecondKind::BlockJacobi,
+            &pat,
+        )
+        .unwrap();
+        let full_op = crate::MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &mesh,
+            &pert_xs,
+            crate::PrecondKind::BlockJacobi,
+            &pat,
+        )
+        .unwrap();
+        // 1-hop expansion of changed cells 0..6.
+        let mut mark = vec![false; nc];
+        for c in 0..6 {
+            mark[c] = true;
+            for &col in &pat.indices()
+                [u32_to_usize(pat.indptr()[c])..u32_to_usize(pat.indptr()[c + 1])]
+            {
+                mark[u32_to_usize(col)] = true;
+            }
+        }
+        let mut pert_slot = vec![-1_i32; nc];
+        let mut pert_cells = Vec::new();
+        let mut pert_off_ptr = vec![0_i32];
+        let mut tot = 0_usize;
+        for (c, &m) in mark.iter().enumerate() {
+            if !m {
+                continue;
+            }
+            pert_slot[c] = i32::try_from(pert_cells.len()).unwrap();
+            pert_cells.push(c);
+            tot += u32_to_usize(pat.compact_off_ptr()[c + 1])
+                - u32_to_usize(pat.compact_off_ptr()[c]);
+            pert_off_ptr.push(i32::try_from(tot).unwrap());
+        }
+        let inc = collect_incident_faces(&mesh, &pert_slot);
+        let sub = assemble_compact_sp3_cell_subset(
+            &mesh,
+            &pert_xs,
+            &pat,
+            &pert_cells,
+            &pert_slot,
+            &pert_off_ptr,
+            &inc,
+        )
+        .unwrap();
+        for g in 0..ng {
+            let bv = base_op.within_group_sp3_compact(g).unwrap();
+            let fv = full_op.within_group_sp3_compact(g).unwrap();
+            for (c, &slot) in pert_slot.iter().enumerate().take(nc) {
+                let s = u32_to_usize(pat.compact_off_ptr()[c]);
+                let e = u32_to_usize(pat.compact_off_ptr()[c + 1]);
+                if slot >= 0 {
+                    let ps = usize::try_from(slot).unwrap();
+                    for m in 0..4 {
+                        assert_eq!(sub.diag[g][ps][m].to_bits(), fv.diag[c][m].to_bits());
+                    }
+                    let po0 = usize::try_from(pert_off_ptr[ps]).unwrap();
+                    for j in 0..(e - s) {
+                        for m in 0..2 {
+                            assert_eq!(
+                                sub.off_vals[g][po0 + j][m].to_bits(),
+                                fv.off_vals[s + j][m].to_bits()
+                            );
+                        }
+                    }
+                } else {
+                    for m in 0..4 {
+                        assert_eq!(bv.diag[c][m].to_bits(), fv.diag[c][m].to_bits());
+                    }
+                    for j in s..e {
+                        for m in 0..2 {
+                            assert_eq!(
+                                bv.off_vals[j][m].to_bits(),
+                                fv.off_vals[j][m].to_bits()
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

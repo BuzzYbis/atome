@@ -58,8 +58,10 @@ use crate::sp3::TransportMode;
 
 mod batched;
 pub use batched::{
-    BatchMember, BatchedResidentBackend, HostBatchedBackend, HostStreamingBackend,
-    InnerCfg, StreamingBatchedBackend, solve_eigenvalue_cmfd_resident_batched,
+    BatchMember, BatchedResidentBackend, BatchedStageTimings, HostBatchedBackend,
+    HostStreamingBackend, InnerCfg, StreamingBatchedBackend,
+    solve_eigenvalue_cmfd_resident_batched,
+    solve_eigenvalue_cmfd_resident_batched_shared_base,
     solve_eigenvalue_cmfd_resident_batched_streaming,
     solve_eigenvalue_cmfd_resident_batched_streaming_pipelined,
 };

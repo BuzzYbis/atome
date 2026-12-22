@@ -57,7 +57,8 @@ pub use scatter::{
 };
 pub use shared_base::{
     SharedBaseOverlay, SharedBasePertMap, build_shared_base_pert_map,
-    extract_shared_base_overlay,
+    build_shared_base_pert_map_from_xs, extract_shared_base_overlay,
+    extract_shared_base_overlay_from_xs,
 };
 #[cfg(feature = "cuda")]
 pub use spacetime::GpuSpaceTimeLinear;

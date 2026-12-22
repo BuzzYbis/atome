@@ -41,12 +41,13 @@ pub use cmfd::coarse_iter::{
     validate_coarse_system,
 };
 pub use cmfd::resident::{
-    BatchMember, BatchedResidentBackend, CoarseRestriction, HostBatchedBackend,
-    HostResidentBackend, HostRestrict, HostRestrictScratch, HostStreamingBackend,
-    InnerCfg, ResidentCmfdBackend, ResidentTables, StreamingBatchedBackend,
-    resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
+    BatchMember, BatchedResidentBackend, BatchedStageTimings, CoarseRestriction,
+    HostBatchedBackend, HostResidentBackend, HostRestrict, HostRestrictScratch,
+    HostStreamingBackend, InnerCfg, ResidentCmfdBackend, ResidentTables,
+    StreamingBatchedBackend, resident_cmfd_unsupported, solve_adjoint_cmfd_resident,
     solve_adjoint_cmfd_resident_partitioned, solve_eigenvalue_cmfd_resident,
     solve_eigenvalue_cmfd_resident_batched,
+    solve_eigenvalue_cmfd_resident_batched_shared_base,
     solve_eigenvalue_cmfd_resident_batched_streaming,
     solve_eigenvalue_cmfd_resident_batched_streaming_pipelined,
     solve_eigenvalue_cmfd_resident_partitioned,
@@ -63,9 +64,9 @@ pub use cmfd::{
 pub use eigen::{
     AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind,
     FlatScatterView, FvmNeutronicsSolver, KineticsParams, MultiGroupOperator,
-    NeutronicsOperator, SpaceTimeCmfd, SpaceTimeLinearCache, StateScatterView,
-    TimeShiftedMPrecond, compute_kinetics_params, exact_perturbation_rho,
-    normalize_power,
+    NeutronicsOperator, SpaceTimeCmfd, SpaceTimeLinearCache, StateScatter,
+    StateScatterView, TimeShiftedMPrecond, compute_kinetics_params,
+    exact_perturbation_rho, normalize_power,
 };
 pub use envelope::BlockEnvelopeCholesky;
 pub use krylov::{
@@ -87,11 +88,12 @@ pub use sn::{
     SnQuadrature, SnScatterOrder, build_quadrature, eval_real_sh,
 };
 pub use sp3::{
-    MeshSparsityPattern, TransportMode, WithinGroupOperator, assemble_within_group,
-    assemble_within_group_p1, assemble_within_group_p1_with_pattern,
-    assemble_within_group_sp3, assemble_within_group_sp3_with_pattern,
-    assemble_within_group_with_pattern, build_mesh_bsr_pattern, solve_p1_pcg,
-    solve_sp3_pcg, solve_within_group_pcg,
+    CompactSp3CellSubset, MeshSparsityPattern, TransportMode, WithinGroupOperator,
+    assemble_compact_sp3_cell_subset, assemble_within_group, assemble_within_group_p1,
+    assemble_within_group_p1_with_pattern, assemble_within_group_sp3,
+    assemble_within_group_sp3_with_pattern, assemble_within_group_with_pattern,
+    build_mesh_bsr_pattern, collect_incident_faces, solve_p1_pcg, solve_sp3_pcg,
+    solve_within_group_pcg,
 };
 pub use sph::{
     MeshSphConfig, MeshSphResult, apply_region_sph_to_macro_xs, calibrate_tri1_mesh_sph,

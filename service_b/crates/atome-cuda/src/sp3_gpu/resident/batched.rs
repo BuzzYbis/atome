@@ -29,12 +29,15 @@ use atome_neutronics::{
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
 
 use super::{
-    GpuResidentCmfd, Kern, ResidentGpuStats, SharedResidentGeom, dev_err, elapsed_ns,
+    GpuResidentCmfd, Kern, ResidentGpuStats, SharedConstantXs, SharedResidentGeom,
+    dev_err, elapsed_ns,
 };
 use crate::kernels::GpuKernelLibrary;
 use crate::sp3_gpu::{
-    GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS, WARM_PCG_BATCH_CAP,
-    build_shared_base_pert_map, extract_shared_base_overlay, gpu_shared_base_enabled,
+    GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS, SharedBaseOverlay, SharedBasePertMap,
+    WARM_PCG_BATCH_CAP, build_shared_base_pert_map, build_shared_base_pert_map_from_xs,
+    extract_shared_base_overlay, extract_shared_base_overlay_from_xs,
+    gpu_shared_base_enabled,
 };
 
 // - constants section                                                                - //
@@ -101,6 +104,93 @@ struct SharedBaseDevice {
     _d_pert_inv: Vec<Vec<CudaSlice<f32>>>,
     /// `[ng][3][n_lanes]` raw device pointers `(diag, off, inv_f32)`.
     all_pert_tables: CudaSlice<u64>,
+}
+
+impl SharedBaseDevice {
+    // constructors
+    /// Uploads host overlay buffers `(pert_diag, pert_off, pert_inv_f32)` and builds the
+    /// `[ng][3][n_lanes]` raw device pointer table.
+    fn upload(
+        stream: &Arc<CudaStream>,
+        ng: usize,
+        n_lanes: usize,
+        map: &SharedBasePertMap,
+        ov: &SharedBaseOverlay,
+    ) -> Result<(Self, usize), CudaError> {
+        let n_pert = map.n_pert();
+        let d_pert_slot = stream
+            .clone_htod(&map.pert_slot)
+            .map_err(|e| dev_err("shared-base pert_slot", e))?;
+        let d_pert_off_ptr = stream
+            .clone_htod(&map.pert_off_ptr)
+            .map_err(|e| dev_err("shared-base pert_off_ptr", e))?;
+        let mut d_pert_diag = Vec::with_capacity(ng);
+        let mut d_pert_off = Vec::with_capacity(ng);
+        let mut d_pert_inv = Vec::with_capacity(ng);
+        let mut ptrs = vec![0_u64; ng * 3 * n_lanes];
+        let zf64 = [0.0_f64];
+        let zf32 = [0.0_f32];
+        let mut ov_bytes = (map.pert_slot.len() + map.pert_off_ptr.len()) * 4;
+        for g in 0..ng {
+            let mut gd = Vec::with_capacity(n_lanes);
+            let mut go = Vec::with_capacity(n_lanes);
+            let mut gi = Vec::with_capacity(n_lanes);
+            for l in 0..n_lanes {
+                let ds = if ov.pert_diag[g][l].is_empty() {
+                    &zf64[..]
+                } else {
+                    &ov.pert_diag[g][l]
+                };
+                let os = if ov.pert_off[g][l].is_empty() {
+                    &zf64[..]
+                } else {
+                    &ov.pert_off[g][l]
+                };
+                let is = if ov.pert_inv_f32[g][l].is_empty() {
+                    &zf32[..]
+                } else {
+                    &ov.pert_inv_f32[g][l]
+                };
+                let dd = stream
+                    .clone_htod(ds)
+                    .map_err(|e| dev_err("shared-base pert_diag", e))?;
+                let do_ = stream
+                    .clone_htod(os)
+                    .map_err(|e| dev_err("shared-base pert_off", e))?;
+                let di = stream
+                    .clone_htod(is)
+                    .map_err(|e| dev_err("shared-base pert_inv", e))?;
+                ov_bytes =
+                    ov_bytes.saturating_add(ds.len() * 8 + os.len() * 8 + is.len() * 4);
+                let base = g * 3 * n_lanes;
+                ptrs[base + l] = dptr(&dd, stream);
+                ptrs[base + n_lanes + l] = dptr(&do_, stream);
+                ptrs[base + 2 * n_lanes + l] = dptr(&di, stream);
+                gd.push(dd);
+                go.push(do_);
+                gi.push(di);
+            }
+            d_pert_diag.push(gd);
+            d_pert_off.push(go);
+            d_pert_inv.push(gi);
+        }
+        let all_pert_tables = stream
+            .clone_htod(&ptrs)
+            .map_err(|e| dev_err("shared-base pert ptr table", e))?;
+        Ok((
+            Self {
+                n_pert,
+                total_pert_off: map.total_pert_off,
+                d_pert_slot,
+                d_pert_off_ptr,
+                _d_pert_diag: d_pert_diag,
+                _d_pert_off: d_pert_off,
+                _d_pert_inv: d_pert_inv,
+                all_pert_tables,
+            },
+            ov_bytes,
+        ))
+    }
 }
 
 /// Lane-batched device resident CMFD backend (see the module docs).
@@ -245,84 +335,132 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         let shared_base =
             if use_overlay && let (Some(map), Some(ov)) = (pert_map, overlay) {
                 let stream = rt.context().default_stream();
-                let ng = ops[0].n_groups;
-                let n_pert = map.n_pert();
-                let d_pert_slot = stream
-                    .clone_htod(&map.pert_slot)
-                    .map_err(|e| dev_err("shared-base pert_slot", e))?;
-                let d_pert_off_ptr = stream
-                    .clone_htod(&map.pert_off_ptr)
-                    .map_err(|e| dev_err("shared-base pert_off_ptr", e))?;
-                let mut d_pert_diag = Vec::with_capacity(ng);
-                let mut d_pert_off = Vec::with_capacity(ng);
-                let mut d_pert_inv = Vec::with_capacity(ng);
-                let mut ptrs = vec![0_u64; ng * 3 * n];
-                let zf64 = [0.0_f64];
-                let zf32 = [0.0_f32];
-                let mut ov_bytes = (map.pert_slot.len() + map.pert_off_ptr.len()) * 4;
-                for g in 0..ng {
-                    let mut gd = Vec::with_capacity(n);
-                    let mut go = Vec::with_capacity(n);
-                    let mut gi = Vec::with_capacity(n);
-                    for l in 0..n {
-                        let ds = if ov.pert_diag[g][l].is_empty() {
-                            &zf64[..]
-                        } else {
-                            &ov.pert_diag[g][l]
-                        };
-                        let os = if ov.pert_off[g][l].is_empty() {
-                            &zf64[..]
-                        } else {
-                            &ov.pert_off[g][l]
-                        };
-                        let is = if ov.pert_inv_f32[g][l].is_empty() {
-                            &zf32[..]
-                        } else {
-                            &ov.pert_inv_f32[g][l]
-                        };
-                        let dd = stream
-                            .clone_htod(ds)
-                            .map_err(|e| dev_err("shared-base pert_diag", e))?;
-                        let do_ = stream
-                            .clone_htod(os)
-                            .map_err(|e| dev_err("shared-base pert_off", e))?;
-                        let di = stream
-                            .clone_htod(is)
-                            .map_err(|e| dev_err("shared-base pert_inv", e))?;
-                        ov_bytes = ov_bytes
-                            .saturating_add(ds.len() * 8 + os.len() * 8 + is.len() * 4);
-                        let base = g * 3 * n;
-                        ptrs[base + l] = dptr(&dd, &stream);
-                        ptrs[base + n + l] = dptr(&do_, &stream);
-                        ptrs[base + 2 * n + l] = dptr(&di, &stream);
-                        gd.push(dd);
-                        go.push(do_);
-                        gi.push(di);
-                    }
-                    d_pert_diag.push(gd);
-                    d_pert_off.push(go);
-                    d_pert_inv.push(gi);
-                }
-                let all_pert_tables = stream
-                    .clone_htod(&ptrs)
-                    .map_err(|e| dev_err("shared-base pert ptr table", e))?;
+                let (sb, ov_bytes) =
+                    SharedBaseDevice::upload(&stream, ops[0].n_groups, n, &map, &ov)?;
                 lanes[0].stats.bytes_moved =
                     lanes[0].stats.bytes_moved.saturating_add(ov_bytes);
-                Some(SharedBaseDevice {
-                    n_pert,
-                    total_pert_off: map.total_pert_off,
-                    d_pert_slot,
-                    d_pert_off_ptr,
-                    _d_pert_diag: d_pert_diag,
-                    _d_pert_off: d_pert_off,
-                    _d_pert_inv: d_pert_inv,
-                    all_pert_tables,
-                })
+                Some(sb)
             } else {
                 None
             };
         let mut batched = Self::from_prepared_lanes(rt, lib, lanes)?;
         batched.shared_base = shared_base;
+        Ok(batched)
+    }
+
+    /// Assembles a shared-base `CompactSp3` batched backend directly from one base
+    /// `(base_xs, base_op)` plus per-lane `xs_lanes` (skipping redundant full operator assemblies
+    /// and sharing constant geometry/fission buffers across lanes).
+    ///
+    /// When `reuse_base_cache` is `true` and `caches[0]` already holds `base_op` resident with
+    /// `CompactSp3` + `f32` diagonal inverse, lane 0 skips re-uploading `d_vals`/`d_inv`.
+    ///
+    /// # Errors
+    /// Returns [`CudaError::InvalidInput`] on length mismatches, non-compact base operators,
+    /// excessive perturbed cells, or CUDA upload failures.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared-base XS constructor threading base op/XS, pattern, reuse flag, and lane tables"
+    )]
+    pub fn new_from_shared_base_xs(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        caches: &'a mut [GpuSp3SessionCache],
+        stats: &'a mut [ResidentGpuStats],
+        mesh: &dyn atome_mesh::GeometryEngine,
+        base_xs: &atome_data::MacroXsField,
+        base_op: &MultiGroupOperator,
+        pattern: &atome_neutronics::MeshSparsityPattern,
+        xs_lanes: &[&atome_data::MacroXsField],
+        tables: &[ResidentTables<'_>],
+        reuse_base_cache: bool,
+    ) -> Result<Self, CudaError> {
+        let n = xs_lanes.len();
+        if n == 0
+            || n > MAX_BATCH
+            || caches.len() != n
+            || stats.len() != n
+            || tables.len() != n
+        {
+            return Err(CudaError::InvalidInput(format!(
+                "shared-base XS batched CMFD: {n} lanes with {} caches, {} stats, {} tables",
+                caches.len(),
+                stats.len(),
+                tables.len()
+            )));
+        }
+        if tables.iter().any(|t| t.adjoint) || base_op.has_upscatter {
+            return Err(CudaError::InvalidInput(
+                "shared-base XS batched CMFD requires forward no-upscatter SP3"
+                    .to_owned(),
+            ));
+        }
+        let map = build_shared_base_pert_map_from_xs(base_xs, base_op, xs_lanes, pattern)
+            .ok_or_else(|| {
+                CudaError::InvalidInput(
+                    "shared-base XS overlay declined (pattern or >25% perturbed)"
+                        .to_owned(),
+                )
+            })?;
+        let ov = extract_shared_base_overlay_from_xs(
+            mesh, base_xs, base_op, xs_lanes, pattern, &map,
+        )?;
+        let mut shared_geom: Option<Arc<SharedResidentGeom>> = None;
+        let mut shared_xs: Option<SharedConstantXs> = None;
+        let mut caches_it = caches.iter_mut();
+        let mut stats_it = stats.iter_mut();
+        let mut lanes = Vec::with_capacity(n);
+        let lane0 = GpuResidentCmfd::new_shared_base_leader_from_xs(
+            rt,
+            lib,
+            caches_it.next().ok_or_else(|| {
+                CudaError::InvalidInput("missing lane 0 cache".to_owned())
+            })?,
+            base_op,
+            xs_lanes[0],
+            &tables[0],
+            &mut shared_geom,
+            &mut shared_xs,
+            reuse_base_cache,
+            stats_it.next().ok_or_else(|| {
+                CudaError::InvalidInput("missing lane 0 stats".to_owned())
+            })?,
+        )?
+        .with_device_coarse(false);
+        lanes.push(lane0);
+        // Copy metadata from lane 0's cached operator without holding a borrow on `lanes[0]`.
+        let stream = rt.context().default_stream();
+        let base_cached_clone_meta = {
+            let c0 = lanes[0].cache.cached.as_ref().ok_or_else(|| {
+                CudaError::InvalidInput("shared-base lane 0 cached BSR".to_owned())
+            })?;
+            super::super::cache::CachedBsrOperator::from_base_follower(&stream, c0)?
+        };
+        let cell_vols = base_op.cell_volumes();
+        for ((cache, st), (lx, t)) in caches_it
+            .zip(stats_it)
+            .zip(xs_lanes[1..].iter().zip(&tables[1..]))
+        {
+            let lane = GpuResidentCmfd::new_shared_base_follower_from_xs(
+                rt,
+                lib,
+                cache,
+                &base_cached_clone_meta,
+                cell_vols,
+                lx,
+                t,
+                &mut shared_geom,
+                &mut shared_xs,
+                st,
+            )?
+            .with_device_coarse(false);
+            lanes.push(lane);
+        }
+        let (sb, ov_bytes) =
+            SharedBaseDevice::upload(&stream, base_op.n_groups, n, &map, &ov)?;
+        lanes[0].stats.bytes_moved = lanes[0].stats.bytes_moved.saturating_add(ov_bytes);
+        let mut batched = Self::from_prepared_lanes(rt, lib, lanes)?;
+        batched.shared_base = Some(sb);
         Ok(batched)
     }
 
@@ -987,7 +1125,9 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             CudaError::InvalidInput("resident CMFD cached BSR".to_owned())
         })?;
         let cp = cached0.compact.as_ref().ok_or_else(|| {
-            CudaError::InvalidInput("shared-base lane 0 missing compact pattern".to_owned())
+            CudaError::InvalidInput(
+                "shared-base lane 0 missing compact pattern".to_owned(),
+            )
         })?;
         let sb = self.shared_base.as_ref().ok_or_else(|| {
             CudaError::InvalidInput("shared-base overlay missing".to_owned())

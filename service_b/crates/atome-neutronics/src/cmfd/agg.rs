@@ -777,7 +777,8 @@ fn aggregate_currents(
 ) {
     let nf = plan.coarse.n_faces;
     let n_cif = plan.coarse.interior_faces.len();
-    let parallel = plan.cif_fine.len() >= PAR_FACES;
+    let parallel =
+        plan.cif_fine.len() >= PAR_FACES && rayon::current_thread_index().is_none();
     for (c, &(gs, ge)) in group_map.coarse_bounds.iter().enumerate() {
         let (j_int, j_bnd) = j0[c * nf..(c + 1) * nf].split_at_mut(n_cif);
         let interior = |(cf, out): (usize, &mut f64)| {

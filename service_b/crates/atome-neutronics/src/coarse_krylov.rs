@@ -36,6 +36,12 @@ const FIXED_SLABS: usize = 4;
 
 // - functions section                                                                - //
 
+/// Returns `true` when already running on a rayon worker thread (avoids nested-pool thrashing).
+#[inline]
+fn in_rayon_worker() -> bool {
+    rayon::current_thread_index().is_some()
+}
+
 /// Number of parallel slabs used for an `n`-row coarse operator (`1` below [`PAR_ROWS`],
 /// otherwise [`FIXED_SLABS`], independent of `rayon::current_num_threads()`).
 fn host_slab_count(n: usize) -> usize {
@@ -270,7 +276,7 @@ pub(crate) fn factor_ilu0_slabs(
             inv: inv_s,
         });
     }
-    if jobs.len() == 1 {
+    if jobs.len() == 1 || in_rayon_worker() {
         return jobs
             .into_iter()
             .all(|job| factor_slab(job, pat, plan, values, shift, rule));
@@ -330,7 +336,7 @@ pub(crate) fn apply_ilu0_slabs(
     let n = plan.n;
     let (r, z) = (&r[..n], &mut z[..n]);
     if !is_ilu {
-        if n >= PAR_ROWS {
+        if n >= PAR_ROWS && !in_rayon_worker() {
             z.par_chunks_mut(plan.chunk)
                 .zip(r.par_chunks(plan.chunk))
                 .zip(inv_diag[..n].par_chunks(plan.chunk))
@@ -346,8 +352,14 @@ pub(crate) fn apply_ilu0_slabs(
         }
         return;
     }
-    if plan.n_slabs == 1 {
-        sweep_slab(0, pat, plan, lu, inv_diag, r, z);
+    if plan.n_slabs == 1 || in_rayon_worker() {
+        for (s, (zc, rc)) in z
+            .chunks_mut(plan.chunk)
+            .zip(r.chunks(plan.chunk))
+            .enumerate()
+        {
+            sweep_slab(s * plan.chunk, pat, plan, lu, inv_diag, rc, zc);
+        }
         return;
     }
     z.par_chunks_mut(plan.chunk)
@@ -377,6 +389,14 @@ where
     let n_chunks = n.div_ceil(chunk);
     if n_chunks <= 1 {
         return f(0, n);
+    }
+    if in_rayon_worker() {
+        let mut acc = 0.0_f64;
+        for c in 0..n_chunks {
+            let s = c * chunk;
+            acc += f(s, chunk.min(n - s));
+        }
+        return acc;
     }
     if n_chunks <= MAX_CHUNKS {
         let mut partial = [0.0_f64; MAX_CHUNKS];
@@ -416,6 +436,12 @@ pub(crate) fn update_s(n: usize, s: &mut [f64], r: &[f64], v: &[f64], alpha: f64
         return dot(&s[..n], &s[..n]);
     }
     let chunk = vec_chunk(n);
+    if in_rayon_worker() {
+        for k in 0..n {
+            s[k] = r[k] - alpha * v[k];
+        }
+        return chunked_sum(n, |st, len| dot(&s[st..st + len], &s[st..st + len]));
+    }
     s[..n]
         .par_chunks_mut(chunk)
         .zip(r[..n].par_chunks(chunk))
@@ -469,6 +495,14 @@ pub(crate) fn update_x_r(n: usize, u: XrUpdate<'_>, alpha: f64, omega: f64) -> f
         return dot(&r[..n], &r[..n]);
     }
     let chunk = vec_chunk(n);
+    if in_rayon_worker() {
+        for k in 0..n {
+            x[k] += alpha * y[k] + omega * z[k];
+            r[k] = s[k] - omega * t[k];
+        }
+        let r_ro: &[f64] = r;
+        return chunked_sum(n, |st, len| dot(&r_ro[st..st + len], &r_ro[st..st + len]));
+    }
     x[..n]
         .par_chunks_mut(chunk)
         .zip(r[..n].par_chunks_mut(chunk))
@@ -494,7 +528,7 @@ pub(crate) fn update_p(
     beta: f64,
     omega: f64,
 ) {
-    if n < PAR_VEC {
+    if n < PAR_VEC || in_rayon_worker() {
         for k in 0..n {
             p[k] = r[k] + beta * (p[k] - omega * v[k]);
         }
@@ -514,7 +548,7 @@ pub(crate) fn update_p(
 
 /// `x += alpha y` over the first `n` entries.
 pub(crate) fn axpy(n: usize, x: &mut [f64], y: &[f64], alpha: f64) {
-    if n < PAR_VEC {
+    if n < PAR_VEC || in_rayon_worker() {
         for k in 0..n {
             x[k] += alpha * y[k];
         }
@@ -533,7 +567,7 @@ pub(crate) fn axpy(n: usize, x: &mut [f64], y: &[f64], alpha: f64) {
 
 /// `r = b - v` over the first `n` entries.
 pub(crate) fn residual_into(n: usize, r: &mut [f64], b: &[f64], v: &[f64]) {
-    if n < PAR_VEC {
+    if n < PAR_VEC || in_rayon_worker() {
         for ((rk, &bk), &vk) in r[..n].iter_mut().zip(&b[..n]).zip(&v[..n]) {
             *rk = bk - vk;
         }
@@ -1003,5 +1037,116 @@ mod tests {
             }
             assert!((acc - r[i]).abs() < 1.0e-12 * r[i].abs().max(1.0));
         }
+    }
+
+    #[test]
+    fn nested_rayon_worker_matches_parallel_kernels_bit_exact() {
+        let (nx, ny) = (180, 100);
+        let n = nx * ny;
+        let (indptr, indices, diag, vals) = grid_matrix(nx, ny);
+        let pat = CsrPattern {
+            indptr: &indptr,
+            indices: &indices,
+            diag_slots: &diag,
+        };
+        let plan = SlabIluPlan::build_with_slabs(n, pat, 4).unwrap();
+        let shift = DiagShift {
+            fission: None,
+            constant: 0.0,
+        };
+        let rule = PivotRule::Strict { floor: 1.0e-12 };
+        let r: Vec<f64> = (0..n).map(|i| 0.5 + usize_to_f64_t(i % 13) * 0.1).collect();
+        let v: Vec<f64> = (0..n)
+            .map(|i| 0.25 + usize_to_f64_t(i % 7) * 0.05)
+            .collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| -0.3 + usize_to_f64_t(i % 11) * 0.04)
+            .collect();
+        let (mut lu_p, mut inv_p) = (vec![0.0; vals.len()], vec![0.0; n]);
+        assert!(factor_ilu0_slabs(
+            &plan, pat, &vals, shift, rule, &mut lu_p, &mut inv_p
+        ));
+        let mut z_p = vec![0.0; n];
+        apply_ilu0_slabs(&plan, pat, &lu_p, &inv_p, true, &r, &mut z_p);
+        let dp = pdot(n, &r, &v);
+        let mut s_p = vec![0.0; n];
+        let s2_p = update_s(n, &mut s_p, &r, &v, 0.37);
+        let (mut x_p, mut rx_p) = (vec![1.0; n], vec![0.0; n]);
+        let r2_p = update_x_r(
+            n,
+            XrUpdate {
+                x: &mut x_p,
+                r: &mut rx_p,
+                s: &s_p,
+                y: &y,
+                z: &z_p,
+                t: &v,
+            },
+            0.29,
+            0.41,
+        );
+
+        let (mut lu_s, mut inv_s) = (vec![0.0; vals.len()], vec![0.0; n]);
+        let mut z_s = vec![0.0; n];
+        let mut s_s = vec![0.0; n];
+        let (mut x_s, mut rx_s) = (vec![1.0; n], vec![0.0; n]);
+        let (mut ds, mut s2_s, mut r2_s) = (0.0, 0.0, 0.0);
+        rayon::scope(|scope| {
+            scope.spawn(|_| {
+                assert!(factor_ilu0_slabs(
+                    &plan, pat, &vals, shift, rule, &mut lu_s, &mut inv_s
+                ));
+                apply_ilu0_slabs(&plan, pat, &lu_s, &inv_s, true, &r, &mut z_s);
+                ds = pdot(n, &r, &v);
+                s2_s = update_s(n, &mut s_s, &r, &v, 0.37);
+                r2_s = update_x_r(
+                    n,
+                    XrUpdate {
+                        x: &mut x_s,
+                        r: &mut rx_s,
+                        s: &s_s,
+                        y: &y,
+                        z: &z_s,
+                        t: &v,
+                    },
+                    0.29,
+                    0.41,
+                );
+            });
+        });
+        assert!(
+            lu_p.iter()
+                .zip(&lu_s)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            inv_p
+                .iter()
+                .zip(&inv_s)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            z_p.iter()
+                .zip(&z_s)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(dp.to_bits(), ds.to_bits());
+        assert_eq!(s2_p.to_bits(), s2_s.to_bits());
+        assert!(
+            s_p.iter()
+                .zip(&s_s)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(r2_p.to_bits(), r2_s.to_bits());
+        assert!(
+            x_p.iter()
+                .zip(&x_s)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            rx_p.iter()
+                .zip(&rx_s)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 }

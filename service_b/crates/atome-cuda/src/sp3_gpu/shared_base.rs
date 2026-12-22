@@ -8,7 +8,12 @@
 //! any group, enabling the `K=4` register-tiled shared-base CUDA kernels to load unperturbed
 //! matrices once per tile while preserving bit-exact results with independent lanes.
 
-use atome_neutronics::MultiGroupOperator;
+use atome_data::MacroXsField;
+use atome_mesh::GeometryEngine;
+use atome_neutronics::{
+    MeshSparsityPattern, MultiGroupOperator, assemble_compact_sp3_cell_subset,
+    collect_incident_faces,
+};
 
 use crate::CudaError;
 
@@ -299,6 +304,284 @@ pub fn extract_shared_base_overlay(
     })
 }
 
+/// Checks whether a cell's within-group `SP3` state entry differs from `base_xs`.
+fn state_within_group_matches(
+    base_xs: &MacroXsField,
+    lane_xs: &MacroXsField,
+    ng: usize,
+    (sb, sl): (usize, usize),
+) -> bool {
+    let (ob, ol) = (sb * ng, sl * ng);
+    let (bs0, ls0) = (&base_xs.state_sig_s0()[sb], &lane_xs.state_sig_s0()[sl]);
+    (0..ng).all(|g| {
+        base_xs.state_sig_t()[ob + g].to_bits() == lane_xs.state_sig_t()[ol + g].to_bits()
+            && base_xs.state_sig_t2()[ob + g].to_bits()
+                == lane_xs.state_sig_t2()[ol + g].to_bits()
+            && base_xs.state_d0()[ob + g].to_bits()
+                == lane_xs.state_d0()[ol + g].to_bits()
+            && base_xs.state_d2()[ob + g].to_bits()
+                == lane_xs.state_d2()[ol + g].to_bits()
+            && bs0.diag_entry(g).to_bits() == ls0.diag_entry(g).to_bits()
+    })
+}
+
+/// Per-lane extracted `(diag, off, inv_f32)` overlay vectors grouped by energy group.
+type LaneOverlayVecs = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f32>>);
+
+/// Marks every cell whose within-group `SP3` state differs from `base_xs` in any lane.
+fn mark_changed_cells(
+    base_xs: &MacroXsField,
+    xs_lanes: &[&MacroXsField],
+    nc: usize,
+    ng: usize,
+) -> Option<Vec<bool>> {
+    let mut changed = vec![false; nc];
+    let n_b = base_xs.n_states();
+    for &lx in xs_lanes {
+        if lx.n_cells != nc || lx.n_groups != ng {
+            return None;
+        }
+        let n_l = lx.n_states();
+        let pair_eq = (n_b.saturating_mul(n_l) <= 65_536).then(|| {
+            let mut tbl = vec![false; n_b * n_l];
+            for sb in 0..n_b {
+                for sl in 0..n_l {
+                    tbl[sb * n_l + sl] =
+                        state_within_group_matches(base_xs, lx, ng, (sb, sl));
+                }
+            }
+            tbl
+        });
+        for (c, flag) in changed.iter_mut().enumerate() {
+            if *flag {
+                continue;
+            }
+            let (sb, sl) = (base_xs.state_of_cell(c), lx.state_of_cell(c));
+            let same = match pair_eq.as_ref() {
+                Some(tbl) => tbl[sb * n_l + sl],
+                None => state_within_group_matches(base_xs, lx, ng, (sb, sl)),
+            };
+            if !same {
+                *flag = true;
+            }
+        }
+    }
+    Some(changed)
+}
+
+/// Builds a [`SharedBasePertMap`] directly from `(base_xs, base_op)` and per-lane `xs_lanes`
+/// in `O(n_lanes * n_cells)` work, expanding changed cells by one pattern hop and checking `C47`.
+///
+/// Compares every lane in `xs_lanes` (including lane `0`, which may differ from `base_xs` in
+/// multi-batch S-curve sweeps) against `base_xs`.
+#[must_use]
+pub fn build_shared_base_pert_map_from_xs(
+    base_xs: &MacroXsField,
+    base_op: &MultiGroupOperator,
+    xs_lanes: &[&MacroXsField],
+    pattern: &MeshSparsityPattern,
+) -> Option<SharedBasePertMap> {
+    let (nc, ng) = (base_op.n_cells, base_op.n_groups);
+    if nc == 0
+        || ng == 0
+        || xs_lanes.is_empty()
+        || base_xs.n_cells != nc
+        || base_xs.n_groups != ng
+        || !pattern.has_compact_layout()
+        || pattern.n_cells() != nc
+        || base_op.within_group_sp3_compact(0).is_none()
+    {
+        return None;
+    }
+    let off_ptr = pattern.compact_off_ptr();
+    let indptr = pattern.indptr();
+    let indices = pattern.indices();
+    let changed = mark_changed_cells(base_xs, xs_lanes, nc, ng)?;
+    // Expand by one pattern hop because interior face conductances depend on both adjacent cells.
+    let mut mark = changed.clone();
+    for (c, &is_chg) in changed.iter().enumerate() {
+        if !is_chg {
+            continue;
+        }
+        let s = usize::try_from(indptr[c]).ok()?;
+        let e = usize::try_from(indptr[c + 1]).ok()?;
+        for &nb in &indices[s..e] {
+            let nb_u = usize::try_from(nb).ok()?;
+            mark[nb_u] = true;
+        }
+    }
+    let mut pert_slot = vec![-1_i32; nc];
+    let mut pert_cells = Vec::new();
+    let mut pert_off_ptr = vec![0_i32];
+    let mut total_pert_off = 0_usize;
+    for (c, &m) in mark.iter().enumerate() {
+        if !m {
+            continue;
+        }
+        let slot_i32 = i32::try_from(pert_cells.len()).ok()?;
+        pert_slot[c] = slot_i32;
+        pert_cells.push(c);
+        let s = usize::try_from(off_ptr[c]).ok()?;
+        let e = usize::try_from(off_ptr[c + 1]).ok()?;
+        total_pert_off = total_pert_off.checked_add(e.checked_sub(s)?)?;
+        pert_off_ptr.push(i32::try_from(total_pert_off).ok()?);
+    }
+    let off_ptr_i32: Vec<i32> = off_ptr
+        .iter()
+        .map(|&v| i32::try_from(v).ok())
+        .collect::<Option<Vec<i32>>>()?;
+    if !atome_kernel::batch_layout::validate_shared_base_pert_map(
+        nc,
+        &off_ptr_i32,
+        &pert_slot,
+        &pert_off_ptr,
+        pert_cells.len(),
+    ) {
+        return None;
+    }
+    Some(SharedBasePertMap {
+        pert_slot,
+        pert_cells,
+        pert_off_ptr,
+        total_pert_off,
+    })
+}
+
+/// Extracts per-(group, lane) compact overlay buffers strictly over `map.pert_cells` using
+/// bit-exact incremental subset assembly (no full `n_cells * n_groups` host operator assemblies).
+///
+/// # Errors
+/// Returns [`CudaError::InvalidInput`] if subset assembly fails or any diagonal block is singular.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "incremental overlay builder threads mesh, base XS/op, lane XS slice, pattern, and pert map"
+)]
+pub fn extract_shared_base_overlay_from_xs(
+    mesh: &dyn GeometryEngine,
+    base_xs: &MacroXsField,
+    base_op: &MultiGroupOperator,
+    xs_lanes: &[&MacroXsField],
+    pattern: &MeshSparsityPattern,
+    map: &SharedBasePertMap,
+) -> Result<SharedBaseOverlay, CudaError> {
+    let ng = base_op.n_groups;
+    let n_lanes = xs_lanes.len();
+    let n_pert = map.n_pert();
+    let tot_off = map.total_pert_off;
+    let incident = collect_incident_faces(mesh, &map.pert_slot);
+    let off_ptr = pattern.compact_off_ptr();
+
+    let extract_lane = |lx: &MacroXsField| -> Result<LaneOverlayVecs, CudaError> {
+        let mut ld = Vec::with_capacity(ng);
+        let mut lo = Vec::with_capacity(ng);
+        let mut li = Vec::with_capacity(ng);
+        if std::ptr::eq(lx, base_xs) {
+            for g in 0..ng {
+                let v = base_op.within_group_sp3_compact(g).ok_or_else(|| {
+                    CudaError::InvalidInput(format!(
+                        "base op group {g} missing CompactSp3 view"
+                    ))
+                })?;
+                let mut diag = Vec::with_capacity(4 * n_pert);
+                let mut off = Vec::with_capacity(2 * tot_off);
+                let mut inv = Vec::with_capacity(4 * n_pert);
+                for &c in &map.pert_cells {
+                    let d = v.diag[c];
+                    diag.extend_from_slice(&d);
+                    inv.extend_from_slice(&invert_diag_2x2_f32(d, c)?);
+                    let s = usize::try_from(off_ptr[c]).unwrap_or(0);
+                    let e = usize::try_from(off_ptr[c + 1]).unwrap_or(0);
+                    for k in s..e {
+                        off.extend_from_slice(&v.off_vals[k]);
+                    }
+                }
+                ld.push(diag);
+                lo.push(off);
+                li.push(inv);
+            }
+        } else {
+            let sub = assemble_compact_sp3_cell_subset(
+                mesh,
+                lx,
+                pattern,
+                &map.pert_cells,
+                &map.pert_slot,
+                &map.pert_off_ptr,
+                &incident,
+            )?;
+            for g in 0..ng {
+                let mut diag = Vec::with_capacity(4 * n_pert);
+                let mut off = Vec::with_capacity(2 * tot_off);
+                let mut inv = Vec::with_capacity(4 * n_pert);
+                for (ps, &c) in map.pert_cells.iter().enumerate() {
+                    let d = sub.diag[g][ps];
+                    diag.extend_from_slice(&d);
+                    inv.extend_from_slice(&invert_diag_2x2_f32(d, c)?);
+                }
+                for pair in &sub.off_vals[g] {
+                    off.extend_from_slice(pair);
+                }
+                ld.push(diag);
+                lo.push(off);
+                li.push(inv);
+            }
+        }
+        Ok((ld, lo, li))
+    };
+
+    let per_lane: Vec<LaneOverlayVecs> = if n_lanes >= 2 && n_pert >= 256 {
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(n_lanes)
+            .min(8);
+        let chunk_sz = n_lanes.div_ceil(n_threads);
+        let mut results: Vec<Option<Result<LaneOverlayVecs, CudaError>>> =
+            (0..n_lanes).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            for (xs_ch, out_ch) in
+                xs_lanes.chunks(chunk_sz).zip(results.chunks_mut(chunk_sz))
+            {
+                scope.spawn(move || {
+                    for (&lx, slot) in xs_ch.iter().zip(out_ch.iter_mut()) {
+                        *slot = Some(extract_lane(lx));
+                    }
+                });
+            }
+        });
+        results
+            .into_iter()
+            .map(|r| {
+                r.ok_or_else(|| {
+                    CudaError::InvalidInput(
+                        "missing shared-base overlay lane result".to_owned(),
+                    )
+                })?
+            })
+            .collect::<Result<Vec<_>, CudaError>>()?
+    } else {
+        xs_lanes
+            .iter()
+            .map(|&lx| extract_lane(lx))
+            .collect::<Result<Vec<_>, CudaError>>()?
+    };
+
+    let mut pert_diag = vec![Vec::with_capacity(n_lanes); ng];
+    let mut pert_off = vec![Vec::with_capacity(n_lanes); ng];
+    let mut pert_inv_f32 = vec![Vec::with_capacity(n_lanes); ng];
+    for (ld, lo, li) in per_lane {
+        for g in 0..ng {
+            pert_diag[g].push(ld[g].clone());
+            pert_off[g].push(lo[g].clone());
+            pert_inv_f32[g].push(li[g].clone());
+        }
+    }
+    Ok(SharedBaseOverlay {
+        pert_diag,
+        pert_off,
+        pert_inv_f32,
+    })
+}
+
 // ------------------------------------------------------------------------------------ //
 // - tests section                                                                    - //
 // ------------------------------------------------------------------------------------ //
@@ -465,5 +748,109 @@ mod tests {
         )
         .unwrap();
         assert!(build_shared_base_pert_map(&[&op0, &op_all], false).is_none());
+    }
+
+    #[test]
+    fn shared_base_from_xs_matches_full_op_overlay_bit_exact() {
+        let mesh = make_mini_hex_mesh();
+        let nc = mesh.num_cells();
+        let ng = 2_usize;
+        let pattern = atome_neutronics::MeshSparsityPattern::build(&mesh).unwrap();
+        let make_xs = |perturb_cell: Option<usize>, scale: f64| {
+            let mut cell_to_state = vec![0_u32; nc];
+            if let Some(c) = perturb_cell {
+                cell_to_state[c] = 1;
+            }
+            let mut a = MacroXsArrays::with_capacity(2, ng, 1);
+            for st in 0..2_usize {
+                let mult = if st == 1 { scale } else { 1.0 };
+                a.sig_t.extend_from_slice(&[0.25 * mult, 0.40 * mult]);
+                a.sig_tr.extend_from_slice(&[0.25 * mult, 0.40 * mult]);
+                a.sig_t2.extend_from_slice(&[0.25 * mult, 0.40 * mult]);
+                a.d0.extend_from_slice(&[1.0 / (0.75 * mult), 1.0 / (1.20 * mult)]);
+                a.d2.extend_from_slice(&[9.0 / (8.75 * mult), 9.0 / (14.0 * mult)]);
+                a.sig_a.extend_from_slice(&[0.05 * mult, 0.08 * mult]);
+                a.nu_sig_f.extend_from_slice(&[0.06, 0.09]);
+                a.chi.extend_from_slice(&[1.0, 0.0]);
+                a.chi_p.extend_from_slice(&[1.0, 0.0]);
+                a.chi_d.extend_from_slice(&[1.0, 0.0]);
+                a.kappa_prompt_sig_f.extend_from_slice(&[1.0, 1.0]);
+                a.kappa_decay_sig_f.extend_from_slice(&[0.0, 0.0]);
+                a.inv_vel.extend_from_slice(&[1.0e-8, 2.0e-8]);
+                a.beta_i.push(0.0035);
+                a.sig_s0.push(std::sync::Arc::new(CsrMatrixF64 {
+                    n_rows: 2,
+                    n_cols: 2,
+                    indptr: vec![0, 1, 2],
+                    indices: vec![0, 0],
+                    values: vec![0.10, 0.10],
+                }));
+            }
+            MacroXsField::from_state_arrays(cell_to_state, ng, 1, a).unwrap()
+        };
+        let xs0 = make_xs(None, 1.0);
+        let xs1 = make_xs(Some(3), 1.35);
+        let xs2 = make_xs(Some(3), 1.75);
+        let op0 = MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &mesh,
+            &xs0,
+            PrecondKind::BlockJacobi,
+            &pattern,
+        )
+        .unwrap();
+        let op1 = MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &mesh,
+            &xs1,
+            PrecondKind::BlockJacobi,
+            &pattern,
+        )
+        .unwrap();
+        let op2 = MultiGroupOperator::assemble_steady_compact_with_pattern(
+            &mesh,
+            &xs2,
+            PrecondKind::BlockJacobi,
+            &pattern,
+        )
+        .unwrap();
+        // Exercise Batch-2 case where `xs_lanes[0]` (`xs1`) differs from `base_xs` (`xs0`).
+        let map_xs =
+            build_shared_base_pert_map_from_xs(&xs0, &op0, &[&xs1, &xs2], &pattern)
+                .expect("pert map from xs");
+        let ov_xs = extract_shared_base_overlay_from_xs(
+            &mesh,
+            &xs0,
+            &op0,
+            &[&xs1, &xs2],
+            &pattern,
+            &map_xs,
+        )
+        .expect("overlay from xs");
+        let map_ref =
+            build_shared_base_pert_map(&[&op0, &op1, &op2], false).expect("ref pert map");
+        let ov_ref =
+            extract_shared_base_overlay(&[&op0, &op1, &op2], &map_ref).expect("ref ov");
+        assert_eq!(map_xs, map_ref);
+        for g in 0..ng {
+            for (l_xs, l_ref) in [(0_usize, 1_usize), (1, 2)] {
+                assert!(
+                    ov_xs.pert_diag[g][l_xs]
+                        .iter()
+                        .zip(&ov_ref.pert_diag[g][l_ref])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert!(
+                    ov_xs.pert_off[g][l_xs]
+                        .iter()
+                        .zip(&ov_ref.pert_off[g][l_ref])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert!(
+                    ov_xs.pert_inv_f32[g][l_xs]
+                        .iter()
+                        .zip(&ov_ref.pert_inv_f32[g][l_ref])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
     }
 }

@@ -330,19 +330,66 @@ impl SharedResidentGeom {
     }
 }
 
+/// Immutable constant-XS device slices shared across lanes whose tables are bitwise identical.
+pub(super) struct SharedConstantXs {
+    prod_key: (usize, usize, u64),
+    prod: Arc<CudaSlice<f64>>,
+    f_emit_key: (usize, usize, u64),
+    f_emit: Arc<CudaSlice<f64>>,
+    chi_cell_key: (usize, usize, u64),
+    chi_cell: Arc<CudaSlice<f64>>,
+    bnd_h_key: (usize, usize, u64),
+    bnd_h: Arc<CudaSlice<f64>>,
+}
+
+/// Computes a lightweight order-sensitive hash over an `f64` slice's raw bits.
+fn hash_f64_bits(src: &[f64]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for &v in src {
+        v.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Returns a shared `Arc<CudaSlice<f64>>` matching `src`, uploading only on cache miss.
+/// Checks pointer + length first so lanes borrowing `&base_op` hit in `O(1)` without hashing.
+fn get_or_upload_f64(
+    stream: &Arc<CudaStream>,
+    src: &[f64],
+    what: &str,
+    cached_key: &mut (usize, usize, u64),
+    cached_buf: &mut Arc<CudaSlice<f64>>,
+) -> Result<Arc<CudaSlice<f64>>, CudaError> {
+    let ptr = src.as_ptr().addr();
+    let len = src.len();
+    if ptr == cached_key.0 && len == cached_key.1 {
+        return Ok(Arc::clone(cached_buf));
+    }
+    let h = hash_f64_bits(src);
+    // Also check bitwise content match when slices have different host allocations (e.g. `bnd_h`).
+    if len == cached_key.1 && h == cached_key.2 {
+        return Ok(Arc::clone(cached_buf));
+    }
+    let buf = Arc::new(up(stream, src, what)?);
+    *cached_key = (ptr, len, h);
+    *cached_buf = Arc::clone(&buf);
+    Ok(buf)
+}
+
 /// Static device tables of the restriction and fission kernels.
 struct DevTables {
     geom: Arc<SharedResidentGeom>,
     sig_t: CudaSlice<f64>,
     scat_col: CudaSlice<f64>,
     d0: CudaSlice<f64>,
-    prod: CudaSlice<f64>,
+    prod: Arc<CudaSlice<f64>>,
     sum_s_unw: CudaSlice<f64>,
-    chi_cell: CudaSlice<f64>,
+    chi_cell: Arc<CudaSlice<f64>>,
     f_prod: Option<CudaSlice<f64>>,
-    f_emit: CudaSlice<f64>,
+    f_emit: Arc<CudaSlice<f64>>,
     cif_tau: CudaSlice<f64>,
-    bnd_h: CudaSlice<f64>,
+    bnd_h: Arc<CudaSlice<f64>>,
     flux_floor: f64,
     bz2: f64,
 }
@@ -366,6 +413,7 @@ impl DevTables {
         stream: &Arc<CudaStream>,
         t: &ResidentTables<'_>,
         shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
+        shared_xs: Option<&mut Option<SharedConstantXs>>,
     ) -> Result<Self, CudaError> {
         let geom = if let Some(slot) = shared_geom {
             if let Some(existing) = slot.as_ref()
@@ -386,20 +434,93 @@ impl DevTables {
             // In forward mode `prod` and `f_prod` are both `t.nu_sig_f`; reuse `prod` to save ~58 MB/lane.
             None
         };
-        let f_emit = if t.adjoint { t.nu_sig_f } else { t.chi };
-        let bnd_h: Vec<f64> = t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
+        let f_emit_src = if t.adjoint { t.nu_sig_f } else { t.chi };
+        let bnd_h_flat: Vec<f64> = t.bnd_h.iter().flat_map(|h| [h[0], h[1]]).collect();
+        let (prod, f_emit, chi_cell, bnd_h) = if let Some(slot) = shared_xs {
+            if let Some(s) = slot.as_mut() {
+                (
+                    get_or_upload_f64(
+                        stream,
+                        t.prod,
+                        "prod",
+                        &mut s.prod_key,
+                        &mut s.prod,
+                    )?,
+                    get_or_upload_f64(
+                        stream,
+                        f_emit_src,
+                        "fission spectrum",
+                        &mut s.f_emit_key,
+                        &mut s.f_emit,
+                    )?,
+                    get_or_upload_f64(
+                        stream,
+                        t.chi_cell,
+                        "chi_cell",
+                        &mut s.chi_cell_key,
+                        &mut s.chi_cell,
+                    )?,
+                    get_or_upload_f64(
+                        stream,
+                        &bnd_h_flat,
+                        "bnd_h",
+                        &mut s.bnd_h_key,
+                        &mut s.bnd_h,
+                    )?,
+                )
+            } else {
+                let prod = Arc::new(up(stream, t.prod, "prod")?);
+                let f_emit = Arc::new(up(stream, f_emit_src, "fission spectrum")?);
+                let chi_cell = Arc::new(up(stream, t.chi_cell, "chi_cell")?);
+                let bnd_h = Arc::new(up(stream, &bnd_h_flat, "bnd_h")?);
+                *slot = Some(SharedConstantXs {
+                    prod_key: (
+                        t.prod.as_ptr().addr(),
+                        t.prod.len(),
+                        hash_f64_bits(t.prod),
+                    ),
+                    prod: Arc::clone(&prod),
+                    f_emit_key: (
+                        f_emit_src.as_ptr().addr(),
+                        f_emit_src.len(),
+                        hash_f64_bits(f_emit_src),
+                    ),
+                    f_emit: Arc::clone(&f_emit),
+                    chi_cell_key: (
+                        t.chi_cell.as_ptr().addr(),
+                        t.chi_cell.len(),
+                        hash_f64_bits(t.chi_cell),
+                    ),
+                    chi_cell: Arc::clone(&chi_cell),
+                    bnd_h_key: (
+                        bnd_h_flat.as_ptr().addr(),
+                        bnd_h_flat.len(),
+                        hash_f64_bits(&bnd_h_flat),
+                    ),
+                    bnd_h: Arc::clone(&bnd_h),
+                });
+                (prod, f_emit, chi_cell, bnd_h)
+            }
+        } else {
+            (
+                Arc::new(up(stream, t.prod, "prod")?),
+                Arc::new(up(stream, f_emit_src, "fission spectrum")?),
+                Arc::new(up(stream, t.chi_cell, "chi_cell")?),
+                Arc::new(up(stream, &bnd_h_flat, "bnd_h")?),
+            )
+        };
         Ok(Self {
             geom,
             sig_t: up(stream, t.sig_t, "sig_t")?,
             scat_col: up(stream, t.scat_col, "scat_col")?,
             d0: up(stream, t.d0, "d0")?,
-            prod: up(stream, t.prod, "prod")?,
+            prod,
             sum_s_unw: up(stream, t.sum_s_unw, "sum_s_unw")?,
-            chi_cell: up(stream, t.chi_cell, "chi_cell")?,
+            chi_cell,
             f_prod,
-            f_emit: up(stream, f_emit, "fission spectrum")?,
+            f_emit,
             cif_tau: up(stream, &t.cif_tau, "cif_tau")?,
-            bnd_h: up(stream, &bnd_h, "bnd_h")?,
+            bnd_h,
             flux_floor: t.flux_floor,
             bz2: t.bz2,
         })
@@ -729,6 +850,105 @@ impl<'a> GpuResidentCmfd<'a> {
         )
     }
 
+    /// Shared-base leader constructor from `base_op` + `xs_lane0` (reusing already-uploaded
+    /// `CompactSp3` matrices in `cache` when `reuse_base_cache` is `true`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "leader lane constructor threading base operator, reuse flag, shared geom, and shared XS"
+    )]
+    pub(super) fn new_shared_base_leader_from_xs(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        base_op: &MultiGroupOperator,
+        xs_lane0: &atome_data::MacroXsField,
+        tables: &ResidentTables<'_>,
+        shared_geom: &mut Option<Arc<SharedResidentGeom>>,
+        shared_xs: &mut Option<SharedConstantXs>,
+        reuse_base_cache: bool,
+        stats: &'a mut ResidentGpuStats,
+    ) -> Result<Self, CudaError> {
+        let t0 = std::time::Instant::now();
+        let stream = rt.context().default_stream();
+        let c = Counts::new(tables)?;
+        if c.total != base_op.total_dof() {
+            return Err(CudaError::InvalidInput(
+                "resident CMFD tables do not match the base operator".to_owned(),
+            ));
+        }
+        let up_bytes = cache.prepare_for_multigroup_reuse_base(
+            lib,
+            &stream,
+            base_op,
+            reuse_base_cache,
+            xs_lane0,
+        )?;
+        stats.bytes_moved = stats.bytes_moved.saturating_add(up_bytes);
+        Self::finish_init(
+            rt,
+            lib,
+            stream,
+            cache,
+            None,
+            base_op.has_upscatter,
+            c,
+            tables,
+            Some(shared_geom),
+            Some(shared_xs),
+            stats,
+            t0,
+        )
+    }
+
+    /// Shared-base follower constructor from `xs` and lane 0's cached operator metadata,
+    /// avoiding full operator assembly, validation, hashing, and redundant VRAM uploads.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "follower lane constructor sharing geometry, constant XS, and lane 0 cached metadata"
+    )]
+    pub(super) fn new_shared_base_follower_from_xs(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        base_cached: &super::cache::CachedBsrOperator,
+        cell_volumes: &[f64],
+        xs: &atome_data::MacroXsField,
+        tables: &ResidentTables<'_>,
+        shared_geom: &mut Option<Arc<SharedResidentGeom>>,
+        shared_xs: &mut Option<SharedConstantXs>,
+        stats: &'a mut ResidentGpuStats,
+    ) -> Result<Self, CudaError> {
+        let t0 = std::time::Instant::now();
+        let stream = rt.context().default_stream();
+        let c = Counts::new(tables)?;
+        if c.n_cells != base_cached.n_cells || c.n_groups != base_cached.n_groups {
+            return Err(CudaError::InvalidInput(
+                "shared-base follower tables do not match lane 0".to_owned(),
+            ));
+        }
+        let up_bytes = cache.prepare_for_multigroup_follower_from_xs(
+            &stream,
+            base_cached,
+            xs,
+            cell_volumes,
+        )?;
+        stats.bytes_moved = stats.bytes_moved.saturating_add(up_bytes);
+        Self::finish_init(
+            rt,
+            lib,
+            stream,
+            cache,
+            None,
+            false,
+            c,
+            tables,
+            Some(shared_geom),
+            Some(shared_xs),
+            stats,
+            t0,
+        )
+    }
+
     /// Shared initializer for [`Self::new`] (retains `op` for optional GPU Wielandt fallback),
     /// [`Self::new_streaming`] (uploads `op` into `cache` without keeping a borrow on it), and
     /// shared-base follower lanes (`follower_only = true`).
@@ -761,6 +981,41 @@ impl<'a> GpuResidentCmfd<'a> {
             cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?
         };
         stats.bytes_moved = stats.bytes_moved.saturating_add(up_bytes);
+        Self::finish_init(
+            rt,
+            lib,
+            stream,
+            cache,
+            stored_op,
+            op.has_upscatter,
+            c,
+            tables,
+            shared_geom,
+            None,
+            stats,
+            t0,
+        )
+    }
+
+    /// Completes resident buffer allocation after `cache` has been prepared.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "finishes device table upload and resident buffer allocation across constructors"
+    )]
+    fn finish_init(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        stream: Arc<CudaStream>,
+        cache: &'a mut GpuSp3SessionCache,
+        stored_op: Option<&'a MultiGroupOperator>,
+        has_upscatter: bool,
+        c: Counts,
+        tables: &ResidentTables<'_>,
+        shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
+        shared_xs: Option<&mut Option<SharedConstantXs>>,
+        stats: &'a mut ResidentGpuStats,
+        t0: std::time::Instant,
+    ) -> Result<Self, CudaError> {
         if cache.dedup.is_none() {
             return Err(CudaError::InvalidInput(
                 "resident CMFD needs the deduplicated device scatter".to_owned(),
@@ -771,7 +1026,7 @@ impl<'a> GpuResidentCmfd<'a> {
                 "resident CMFD session buffers missing".to_owned(),
             ));
         }
-        let t = DevTables::upload(&stream, tables, shared_geom)?;
+        let t = DevTables::upload(&stream, tables, shared_geom, shared_xs)?;
         let alloc = |n: usize, what: &str| {
             stream
                 .alloc_zeros::<f64>(n.max(1))
@@ -803,7 +1058,7 @@ impl<'a> GpuResidentCmfd<'a> {
             t,
             coarse: None,
             device_coarse,
-            has_upscatter: op.has_upscatter,
+            has_upscatter,
             stats,
         };
         me.stats.setup_ns = me.stats.setup_ns.saturating_add(elapsed_ns(t0));

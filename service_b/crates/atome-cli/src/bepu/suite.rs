@@ -216,6 +216,28 @@ impl SpxCoreProblem {
             (x, x, 0.0),
         )
     }
+
+    /// Packs the `MacroXsField` at `(mult, insertion)` without assembling the `SP3` operator.
+    ///
+    /// # Errors
+    /// Returns an error if the region construction fails.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn assemble_xs(
+        &self,
+        mult: &[f64],
+        insertion: f64,
+    ) -> Result<MacroXsField, String> {
+        let regs = self.regions_at(insertion)?;
+        let tables = spx_perturbed_tables(&self.base, &self.params, mult);
+        Ok(pack_ecco33_from_table(&regs, &tables, SPX33_DEFAULT_REGION))
+    }
+
+    /// Borrowed immutable sparsity pattern of the core mesh.
+    #[cfg(feature = "cuda")]
+    #[must_use]
+    pub(crate) fn pattern(&self) -> &MeshSparsityPattern {
+        &self.pattern
+    }
 }
 
 impl PointProblem for SpxCoreProblem {
@@ -428,11 +450,6 @@ fn solve_points_with_optional_warm_seed<S: PointBackend>(
         }
         return Ok(out);
     }
-    // When every job fits in one batched pass (e.g. the 21-point S-curve on G4 with shared-base
-    // overlay), launch them together immediately instead of paying a separate cold midpoint solve.
-    if !sequential && jobs.len() <= solver.max_batch() {
-        return solver.solve_many(problem, prec, jobs);
-    }
     // Multi-batch pass: solve the midpoint insertion first to halve the max continuation distance.
     let mid = jobs.len() / 2;
     let seed = solver.solve_many(problem, prec, &jobs[mid..=mid])?;
@@ -549,6 +566,344 @@ pub(crate) fn solve_two_passes(
     })
 }
 
+/// Selects four bracketing anchor indices `[0, n/3, 2*n/3, n-1]` spanning `[0, n - 1]`.
+#[cfg(any(feature = "cuda", test))]
+fn anchor_indices_4(n: usize) -> [usize; 4] {
+    debug_assert!(n >= 4);
+    [0, n / 3, (2 * n) / 3, n - 1]
+}
+
+/// Piecewise-linearly interpolates `(flux, k)` for point `idx` from bracketing solved anchors.
+#[cfg(any(feature = "cuda", test))]
+fn interp_anchor_guess(
+    idx: usize,
+    insertions: &[f64],
+    anchors: &[usize; 4],
+    anchor_sols: &[(FluxVec, f64); 4],
+) -> (FluxVec, f64) {
+    let x = insertions[idx];
+    let mut seg = 0_usize;
+    for s in 0..3 {
+        if idx >= anchors[s] && idx <= anchors[s + 1] {
+            seg = s;
+            break;
+        }
+    }
+    let (a_lo, a_hi) = (anchors[seg], anchors[seg + 1]);
+    let denom = insertions[a_hi] - insertions[a_lo];
+    let alpha = if denom.abs() > 1.0e-15 {
+        ((x - insertions[a_lo]) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let one_m = 1.0 - alpha;
+    let (ref f_lo, k_lo) = anchor_sols[seg];
+    let (ref f_hi, k_hi) = anchor_sols[seg + 1];
+    let k = one_m * k_lo + alpha * k_hi;
+    let flux = f_lo
+        .0
+        .iter()
+        .zip(&f_hi.0)
+        .map(|(&a, &b)| one_m * a + alpha * b)
+        .collect();
+    (FluxVec(flux), k)
+}
+
+/// Shared-base 4-anchor (`K=4` single tile) + piecewise-linear warm Batch 2 GPU S-curve driver.
+/// Assembles only ONE full base `CompactSp3` operator on host, skips redundant per-lane uploads
+/// and validation, reuses lane 0's resident base operator across Batch 1 & Batch 2, and emits
+/// `scurve_stage_timings.csv`.
+#[cfg(feature = "cuda")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "coordinates single-base assembly, 4-anchor batch, interpolation, warm batch 2, and stage telemetry"
+)]
+fn solve_scurve_batched_gpu_shared_base(
+    out_dir: &Path,
+    ctx: &crate::backend::CudaBackendCtx,
+    problem: &SpxCoreProblem,
+    prec: &SimPrecision,
+    insertions: &[f64],
+    ones: &[f64],
+    warm: bool,
+) -> Result<(Vec<PointState>, usize, usize), String> {
+    use atome_neutronics::{
+        BatchedStageTimings, solve_eigenvalue_cmfd_resident_batched_shared_base,
+    };
+    use rayon::prelude::*;
+
+    let n = insertions.len();
+    let t_asm = Instant::now();
+    let xs_all: Vec<MacroXsField> = insertions
+        .par_iter()
+        .map(|&x| problem.assemble_xs(ones, x))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base_op = MultiGroupOperator::assemble_steady_compact_with_pattern(
+        problem.mesh(),
+        &xs_all[0],
+        PrecondKind::BlockJacobi,
+        problem.pattern(),
+    )
+    .map_err(|e| format!("spx33 base compact assemble: {e:?}"))?;
+    let base_asm_s = t_asm.elapsed().as_secs_f64();
+
+    let (rt, lib) = (&ctx.rt, &ctx.lib);
+    let eigen_cfg = problem.eigen_config();
+    let cmfd_cfg = problem.cmfd_config();
+    let mut caches: Vec<atome_cuda::GpuSp3SessionCache> = (0..n)
+        .map(|_| atome_cuda::GpuSp3SessionCache::new())
+        .collect();
+    let mut stats = vec![atome_cuda::ResidentGpuStats::default(); n];
+    let mut peak_bytes = 0_usize;
+
+    let sample_peak = |peak: &mut usize| {
+        if let Ok((free, total)) = rt.context().mem_get_info() {
+            *peak = (*peak).max(total.saturating_sub(free));
+        }
+    };
+
+    if !warm || n < 6 {
+        let xs_refs: Vec<&MacroXsField> = xs_all.iter().collect();
+        let guesses = vec![None; n];
+        let t_b = Instant::now();
+        let (sols, tm) = solve_eigenvalue_cmfd_resident_batched_shared_base(
+            problem.mesh(),
+            &xs_all[0],
+            &base_op,
+            &xs_refs,
+            &guesses,
+            &eigen_cfg,
+            &cmfd_cfg,
+            &prec.eigen_tol,
+            |tables| {
+                let be = atome_cuda::GpuBatchedResidentCmfd::new_from_shared_base_xs(
+                    rt,
+                    lib,
+                    &mut caches,
+                    &mut stats,
+                    problem.mesh(),
+                    &xs_all[0],
+                    &base_op,
+                    problem.pattern(),
+                    &xs_refs,
+                    tables,
+                    false,
+                )?;
+                sample_peak(&mut peak_bytes);
+                Ok(be)
+            },
+            |l| {
+                MultiGroupOperator::assemble_steady_compact_with_pattern(
+                    problem.mesh(),
+                    &xs_all[l],
+                    PrecondKind::BlockJacobi,
+                    problem.pattern(),
+                )
+            },
+        )
+        .map_err(|e| format!("scurve shared-base batch: {e:?}"))?;
+        let batch_s = t_b.elapsed().as_secs_f64();
+        let t_pk = Instant::now();
+        let mut out = Vec::with_capacity(n);
+        for res in sols {
+            let sol = res.map_err(|e| format!("scurve lane: {e:?}"))?;
+            let peak = fission_peaking(problem.mesh(), &base_op, &sol.solution.flux)?;
+            out.push(PointState {
+                k: sol.solution.keff,
+                flux: sol.solution.flux,
+                cycles: sol.cmfd_cycles,
+                peak,
+            });
+        }
+        let peak_s = t_pk.elapsed().as_secs_f64();
+        let csv = format!(
+            "phase,lanes,wall_s,tables_s,backend_setup_s,init_s,coarse_s,fine_s\n\
+             base_asm,1,{base_asm_s:.4},0,0,0,0,0\n\
+             batch_cold,{n},{batch_s:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n\
+             peaking,{n},{peak_s:.4},0,0,0,0,0\n",
+            tm.tables_s, tm.backend_setup_s, tm.init_s, tm.coarse_s, tm.fine_s
+        );
+        let _ = fs::write(out_dir.join("scurve_stage_timings.csv"), csv);
+        println!(
+            "[m8c_bench] S-curve stages: base_asm={base_asm_s:.3}s batch_cold={batch_s:.3}s (tables={:.3} setup={:.3} init={:.3} coarse={:.3} fine={:.3}) peaking={peak_s:.3}s",
+            tm.tables_s, tm.backend_setup_s, tm.init_s, tm.coarse_s, tm.fine_s
+        );
+        return Ok((out, n, peak_bytes));
+    }
+
+    // Batch 1: 4 bracketing anchors = 1 single K=4 GPU register tile.
+    let anchors = anchor_indices_4(n);
+    let anchor_xs: Vec<&MacroXsField> = anchors.iter().map(|&i| &xs_all[i]).collect();
+    let anchor_guesses = vec![None; 4];
+    let t_b1 = Instant::now();
+    let (b1_sols, b1_tm): (_, BatchedStageTimings) =
+        solve_eigenvalue_cmfd_resident_batched_shared_base(
+            problem.mesh(),
+            &xs_all[0],
+            &base_op,
+            &anchor_xs,
+            &anchor_guesses,
+            &eigen_cfg,
+            &cmfd_cfg,
+            &prec.eigen_tol,
+            |tables| {
+                let be = atome_cuda::GpuBatchedResidentCmfd::new_from_shared_base_xs(
+                    rt,
+                    lib,
+                    &mut caches[..4],
+                    &mut stats[..4],
+                    problem.mesh(),
+                    &xs_all[0],
+                    &base_op,
+                    problem.pattern(),
+                    &anchor_xs,
+                    tables,
+                    false,
+                )?;
+                sample_peak(&mut peak_bytes);
+                Ok(be)
+            },
+            |l| {
+                MultiGroupOperator::assemble_steady_compact_with_pattern(
+                    problem.mesh(),
+                    &xs_all[anchors[l]],
+                    PrecondKind::BlockJacobi,
+                    problem.pattern(),
+                )
+            },
+        )
+        .map_err(|e| format!("scurve 4-anchor batch: {e:?}"))?;
+    let b1_wall_s = t_b1.elapsed().as_secs_f64();
+    let mut b1_pts = Vec::with_capacity(4);
+    for res in b1_sols {
+        let sol = res.map_err(|e| format!("scurve anchor lane: {e:?}"))?;
+        b1_pts.push(sol);
+    }
+    let anchor_pairs: [(FluxVec, f64); 4] = [
+        (b1_pts[0].solution.flux.clone(), b1_pts[0].solution.keff),
+        (b1_pts[1].solution.flux.clone(), b1_pts[1].solution.keff),
+        (b1_pts[2].solution.flux.clone(), b1_pts[2].solution.keff),
+        (b1_pts[3].solution.flux.clone(), b1_pts[3].solution.keff),
+    ];
+
+    // Piecewise-linear warm interpolation for the remaining n - 4 points.
+    let t_interp = Instant::now();
+    let tail_idxs: Vec<usize> = (0..n).filter(|i| !anchors.contains(i)).collect();
+    let tail_len = tail_idxs.len();
+    let tail_xs: Vec<&MacroXsField> = tail_idxs.iter().map(|&i| &xs_all[i]).collect();
+    let interp_guesses: Vec<(FluxVec, f64)> = tail_idxs
+        .par_iter()
+        .map(|&idx| interp_anchor_guess(idx, insertions, &anchors, &anchor_pairs))
+        .collect();
+    let interp_s = t_interp.elapsed().as_secs_f64();
+    let tail_guess_refs: Vec<Option<(&FluxVec, f64)>> =
+        interp_guesses.iter().map(|(f, k)| Some((f, *k))).collect();
+
+    // Batch 2: remaining n - 4 points reusing `base_op` already resident in `caches[0]`.
+    let t_b2 = Instant::now();
+    let (b2_sols, b2_tm): (_, BatchedStageTimings) =
+        solve_eigenvalue_cmfd_resident_batched_shared_base(
+            problem.mesh(),
+            &xs_all[0],
+            &base_op,
+            &tail_xs,
+            &tail_guess_refs,
+            &eigen_cfg,
+            &cmfd_cfg,
+            &prec.eigen_tol,
+            |tables| {
+                let be = atome_cuda::GpuBatchedResidentCmfd::new_from_shared_base_xs(
+                    rt,
+                    lib,
+                    &mut caches[..tail_len],
+                    &mut stats[..tail_len],
+                    problem.mesh(),
+                    &xs_all[0],
+                    &base_op,
+                    problem.pattern(),
+                    &tail_xs,
+                    tables,
+                    true,
+                )?;
+                sample_peak(&mut peak_bytes);
+                Ok(be)
+            },
+            |l| {
+                MultiGroupOperator::assemble_steady_compact_with_pattern(
+                    problem.mesh(),
+                    &xs_all[tail_idxs[l]],
+                    PrecondKind::BlockJacobi,
+                    problem.pattern(),
+                )
+            },
+        )
+        .map_err(|e| format!("scurve warm batch 2: {e:?}"))?;
+    let b2_wall_s = t_b2.elapsed().as_secs_f64();
+    drop(interp_guesses);
+
+    let t_pk = Instant::now();
+    let mut ordered_sols: Vec<Option<atome_neutronics::CmfdEigenSolution>> =
+        (0..n).map(|_| None).collect();
+    for (&a_idx, sol) in anchors.iter().zip(b1_pts) {
+        ordered_sols[a_idx] = Some(sol);
+    }
+    for (&t_idx, res) in tail_idxs.iter().zip(b2_sols) {
+        ordered_sols[t_idx] = Some(res.map_err(|e| format!("scurve tail lane: {e:?}"))?);
+    }
+    let finalized: Vec<PointState> = ordered_sols
+        .into_par_iter()
+        .map(|slot| {
+            let sol = slot.ok_or_else(|| "missing scurve solution slot".to_owned())?;
+            let peak = fission_peaking(problem.mesh(), &base_op, &sol.solution.flux)?;
+            Ok(PointState {
+                k: sol.solution.keff,
+                flux: sol.solution.flux,
+                cycles: sol.cmfd_cycles,
+                peak,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let peak_s = t_pk.elapsed().as_secs_f64();
+
+    let csv = format!(
+        "phase,lanes,wall_s,tables_s,backend_setup_s,init_s,coarse_s,fine_s\n\
+         base_asm,1,{base_asm_s:.4},0,0,0,0,0\n\
+         b1_4anchor,4,{b1_wall_s:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n\
+         interp,{tail_len},{interp_s:.4},0,0,0,0,0\n\
+         b2_warm,{tail_len},{b2_wall_s:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n\
+         peaking,{n},{peak_s:.4},0,0,0,0,0\n",
+        b1_tm.tables_s,
+        b1_tm.backend_setup_s,
+        b1_tm.init_s,
+        b1_tm.coarse_s,
+        b1_tm.fine_s,
+        b2_tm.tables_s,
+        b2_tm.backend_setup_s,
+        b2_tm.init_s,
+        b2_tm.coarse_s,
+        b2_tm.fine_s
+    );
+    let _ = fs::write(out_dir.join("scurve_stage_timings.csv"), csv);
+    println!(
+        "[m8c_bench] S-curve stages: base_asm={base_asm_s:.3}s \
+         b1_4anchor={b1_wall_s:.3}s (tables={:.3} setup={:.3} init={:.3} coarse={:.3} fine={:.3}) \
+         interp={interp_s:.3}s \
+         b2_{tail_len}warm={b2_wall_s:.3}s (tables={:.3} setup={:.3} init={:.3} coarse={:.3} fine={:.3}) \
+         peaking={peak_s:.3}s",
+        b1_tm.tables_s,
+        b1_tm.backend_setup_s,
+        b1_tm.init_s,
+        b1_tm.coarse_s,
+        b1_tm.fine_s,
+        b2_tm.tables_s,
+        b2_tm.backend_setup_s,
+        b2_tm.init_s,
+        b2_tm.coarse_s,
+        b2_tm.fine_s
+    );
+    Ok((finalized, tail_len, peak_bytes))
+}
+
 /// Solves the S-curve of `problem` on `n_points` insertions twice on `backend` (independently,
 /// then as batches of at most `lanes`), and writes `scurve.csv`, `scurve_summary.csv` and
 /// `scurve.svg` into `out_dir`.
@@ -580,6 +935,56 @@ pub(crate) fn run_scurve_stage(
         .collect();
     let mut prec33 = prec.clone();
     prec33.eigen_tol = spx33_tol(prec);
+    #[cfg(feature = "cuda")]
+    let warm =
+        n > 1 && std::env::var("ATOME_SCURVE_COLD").map_or(true, |v| v.trim() != "1");
+    #[cfg(feature = "cuda")]
+    let two = if matches!(backend, ComputeBackend::Cuda(_))
+        && atome_cuda::gpu_shared_base_enabled()
+        && atome_cuda::gpu_compact_sp3_enabled()
+        && n >= 6
+    {
+        let t_ind = Instant::now();
+        let mut ind_solver = crate::bepu::ensemble::GpuPoints {
+            backend: &mut *backend,
+        };
+        let independent = solve_points_with_optional_warm_seed(
+            &mut ind_solver,
+            problem,
+            &prec33,
+            &jobs,
+            warm,
+            true,
+        )?;
+        let independent_s = t_ind.elapsed().as_secs_f64();
+        let ComputeBackend::Cuda(ctx) = backend else {
+            return Err("CUDA backend expected".to_owned());
+        };
+        ctx.sp3_cache.clear();
+        let t_bat = Instant::now();
+        let (batched, bat_lanes, peak) = solve_scurve_batched_gpu_shared_base(
+            out_dir,
+            ctx,
+            problem,
+            &prec33,
+            &insertions,
+            &ones,
+            warm,
+        )?;
+        let batched_s = t_bat.elapsed().as_secs_f64();
+        ctx.note_used_vram(peak);
+        TwoPasses {
+            independent,
+            independent_s,
+            batched,
+            batched_s,
+            lanes: bat_lanes,
+            peak_vram_bytes: peak,
+        }
+    } else {
+        solve_two_passes(problem, &prec33, &jobs, backend, lanes, true)?
+    };
+    #[cfg(not(feature = "cuda"))]
     let two = solve_two_passes(problem, &prec33, &jobs, backend, lanes, true)?;
     let (ind, bat) = (&two.independent, &two.batched);
     let (independent_s, batched_s) = (two.independent_s, two.batched_s);
@@ -1200,5 +1605,31 @@ mod tests {
             .collect();
         assert_eq!(stages, vec!["scurve", "steady"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn four_anchor_selection_and_linear_interp_match_anchors_and_stay_positive() {
+        let n = 21_usize;
+        let anchors = anchor_indices_4(n);
+        assert_eq!(anchors, [0, 7, 14, 20]);
+        let insertions: Vec<f64> = (0..n)
+            .map(|i| usize_to_f64(i) / usize_to_f64(n - 1))
+            .collect();
+        let sols: [(FluxVec, f64); 4] = [
+            (FluxVec(vec![1.0, 2.0, 3.0]), 0.975),
+            (FluxVec(vec![1.5, 1.8, 2.5]), 0.962),
+            (FluxVec(vec![2.0, 1.5, 2.0]), 0.945),
+            (FluxVec(vec![2.4, 1.2, 1.6]), 0.932),
+        ];
+        for (a_slot, &idx) in anchors.iter().enumerate() {
+            let (f, k) = interp_anchor_guess(idx, &insertions, &anchors, &sols);
+            assert!((k - sols[a_slot].1).abs() < 1.0e-15);
+            assert_eq!(f.0, sols[a_slot].0.0);
+        }
+        for idx in 0..n {
+            let (f, k) = interp_anchor_guess(idx, &insertions, &anchors, &sols);
+            assert!(k.is_finite() && (0.93..=0.98).contains(&k));
+            assert!(f.0.iter().all(|&v| v.is_finite() && v > 0.0));
+        }
     }
 }

@@ -346,6 +346,54 @@ impl CachedBsrOperator {
         })
     }
 
+    /// Creates a metadata-only follower [`CachedBsrOperator`] directly from lane 0's cached
+    /// operator without re-validating or re-hashing the mesh sparsity pattern.
+    pub(super) fn from_base_follower(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        base: &Self,
+    ) -> Result<Self, CudaError> {
+        let Some(base_cp) = base.compact.as_ref() else {
+            return Err(CudaError::InvalidInput(
+                "shared-base follower requires compact base operator".to_owned(),
+            ));
+        };
+        let d_dummy = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy rp: {e:?}")))?;
+        let d_ci = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy ci: {e:?}")))?;
+        let d_off_ptr = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy off_ptr: {e:?}")))?;
+        let d_lower_end = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy lower_end: {e:?}")))?;
+        let d_off_cols = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy off_cols: {e:?}")))?;
+        Ok(Self {
+            n_cells: base.n_cells,
+            n_groups: base.n_groups,
+            nnz_blocks: base.nnz_blocks,
+            precond: base.precond,
+            rp_hash: base.rp_hash,
+            ci_hash: base.ci_hash,
+            host_rp: base.host_rp.clone(),
+            host_ci: base.host_ci.clone(),
+            d_rp: d_dummy,
+            d_ci,
+            compact: Some(CompactPattern {
+                n_off: base_cp.n_off,
+                d_off_ptr,
+                d_lower_end,
+                d_off_cols,
+            }),
+            storage: CachedBsrStorage::SharedBaseFollower,
+            upload_bytes: 0,
+        })
+    }
+
     /// Validates shared group sparsity across `op` and uploads BSR matrices either fully resident
     /// (up to `MAX_RESIDENT_BSR_BYTES`) or in single-group streaming mode.
     ///
@@ -1008,6 +1056,106 @@ impl GpuSp3SessionCache {
             self.cmfd_bufs = None;
             self.cmfd_bufs =
                 Some(GpuCmfdBuffers::new(stream, op.n_cells, op.n_groups, dof_g)?);
+        }
+        Ok(bytes_moved)
+    }
+
+    /// Prepares lane 0 for a shared-base batch, reusing already-resident `CompactSp3` device
+    /// matrices when `base_reusable` is `true` and only updating `self.dedup` from `xs_lane0`.
+    pub(super) fn prepare_for_multigroup_reuse_base(
+        &mut self,
+        lib: &crate::kernels::GpuKernelLibrary,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        base_op: &MultiGroupOperator,
+        base_reusable: bool,
+        xs_lane0: &atome_data::MacroXsField,
+    ) -> Result<usize, CudaError> {
+        let mut bytes_moved = 0_usize;
+        let dof_g = base_op.dof_per_group();
+        let can_keep_base = base_reusable
+            && !self.adjoint
+            && self.cached.as_ref().is_some_and(|c| {
+                c.precond == self.precond
+                    && c.compact.is_some()
+                    && matches!(
+                        c.storage,
+                        CachedBsrStorage::AllGroupsResident {
+                            d_inv: DevDiagInvAll::F32(_),
+                            ..
+                        }
+                    )
+                    && c.matches_multigroup(base_op, false)
+            });
+        if !can_keep_base {
+            self.cached = None;
+            let c = CachedBsrOperator::from_multigroup(
+                lib,
+                stream,
+                base_op,
+                false,
+                self.precond,
+            )?;
+            bytes_moved = bytes_moved.saturating_add(c.upload_bytes);
+            self.cached = Some(c);
+            self.adjoint = false;
+        }
+        self.dedup = None;
+        if let Some(d) =
+            GpuDedupScatter::from_xs(stream, xs_lane0, base_op.cell_volumes())?
+        {
+            bytes_moved = bytes_moved.saturating_add(d.upload_bytes);
+            self.dedup = Some(d);
+        }
+        if self.ws.as_ref().is_none_or(|w| w.x.len() != dof_g) {
+            self.ws = Some(GpuGroupPcgWorkspace::new(stream, dof_g)?);
+        }
+        if self.cmfd_bufs.as_ref().is_none_or(|b| {
+            b.n_cells != base_op.n_cells || b.n_groups != base_op.n_groups
+        }) {
+            self.cmfd_bufs = None;
+            self.cmfd_bufs = Some(GpuCmfdBuffers::new(
+                stream,
+                base_op.n_cells,
+                base_op.n_groups,
+                dof_g,
+            )?);
+        }
+        Ok(bytes_moved)
+    }
+
+    /// Prepares a follower lane directly from `xs` and lane 0's cached operator metadata,
+    /// skipping full operator validation, pattern hashing, and `d_vals`/`d_inv` allocations.
+    pub(super) fn prepare_for_multigroup_follower_from_xs(
+        &mut self,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        base_cached: &CachedBsrOperator,
+        xs: &atome_data::MacroXsField,
+        cell_volumes: &[f64],
+    ) -> Result<usize, CudaError> {
+        let mut bytes_moved = 0_usize;
+        let dof_g = base_cached.n_cells.saturating_mul(2);
+        self.cached = None;
+        self.dedup = None;
+        let c = CachedBsrOperator::from_base_follower(stream, base_cached)?;
+        self.cached = Some(c);
+        self.adjoint = false;
+        if let Some(d) = GpuDedupScatter::from_xs(stream, xs, cell_volumes)? {
+            bytes_moved = bytes_moved.saturating_add(d.upload_bytes);
+            self.dedup = Some(d);
+        }
+        if self.ws.as_ref().is_none_or(|w| w.x.len() != dof_g) {
+            self.ws = Some(GpuGroupPcgWorkspace::new(stream, dof_g)?);
+        }
+        if self.cmfd_bufs.as_ref().is_none_or(|b| {
+            b.n_cells != base_cached.n_cells || b.n_groups != base_cached.n_groups
+        }) {
+            self.cmfd_bufs = None;
+            self.cmfd_bufs = Some(GpuCmfdBuffers::new(
+                stream,
+                base_cached.n_cells,
+                base_cached.n_groups,
+                dof_g,
+            )?);
         }
         Ok(bytes_moved)
     }

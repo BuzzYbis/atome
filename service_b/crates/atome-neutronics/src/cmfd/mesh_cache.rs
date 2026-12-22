@@ -298,7 +298,9 @@ pub(super) fn precompute_scatter_and_chi(
             scatter_and_chi_state(xs, group_map, s, sc, su, ch);
         }
     };
-    if ns * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+    if ns * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS
+        && rayon::current_thread_index().is_none()
+    {
         state_sc
             .par_chunks_mut(sc_stride)
             .zip(state_su.par_chunks_mut(su_stride))
@@ -324,7 +326,9 @@ pub(super) fn precompute_scatter_and_chi(
         su.copy_from_slice(&state_su[s * su_stride..(s + 1) * su_stride]);
         ch.copy_from_slice(&state_ch[s * gc..(s + 1) * gc]);
     };
-    if nc * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+    if nc * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS
+        && rayon::current_thread_index().is_none()
+    {
         scat_col
             .par_chunks_mut(sc_stride)
             .zip(sum_s_unw.par_chunks_mut(su_stride))
@@ -351,7 +355,9 @@ pub(super) fn expand_state_array_par(
     state_arr: &[f64],
     ng: usize,
 ) -> Vec<f64> {
-    if xs.n_cells * ng < PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+    if xs.n_cells * ng < PRECOMPUTE_PAR_MIN_CELL_GROUPS
+        || rayon::current_thread_index().is_some()
+    {
         return xs.expand_state_array(state_arr, ng);
     }
     let mut out = vec![0.0_f64; xs.n_cells * ng];
@@ -477,7 +483,9 @@ pub(super) fn cif_face_conductances(
         }
         valid
     };
-    let valid = if tau0.len() >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+    let valid = if tau0.len() >= PRECOMPUTE_PAR_MIN_CELL_GROUPS
+        && rayon::current_thread_index().is_none()
+    {
         tau0.par_chunks_mut(ng).zip(cif_fine.par_iter()).all(member)
     } else {
         tau0.chunks_mut(ng).zip(cif_fine).all(member)
@@ -745,7 +753,9 @@ impl CmfdMeshCache {
             }
             Ok(())
         };
-        if n_bnd * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS {
+        if n_bnd * ng >= PRECOMPUTE_PAR_MIN_CELL_GROUPS
+            && rayon::current_thread_index().is_none()
+        {
             // Every face is computed alone; the first error in face order is reported.
             let faces: Vec<Result<(), NeutronicsError>> = out
                 .par_chunks_mut(ng)
