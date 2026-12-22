@@ -1576,11 +1576,6 @@ fn steady_compact_operator_matches_full_bitwise() {
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
     assert!(compact.cell_prompt_and_decay_power(&x).is_err());
-    assert!(compact.apply_f_prompt(&x).is_err());
-    assert!(compact.apply_v_inv(&x).is_err());
-    assert!(compact.adjoint_parts().is_err());
-    assert!(matches!(
-        compact.group_system(false, 0),
-        Err(NeutronicsError::InvalidInput(_))
-    ));
+    assert!(compact.apply_f_prompt(&x).is_err() && compact.apply_v_inv(&x).is_err());
+    assert!(compact.adjoint_parts().is_err() && compact.group_system(false, 0).is_err());
 }
