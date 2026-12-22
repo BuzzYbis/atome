@@ -927,7 +927,9 @@ impl GpuSp3SessionCache {
         let dof_g = op.dof_per_group();
         let reuse_op = self.adjoint == adjoint
             && self.cached.as_ref().is_some_and(|c| {
-                c.precond == self.precond && c.matches_multigroup(op, adjoint)
+                c.precond == self.precond
+                    && !matches!(c.storage, CachedBsrStorage::SharedBaseFollower)
+                    && c.matches_multigroup(op, adjoint)
             });
 
         if reuse_op {
