@@ -609,8 +609,62 @@ fn interp_anchor_guess(
     (FluxVec(flux), k)
 }
 
-/// Shared-base GPU S-curve driver (`n <= MAX_BATCH` single batch by default; 4-anchor +
-/// piecewise-linear warm Batch 2 when `n > MAX_BATCH` or `ATOME_SCURVE_TWOBATCH=1`).
+/// Shared-base GPU S-curve batching mode chosen from available VRAM and point count.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScurveSharedBaseMode {
+    /// All `n` points in one shared-base batch (`<= MAX_BATCH`, fastest on `>= 32 GB` GPUs).
+    SingleBatch,
+    /// 4-anchor cold batch + `(n - 4)` warm batch reusing lane 0's resident matrix (`24 GB` L4).
+    TwoBatch,
+    /// Device memory too small even for `(n - 4)` shared-base lanes (`16 GB` T4): use tiled `GpuBatchedPoints`.
+    FallbackTiled,
+}
+
+/// Conservative VRAM estimate `[bytes]` for a shared-base `CompactSp3` batch of `lanes` lanes.
+/// Calibrated against measured `18.25 GiB` (17 lanes, `220,560 x 33G` on L4).
+#[cfg(any(feature = "cuda", test))]
+fn est_shared_base_vram_bytes(n_cells: usize, n_groups: usize, lanes: usize) -> usize {
+    let cg = n_cells.saturating_mul(n_groups);
+    let base = cg.saturating_mul(80).saturating_add(512_usize << 20);
+    let per_lane = cg.saturating_mul(140);
+    base.saturating_add(per_lane.saturating_mul(lanes))
+}
+
+/// Selects single-batch, 4-anchor two-batch, or tiled fallback from free device VRAM.
+#[cfg(any(feature = "cuda", test))]
+fn scurve_shared_base_mode(
+    n_cells: usize,
+    n_groups: usize,
+    n_points: usize,
+    free_bytes: usize,
+    warm: bool,
+    force_two_batch: bool,
+) -> ScurveSharedBaseMode {
+    let usable = (free_bytes / 10).saturating_mul(9);
+    let max_b = atome_kernel::batch_layout::MAX_BATCH;
+    let single_fits = n_points <= max_b
+        && est_shared_base_vram_bytes(n_cells, n_groups, n_points) <= usable;
+    if (!force_two_batch || !warm || n_points < 6) && single_fits {
+        return ScurveSharedBaseMode::SingleBatch;
+    }
+    let tail = n_points.saturating_sub(4);
+    if warm
+        && n_points >= 6
+        && tail <= max_b
+        && est_shared_base_vram_bytes(n_cells, n_groups, tail) <= usable
+    {
+        return ScurveSharedBaseMode::TwoBatch;
+    }
+    if single_fits {
+        ScurveSharedBaseMode::SingleBatch
+    } else {
+        ScurveSharedBaseMode::FallbackTiled
+    }
+}
+
+/// Shared-base GPU S-curve driver (`SingleBatch` on `>= 32 GB` GPUs; 4-anchor +
+/// piecewise-linear warm `TwoBatch` on `24 GB` L4 or when `ATOME_SCURVE_TWOBATCH=1`).
 /// Assembles only ONE full base `CompactSp3` operator on host, skips redundant per-lane uploads
 /// and validation, reuses lane 0's resident base operator across Batch 1 & Batch 2, and emits
 /// `scurve_stage_timings.csv`.
@@ -618,6 +672,10 @@ fn interp_anchor_guess(
 #[allow(
     clippy::too_many_lines,
     reason = "coordinates single-base assembly, 4-anchor batch, interpolation, warm batch 2, and stage telemetry"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "threads output dir, CUDA context, problem, precision, insertions, multipliers, warm flag, and VRAM mode"
 )]
 fn solve_scurve_batched_gpu_shared_base(
     out_dir: &Path,
@@ -627,6 +685,7 @@ fn solve_scurve_batched_gpu_shared_base(
     insertions: &[f64],
     ones: &[f64],
     warm: bool,
+    sb_mode: ScurveSharedBaseMode,
 ) -> Result<(Vec<PointState>, usize, usize), String> {
     use atome_neutronics::{
         BatchedStageTimings, solve_eigenvalue_cmfd_resident_batched_shared_base,
@@ -663,10 +722,7 @@ fn solve_scurve_batched_gpu_shared_base(
         }
     };
 
-    let force_two_batch =
-        std::env::var("ATOME_SCURVE_TWOBATCH").is_ok_and(|v| v.trim() == "1");
-    let single_batch = !force_two_batch && n <= atome_kernel::batch_layout::MAX_BATCH;
-    if single_batch || !warm || n < 6 {
+    if matches!(sb_mode, ScurveSharedBaseMode::SingleBatch) || !warm || n < 6 {
         let xs_refs: Vec<&MacroXsField> = xs_all.iter().collect();
         let guesses = vec![None; n];
         let t_b = Instant::now();
@@ -913,6 +969,87 @@ fn solve_scurve_batched_gpu_shared_base(
     Ok((finalized, tail_len, peak_bytes))
 }
 
+/// Runs the independent + VRAM-aware shared-base (or tiled fallback) CUDA S-curve passes.
+#[cfg(feature = "cuda")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "threads S-curve output directory, core problem, precision, insertions, jobs, backend, and lane cap"
+)]
+fn run_scurve_shared_base_cuda(
+    out_dir: &Path,
+    problem: &SpxCoreProblem,
+    prec33: &SimPrecision,
+    insertions: &[f64],
+    ones: &[f64],
+    jobs: &[PointJob<'_>],
+    backend: &mut ComputeBackend,
+    lanes: usize,
+) -> Result<TwoPasses, String> {
+    let n = insertions.len();
+    let warm =
+        n > 1 && std::env::var("ATOME_SCURVE_COLD").map_or(true, |v| v.trim() != "1");
+    let t_ind = Instant::now();
+    let mut ind_solver = crate::bepu::ensemble::GpuPoints {
+        backend: &mut *backend,
+    };
+    let independent = solve_points_with_optional_warm_seed(
+        &mut ind_solver,
+        problem,
+        prec33,
+        jobs,
+        warm,
+        true,
+    )?;
+    let independent_s = t_ind.elapsed().as_secs_f64();
+    let ComputeBackend::Cuda(ctx) = backend else {
+        return Err("CUDA backend expected".to_owned());
+    };
+    ctx.sp3_cache.clear();
+    let force_two_batch =
+        std::env::var("ATOME_SCURVE_TWOBATCH").is_ok_and(|v| v.trim() == "1");
+    let free_bytes = ctx
+        .rt
+        .context()
+        .mem_get_info()
+        .map_or(usize::MAX, |(free, _)| free);
+    let sb_mode = scurve_shared_base_mode(
+        problem.n_cells(),
+        SPX33_GROUPS,
+        n,
+        free_bytes,
+        warm,
+        force_two_batch,
+    );
+    let t_bat = Instant::now();
+    let (batched, bat_lanes, peak) =
+        if matches!(sb_mode, ScurveSharedBaseMode::FallbackTiled) {
+            let mut gpu = crate::bepu::ensemble::GpuBatchedPoints {
+                ctx: &*ctx,
+                lanes,
+                last_lanes: 0,
+                peak_used_bytes: 0,
+            };
+            let pts = solve_points_with_optional_warm_seed(
+                &mut gpu, problem, prec33, jobs, warm, false,
+            )?;
+            (pts, gpu.last_lanes(), gpu.peak_used_bytes)
+        } else {
+            solve_scurve_batched_gpu_shared_base(
+                out_dir, ctx, problem, prec33, insertions, ones, warm, sb_mode,
+            )?
+        };
+    let batched_s = t_bat.elapsed().as_secs_f64();
+    ctx.note_used_vram(peak);
+    Ok(TwoPasses {
+        independent,
+        independent_s,
+        batched,
+        batched_s,
+        lanes: bat_lanes,
+        peak_vram_bytes: peak,
+    })
+}
+
 /// Solves the S-curve of `problem` on `n_points` insertions twice on `backend` (independently,
 /// then as batches of at most `lanes`), and writes `scurve.csv`, `scurve_summary.csv` and
 /// `scurve.svg` into `out_dir`.
@@ -945,51 +1082,21 @@ pub(crate) fn run_scurve_stage(
     let mut prec33 = prec.clone();
     prec33.eigen_tol = spx33_tol(prec);
     #[cfg(feature = "cuda")]
-    let warm =
-        n > 1 && std::env::var("ATOME_SCURVE_COLD").map_or(true, |v| v.trim() != "1");
-    #[cfg(feature = "cuda")]
     let two = if matches!(backend, ComputeBackend::Cuda(_))
         && atome_cuda::gpu_shared_base_enabled()
         && atome_cuda::gpu_compact_sp3_enabled()
         && n >= 6
     {
-        let t_ind = Instant::now();
-        let mut ind_solver = crate::bepu::ensemble::GpuPoints {
-            backend: &mut *backend,
-        };
-        let independent = solve_points_with_optional_warm_seed(
-            &mut ind_solver,
-            problem,
-            &prec33,
-            &jobs,
-            warm,
-            true,
-        )?;
-        let independent_s = t_ind.elapsed().as_secs_f64();
-        let ComputeBackend::Cuda(ctx) = backend else {
-            return Err("CUDA backend expected".to_owned());
-        };
-        ctx.sp3_cache.clear();
-        let t_bat = Instant::now();
-        let (batched, bat_lanes, peak) = solve_scurve_batched_gpu_shared_base(
+        run_scurve_shared_base_cuda(
             out_dir,
-            ctx,
             problem,
             &prec33,
             &insertions,
             &ones,
-            warm,
-        )?;
-        let batched_s = t_bat.elapsed().as_secs_f64();
-        ctx.note_used_vram(peak);
-        TwoPasses {
-            independent,
-            independent_s,
-            batched,
-            batched_s,
-            lanes: bat_lanes,
-            peak_vram_bytes: peak,
-        }
+            &jobs,
+            backend,
+            lanes,
+        )?
     } else {
         solve_two_passes(problem, &prec33, &jobs, backend, lanes, true)?
     };
@@ -1640,5 +1747,40 @@ mod tests {
             assert!(k.is_finite() && (0.93..=0.98).contains(&k));
             assert!(f.0.iter().all(|&v| v.is_finite() && v > 0.0));
         }
+    }
+
+    #[test]
+    fn scurve_shared_base_mode_adapts_to_gpu_vram() {
+        let gib = |g: usize| g << 30;
+        // Full-core 220,560 x 33G, 21 points
+        assert_eq!(
+            scurve_shared_base_mode(220_560, 33, 21, gib(94), true, false),
+            ScurveSharedBaseMode::SingleBatch
+        );
+        assert_eq!(
+            scurve_shared_base_mode(220_560, 33, 21, gib(79), true, false),
+            ScurveSharedBaseMode::SingleBatch
+        );
+        assert_eq!(
+            scurve_shared_base_mode(220_560, 33, 21, gib(39), true, false),
+            ScurveSharedBaseMode::SingleBatch
+        );
+        assert_eq!(
+            scurve_shared_base_mode(220_560, 33, 21, gib(22), true, false),
+            ScurveSharedBaseMode::TwoBatch
+        );
+        assert_eq!(
+            scurve_shared_base_mode(220_560, 33, 21, gib(15), true, false),
+            ScurveSharedBaseMode::FallbackTiled
+        );
+        assert_eq!(
+            scurve_shared_base_mode(220_560, 33, 21, gib(94), true, true),
+            ScurveSharedBaseMode::TwoBatch
+        );
+        // Fast-tier Hex1 x 8L (7,352 x 33G) fits easily in 15 GiB T4
+        assert_eq!(
+            scurve_shared_base_mode(7_352, 33, 21, gib(15), true, false),
+            ScurveSharedBaseMode::SingleBatch
+        );
     }
 }

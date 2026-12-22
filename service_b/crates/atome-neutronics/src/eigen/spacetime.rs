@@ -78,30 +78,56 @@ impl MultiGroupOperator {
         out.preconds = std::sync::OnceLock::new();
         out.preconds_t = std::sync::OnceLock::new();
         if gamma_t > 0.0 {
+            if self.inv_vel.len() != nc * ng {
+                return Err(NeutronicsError::InvalidInput(
+                    "clone_time_shifted_sp3 requires expanded inv_vel (full operator)"
+                        .to_string(),
+                ));
+            }
             for g in 0..ng {
-                if let Some(Some(cp)) = out.compact.get_mut(g) {
-                    for (i, &vol) in volumes.iter().enumerate().take(nc) {
-                        let w = gamma_t * vol * out.inv_vel[i * ng + g];
-                        cp.diag[i][0] += w;
-                        cp.diag[i][1] += -2.0 * w;
-                        cp.diag[i][2] += -2.0 * w;
-                        cp.diag[i][3] += c22 * w;
+                match &mut out.within {
+                    super::operator::WithinGroupStorage::Full { ops, compact } => {
+                        if let Some(Some(cp)) = compact.get_mut(g) {
+                            for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                                let w = gamma_t * vol * out.inv_vel[i * ng + g];
+                                cp.diag[i][0] += w;
+                                cp.diag[i][1] += -2.0 * w;
+                                cp.diag[i][2] += -2.0 * w;
+                                cp.diag[i][3] += c22 * w;
+                            }
+                        }
+                        if let Some(WithinGroupOperator::Sp3(bsr)) = ops.get_mut(g) {
+                            for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                                let w = gamma_t * vol * out.inv_vel[i * ng + g];
+                                let col_u32 = usize_to_u32(i)?;
+                                let k = find_bsr_entry(
+                                    &bsr.indptr,
+                                    &bsr.indices,
+                                    i,
+                                    col_u32,
+                                )
+                                .ok_or_else(|| {
+                                    NeutronicsError::InvalidInput(format!(
+                                        "missing BSR diagonal ({i},{i}) in clone_time_shifted_sp3"
+                                    ))
+                                })?;
+                                bsr.blocks[k][0] += w;
+                                bsr.blocks[k][1] += -2.0 * w;
+                                bsr.blocks[k][2] += -2.0 * w;
+                                bsr.blocks[k][3] += c22 * w;
+                            }
+                        }
                     }
-                }
-                if let Some(WithinGroupOperator::Sp3(bsr)) = out.within_group.get_mut(g) {
-                    for (i, &vol) in volumes.iter().enumerate().take(nc) {
-                        let w = gamma_t * vol * out.inv_vel[i * ng + g];
-                        let col_u32 = usize_to_u32(i)?;
-                        let k = find_bsr_entry(&bsr.indptr, &bsr.indices, i, col_u32)
-                            .ok_or_else(|| {
-                                NeutronicsError::InvalidInput(format!(
-                                    "missing BSR diagonal ({i},{i}) in clone_time_shifted_sp3"
-                                ))
-                            })?;
-                        bsr.blocks[k][0] += w;
-                        bsr.blocks[k][1] += -2.0 * w;
-                        bsr.blocks[k][2] += -2.0 * w;
-                        bsr.blocks[k][3] += c22 * w;
+                    super::operator::WithinGroupStorage::SteadyCompact(cs) => {
+                        if let Some(cp) = cs.get_mut(g) {
+                            for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                                let w = gamma_t * vol * out.inv_vel[i * ng + g];
+                                cp.diag[i][0] += w;
+                                cp.diag[i][1] += -2.0 * w;
+                                cp.diag[i][2] += -2.0 * w;
+                                cp.diag[i][3] += c22 * w;
+                            }
+                        }
                     }
                 }
             }
@@ -270,8 +296,11 @@ impl MultiGroupOperator {
                     }
                 });
         }
+        let wg_ops = self
+            .within
+            .full_ops("restrict_space_time_residual_row0_cached")?;
         let phi_cell = &cache.phi_cell;
-        // Group-outer parallel streaming over within_group[g], r_g, and y_g.
+        // Group-outer parallel streaming over wg_ops[g], r_g, and y_g.
         let group_contribs: Vec<Vec<f64>> = (0..ng)
             .into_par_iter()
             .map(|g| {
@@ -284,7 +313,7 @@ impl MultiGroupOperator {
                     &[]
                 };
                 let mut acc_g = vec![0.0_f64; nc];
-                match &self.within_group[g] {
+                match &wg_ops[g] {
                     WithinGroupOperator::Sp3(bsr) => {
                         for (i, out) in acc_g.iter_mut().enumerate().take(nc) {
                             let (s, e) = csr_row_range(&bsr.indptr, i);
@@ -416,7 +445,7 @@ impl MultiGroupOperator {
         let eval_group = |g: usize, y_g: &mut [f64]| {
             let s = g * dof_g;
             let x_g = &x[s..s + dof_g];
-            matvec_within(&self.within_group[g], self.compact[g].as_ref(), x_g, y_g);
+            self.within.matvec_group(g, x_g, y_g);
             let ce_g = &chi_eff_g[g * nc..(g + 1) * nc];
             let tw_g = if has_time {
                 &time_w_g[g * nc..(g + 1) * nc]
@@ -603,7 +632,7 @@ impl MultiGroupOperator {
         let eval_group = |g: usize, y_g: &mut [f64]| {
             let s = g * dof_g;
             let x_g = &x[s..s + dof_g];
-            matvec_within(&self.within_group[g], self.compact[g].as_ref(), x_g, y_g);
+            self.within.matvec_group(g, x_g, y_g);
             for (i, &vol) in self.cell_volumes.iter().enumerate() {
                 if gamma_t > 0.0 {
                     let w = gamma_t * volumes[i] * self.inv_vel[i * ng + g];
@@ -759,14 +788,21 @@ impl MultiGroupOperator {
                 "invalid time-shifted preconditioner inputs".to_string(),
             ));
         }
+        let wg_ops = self.within.full_ops("build_time_shifted_m_precond")?;
         let ng = self.n_groups;
         let nc = self.n_cells;
+        if gamma_t > 0.0 && self.inv_vel.len() != nc * ng {
+            return Err(NeutronicsError::InvalidInput(
+                "build_time_shifted_m_precond requires expanded inv_vel (full operator)"
+                    .to_string(),
+            ));
+        }
         let c22 = if include_phi2_dt { 9.0 } else { 4.0 };
         let build_group = |g: usize| -> Result<
             (WithinGroupOperator, Option<CompactSp3>, WithinGroupPrecond),
             NeutronicsError,
         > {
-            let mut op_g = self.within_group[g].clone();
+            let mut op_g = wg_ops[g].clone();
             if gamma_t > 0.0 {
                 match &mut op_g {
                     WithinGroupOperator::Sp3(bsr) => {
@@ -862,11 +898,14 @@ impl MultiGroupOperator {
         if !max_phi.is_finite() || max_phi <= 0.0 {
             return Ok(None);
         }
-        let (indptr0, indices0): (&[u32], &[u32]) = match &self.within_group[0] {
+        let Ok(wg_ops) = self.within.full_ops("build_space_time_1g_cmfd") else {
+            return Ok(None);
+        };
+        let (indptr0, indices0): (&[u32], &[u32]) = match &wg_ops[0] {
             WithinGroupOperator::Sp3(b) => (&b.indptr, &b.indices),
             WithinGroupOperator::P1(c) => (&c.indptr, &c.indices),
         };
-        for wg in &self.within_group[1..] {
+        for wg in &wg_ops[1..] {
             let (ip, idx): (&[u32], &[u32]) = match wg {
                 WithinGroupOperator::Sp3(b) => (&b.indptr, &b.indices),
                 WithinGroupOperator::P1(c) => (&c.indptr, &c.indices),
@@ -921,7 +960,7 @@ impl MultiGroupOperator {
                 }
                 let mut v = 0.0_f64;
                 if is_sp3 {
-                    for (g, wg) in self.within_group.iter().enumerate() {
+                    for (g, wg) in wg_ops.iter().enumerate() {
                         if let WithinGroupOperator::Sp3(bsr) = wg {
                             let blk = bsr.blocks[k];
                             let p0h = phi_ref[g * dof_g + 2 * j];
@@ -930,7 +969,7 @@ impl MultiGroupOperator {
                         }
                     }
                 } else {
-                    for (g, wg) in self.within_group.iter().enumerate() {
+                    for (g, wg) in wg_ops.iter().enumerate() {
                         if let WithinGroupOperator::P1(csr) = wg {
                             v += csr.values[k] * phi_ref[g * dof_g + j];
                         }

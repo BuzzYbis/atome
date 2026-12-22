@@ -1575,7 +1575,25 @@ fn steady_compact_operator_matches_full_bitwise() {
             .zip(&fx_b)
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
-    assert!(compact.cell_prompt_and_decay_power(&x).is_err());
-    assert!(compact.apply_f_prompt(&x).is_err() && compact.apply_v_inv(&x).is_err());
+    assert_steady_compact_rejects_full_only(&compact, &x);
+}
+
+/// Checks that compact-only steady operators reject full-BSR and transient-only paths cleanly.
+fn assert_steady_compact_rejects_full_only(compact: &MultiGroupOperator, x: &[f64]) {
+    let vols = compact.cell_volumes();
+    assert!(compact.cell_prompt_and_decay_power(x).is_err());
+    assert!(compact.apply_f_prompt(x).is_err() && compact.apply_v_inv(x).is_err());
     assert!(compact.adjoint_parts().is_err() && compact.group_system(false, 0).is_err());
+    assert!(compact.clone_time_shifted_sp3(1.0, vols, false).is_err());
+    assert!(
+        compact
+            .build_time_shifted_precond(1.0, vols, false)
+            .is_err()
+    );
+    assert!(
+        compact
+            .build_space_time_1g_cmfd(1.0, vols, false, 1.0, &[], x)
+            .unwrap()
+            .is_none()
+    );
 }

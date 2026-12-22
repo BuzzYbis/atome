@@ -210,6 +210,96 @@ pub(super) fn solve_within_with_precond_into_slice(
 /// Shared `(indptr, indices)` cell-level CSR sparsity pattern.
 pub(super) type SharedCellCsr = (Arc<[u32]>, Arc<[u32]>);
 
+// - enumerations section                                                             - //
+
+/// Within-group matrix storage of a [`MultiGroupOperator`], making full-BSR vs.
+/// steady-compact invariants explicit at compile time so empty-`within_group` indexing
+/// cannot occur.
+#[derive(Clone, Debug)]
+pub(super) enum WithinGroupStorage {
+    /// Complete forward BSR/CSR matrices per group, paired with optional `CompactSp3` views.
+    Full {
+        ops: Vec<WithinGroupOperator>,
+        compact: Vec<Option<CompactSp3>>,
+    },
+    /// Steady-state forward `SP3` compact-only storage (omits full `2x2` BSR matrices).
+    SteadyCompact(Vec<CompactSp3>),
+}
+
+impl WithinGroupStorage {
+    // functions
+    /// Borrows full per-group operators, returning [`NeutronicsError::InvalidInput`] on
+    /// compact-only storage.
+    pub(super) fn full_ops(
+        &self,
+        caller: &str,
+    ) -> Result<&[WithinGroupOperator], NeutronicsError> {
+        match self {
+            Self::Full { ops, .. } => Ok(ops),
+            Self::SteadyCompact(_) => Err(NeutronicsError::InvalidInput(format!(
+                "{caller} requires full within-group BSR operator"
+            ))),
+        }
+    }
+
+    /// Borrows full per-group operators together with their optional `CompactSp3` forms.
+    pub(super) fn full_parts(
+        &self,
+        caller: &str,
+    ) -> Result<(&[WithinGroupOperator], &[Option<CompactSp3>]), NeutronicsError> {
+        match self {
+            Self::Full { ops, compact } => Ok((ops, compact)),
+            Self::SteadyCompact(_) => Err(NeutronicsError::InvalidInput(format!(
+                "{caller} requires full within-group BSR operator"
+            ))),
+        }
+    }
+
+    /// Returns group 0's CSR pattern when full operators are present.
+    pub(super) fn first_pattern(&self) -> Option<(&[u32], &[u32])> {
+        let Self::Full { ops, .. } = self else {
+            return None;
+        };
+        ops.first().map(|w| match w {
+            WithinGroupOperator::Sp3(m) => (m.indptr.as_slice(), m.indices.as_slice()),
+            WithinGroupOperator::P1(m) => (m.indptr.as_slice(), m.indices.as_slice()),
+        })
+    }
+
+    /// Borrows the compact `SP3` representation of group `g`, if present.
+    pub(super) fn compact_at(&self, g: usize) -> Option<&CompactSp3> {
+        match self {
+            Self::Full { compact, .. } => compact.get(g)?.as_ref(),
+            Self::SteadyCompact(cs) => cs.get(g),
+        }
+    }
+
+    /// Borrows the full `2x2` BSR `SP3` operator of group `g`, if present.
+    pub(super) fn sp3_bsr_at(&self, g: usize) -> Option<&Bsr2x2MatrixF64> {
+        let Self::Full { ops, .. } = self else {
+            return None;
+        };
+        match ops.get(g)? {
+            WithinGroupOperator::Sp3(m) => Some(m),
+            WithinGroupOperator::P1(_) => None,
+        }
+    }
+
+    /// Applies group `g`'s within-group operator `y_g = A_g * x_g` (compact preferred).
+    pub(super) fn matvec_group(&self, g: usize, x_g: &[f64], y_g: &mut [f64]) {
+        match self {
+            Self::Full { ops, compact } => {
+                if let Some(c) = compact[g].as_ref() {
+                    c.matvec(x_g, y_g);
+                } else {
+                    matvec_within(&ops[g], None, x_g, y_g);
+                }
+            }
+            Self::SteadyCompact(cs) => cs[g].matvec(x_g, y_g),
+        }
+    }
+}
+
 // - structures section                                                               - //
 
 /// Complete assembled multi-group forward and `C7`-transposed adjoint discrete operator (`M, F, M^T, F^T`).
@@ -226,11 +316,10 @@ pub struct MultiGroupOperator {
     /// Cell volumes in `cm^3`.
     pub cell_volumes: Vec<f64>,
     /// Cached cell-level sparsity pattern (`indptr`, `indices`) shared by all groups, populated
-    /// even for steady-compact operators whose `within_group` vec is empty.
+    /// even for steady-compact operators.
     pub(super) pattern_cell_csr: Option<SharedCellCsr>,
-    pub(super) within_group: Vec<WithinGroupOperator>,
-    /// Compact `SP3` product forms of `within_group` (`None` for `P1`).
-    pub(super) compact: Vec<Option<CompactSp3>>,
+    /// Within-group storage (`Full` BSR/CSR + optional compact, or `SteadyCompact`).
+    pub(super) within: WithinGroupStorage,
     /// `C7`-transposed adjoint parts, built on the first adjoint use: forward-only workloads
     /// (burnup, coupled TH, transients, perturbation solves) never pay for the transposes.
     pub(super) adjoint: OnceLock<AdjointParts>,
@@ -766,10 +855,7 @@ impl MultiGroupOperator {
         if let Some((ip, ix)) = self.pattern_cell_csr.as_ref() {
             return Some((ip.as_ref(), ix.as_ref()));
         }
-        self.within_group.first().map(|w| match w {
-            WithinGroupOperator::Sp3(m) => (m.indptr.as_slice(), m.indices.as_slice()),
-            WithinGroupOperator::P1(m) => (m.indptr.as_slice(), m.indices.as_slice()),
-        })
+        self.within.first_pattern()
     }
 
     /// Forward within-group preconditioners, factored on first use (thread-safe; a racing
@@ -777,16 +863,11 @@ impl MultiGroupOperator {
     pub(super) fn forward_preconds(
         &self,
     ) -> Result<&[WithinGroupPrecond], NeutronicsError> {
-        if self.within_group.is_empty() {
-            return Err(NeutronicsError::InvalidInput(
-                "forward_preconds requires full within-group BSR operator".to_string(),
-            ));
-        }
+        let ops = self.within.full_ops("forward_preconds")?;
         if let Some(p) = self.preconds.get() {
             return Ok(p);
         }
-        let built =
-            build_forward_preconds(&self.within_group, self.precond_kind, self.n_cells)?;
+        let built = build_forward_preconds(ops, self.precond_kind, self.n_cells)?;
         let _ = self.preconds.set(built);
         self.preconds.get().map(Vec::as_slice).ok_or_else(|| {
             NeutronicsError::NonConverged(
@@ -798,16 +879,11 @@ impl MultiGroupOperator {
     /// `C7`-transposed adjoint parts, built on first use (thread-safe; a racing duplicate build
     /// is discarded).
     pub(super) fn adjoint_parts(&self) -> Result<&AdjointParts, NeutronicsError> {
-        if self.within_group.is_empty() {
-            return Err(NeutronicsError::InvalidInput(
-                "adjoint_parts requires full within-group BSR operator".to_string(),
-            ));
-        }
+        let ops = self.within.full_ops("adjoint_parts")?;
         if let Some(a) = self.adjoint.get() {
             return Ok(a);
         }
-        let built =
-            AdjointParts::build(&self.within_group, &self.scat_flat, self.n_cells)?;
+        let built = AdjointParts::build(ops, &self.scat_flat, self.n_cells)?;
         let _ = self.adjoint.set(built);
         self.adjoint.get().ok_or_else(|| {
             NeutronicsError::NonConverged("adjoint operator cache unset".to_string())
@@ -822,11 +898,12 @@ impl MultiGroupOperator {
     /// # Errors
     /// Returns [`NeutronicsError`] if the transposed parts cannot be built.
     pub(crate) fn within_group_self_adjoint(&self) -> Result<bool, NeutronicsError> {
+        let ops = self.within.full_ops("within_group_self_adjoint")?;
         let adj = self.adjoint_parts()?;
         Ok(adj
             .within_group
             .iter()
-            .zip(&self.within_group)
+            .zip(ops)
             .all(|(t, f)| within_near_equal(f, t)))
     }
 
@@ -835,11 +912,12 @@ impl MultiGroupOperator {
     pub(super) fn adjoint_preconds(
         &self,
     ) -> Result<&[WithinGroupPrecond], NeutronicsError> {
+        let ops = self.within.full_ops("adjoint_preconds")?;
         if let Some(p) = self.preconds_t.get() {
             return Ok(p);
         }
         let built = build_adjoint_preconds(
-            &self.within_group,
+            ops,
             &self.adjoint_parts()?.within_group,
             self.forward_preconds()?,
             self.precond_kind,
@@ -950,59 +1028,64 @@ impl MultiGroupOperator {
         let mut sum_sq = 0.0_f64;
         for g in 0..self.n_groups {
             let pg = &phi[g * dof_g..(g + 1) * dof_g];
-            if let Some(wg) = self.within_group.get(g) {
-                match wg {
-                    WithinGroupOperator::Sp3(m) => {
-                        for i in 0..self.n_cells {
-                            let (s, e) = csr_row_range(&m.indptr, i);
-                            let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
-                            for k in s..e {
-                                let col = u32_to_usize(m.indices[k]);
-                                let x0 = pg[2 * col].abs();
-                                let x1 = pg[2 * col + 1].abs();
-                                let b = m.blocks[k];
-                                a0 += b[0].abs() * x0 + b[1].abs() * x1;
-                                a1 += b[2].abs() * x0 + b[3].abs() * x1;
+            match &self.within {
+                WithinGroupStorage::Full { ops, .. } => {
+                    let Some(wg) = ops.get(g) else { continue };
+                    match wg {
+                        WithinGroupOperator::Sp3(m) => {
+                            for i in 0..self.n_cells {
+                                let (s, e) = csr_row_range(&m.indptr, i);
+                                let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
+                                for k in s..e {
+                                    let col = u32_to_usize(m.indices[k]);
+                                    let x0 = pg[2 * col].abs();
+                                    let x1 = pg[2 * col + 1].abs();
+                                    let b = m.blocks[k];
+                                    a0 += b[0].abs() * x0 + b[1].abs() * x1;
+                                    a1 += b[2].abs() * x0 + b[3].abs() * x1;
+                                }
+                                sum_sq += a0 * a0 + a1 * a1;
                             }
-                            sum_sq += a0 * a0 + a1 * a1;
                         }
-                    }
-                    WithinGroupOperator::P1(m) => {
-                        for i in 0..self.n_cells {
-                            let (s, e) = csr_row_range(&m.indptr, i);
-                            let mut a0 = 0.0_f64;
-                            for k in s..e {
-                                let col = u32_to_usize(m.indices[k]);
-                                a0 += m.values[k].abs() * pg[col].abs();
+                        WithinGroupOperator::P1(m) => {
+                            for i in 0..self.n_cells {
+                                let (s, e) = csr_row_range(&m.indptr, i);
+                                let mut a0 = 0.0_f64;
+                                for k in s..e {
+                                    let col = u32_to_usize(m.indices[k]);
+                                    a0 += m.values[k].abs() * pg[col].abs();
+                                }
+                                sum_sq += a0 * a0;
                             }
-                            sum_sq += a0 * a0;
                         }
                     }
                 }
-            } else if let Some(Some(c)) = self.compact.get(g) {
-                let cv = c.as_view();
-                for i in 0..self.n_cells {
-                    let (s, e) = csr_row_range(cv.off_ptr, i);
-                    let m_split = u32_to_usize(cv.lower_end[i]);
-                    let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
-                    for k in s..m_split {
-                        let col = u32_to_usize(cv.off_cols[k]);
-                        let v = cv.off_vals[k];
-                        a0 += v[0].abs() * pg[2 * col].abs();
-                        a1 += v[1].abs() * pg[2 * col + 1].abs();
+                WithinGroupStorage::SteadyCompact(cs) => {
+                    let Some(c) = cs.get(g) else { continue };
+                    let cv = c.as_view();
+                    for i in 0..self.n_cells {
+                        let (s, e) = csr_row_range(cv.off_ptr, i);
+                        let m_split = u32_to_usize(cv.lower_end[i]);
+                        let (mut a0, mut a1) = (0.0_f64, 0.0_f64);
+                        for k in s..m_split {
+                            let col = u32_to_usize(cv.off_cols[k]);
+                            let v = cv.off_vals[k];
+                            a0 += v[0].abs() * pg[2 * col].abs();
+                            a1 += v[1].abs() * pg[2 * col + 1].abs();
+                        }
+                        let d = cv.diag[i];
+                        let x0 = pg[2 * i].abs();
+                        let x1 = pg[2 * i + 1].abs();
+                        a0 += d[0].abs() * x0 + d[1].abs() * x1;
+                        a1 += d[2].abs() * x0 + d[3].abs() * x1;
+                        for k in m_split..e {
+                            let col = u32_to_usize(cv.off_cols[k]);
+                            let v = cv.off_vals[k];
+                            a0 += v[0].abs() * pg[2 * col].abs();
+                            a1 += v[1].abs() * pg[2 * col + 1].abs();
+                        }
+                        sum_sq += a0 * a0 + a1 * a1;
                     }
-                    let d = cv.diag[i];
-                    let x0 = pg[2 * i].abs();
-                    let x1 = pg[2 * i + 1].abs();
-                    a0 += d[0].abs() * x0 + d[1].abs() * x1;
-                    a1 += d[2].abs() * x0 + d[3].abs() * x1;
-                    for k in m_split..e {
-                        let col = u32_to_usize(cv.off_cols[k]);
-                        let v = cv.off_vals[k];
-                        a0 += v[0].abs() * pg[2 * col].abs();
-                        a1 += v[1].abs() * pg[2 * col + 1].abs();
-                    }
-                    sum_sq += a0 * a0 + a1 * a1;
                 }
             }
         }
@@ -1104,7 +1187,6 @@ impl MultiGroupOperator {
                 })
                 .collect::<Result<Vec<_>, NeutronicsError>>()?
         };
-        let compact = compacts.into_iter().map(Some).collect();
         let scat_flat = StateScatter::build(xs)?;
         Ok(Self {
             mode: TransportMode::TransportSp3,
@@ -1113,8 +1195,7 @@ impl MultiGroupOperator {
             delayed_groups: i_del,
             cell_volumes: mesh.cell_volumes().to_vec(),
             pattern_cell_csr: Some((pattern.indptr_arc(), pattern.indices_arc())),
-            within_group: Vec::new(),
-            compact,
+            within: WithinGroupStorage::SteadyCompact(compacts),
             adjoint: OnceLock::new(),
             preconds: OnceLock::new(),
             preconds_t: OnceLock::new(),
@@ -1222,8 +1303,10 @@ impl MultiGroupOperator {
             delayed_groups: i_del,
             cell_volumes: mesh.cell_volumes().to_vec(),
             pattern_cell_csr: Some((pattern.indptr_arc(), pattern.indices_arc())),
-            within_group,
-            compact,
+            within: WithinGroupStorage::Full {
+                ops: within_group,
+                compact,
+            },
             adjoint: OnceLock::new(),
             preconds,
             preconds_t: OnceLock::new(),
@@ -1371,21 +1454,13 @@ impl MultiGroupOperator {
         if self.n_groups >= 4 && self.n_cells >= 256 {
             y.par_chunks_mut(dof_g).enumerate().for_each(|(g, y_g)| {
                 let s = g * dof_g;
-                if let Some(c) = self.compact[g].as_ref() {
-                    c.matvec(&x[s..s + dof_g], y_g);
-                } else {
-                    matvec_within(&self.within_group[g], None, &x[s..s + dof_g], y_g);
-                }
+                self.within.matvec_group(g, &x[s..s + dof_g], y_g);
             });
         } else {
             for g in 0..self.n_groups {
                 let s = g * dof_g;
                 let e = s + dof_g;
-                if let Some(c) = self.compact[g].as_ref() {
-                    c.matvec(&x[s..e], &mut y[s..e]);
-                } else {
-                    matvec_within(&self.within_group[g], None, &x[s..e], &mut y[s..e]);
-                }
+                self.within.matvec_group(g, &x[s..e], &mut y[s..e]);
             }
         }
         if !self.scat_flat.is_empty() {
@@ -2093,13 +2168,14 @@ impl MultiGroupOperator {
             })?;
             (op, compact, precond)
         } else {
+            let (ops, compacts) = self.within.full_parts("group_system")?;
             let preconds = self.forward_preconds()?;
-            let op = self.within_group.get(g).ok_or_else(|| {
+            let op = ops.get(g).ok_or_else(|| {
                 NeutronicsError::InvalidInput(format!(
                     "forward group {g} missing within-group operator"
                 ))
             })?;
-            let compact = self.compact.get(g).and_then(Option::as_ref);
+            let compact = compacts.get(g).and_then(Option::as_ref);
             let precond = preconds.get(g).ok_or_else(|| {
                 NeutronicsError::InvalidInput(format!(
                     "forward group {g} missing preconditioner"
@@ -2313,10 +2389,7 @@ impl MultiGroupOperator {
     /// Read-only access to the within-group `SP3` 2x2 BSR operator for energy group `g`.
     #[must_use]
     pub fn within_group_sp3_bsr(&self, g: usize) -> Option<&Bsr2x2MatrixF64> {
-        match self.within_group.get(g)? {
-            WithinGroupOperator::Sp3(m) => Some(m),
-            WithinGroupOperator::P1(_) => None,
-        }
+        self.within.sp3_bsr_at(g)
     }
 
     /// Read-only access to the `C7`-transposed within-group `SP3` 2x2 BSR operator for group `g`.
@@ -2337,7 +2410,7 @@ impl MultiGroupOperator {
     /// Read-only zero-copy view of the `C18`-validated compact `SP3` operator for group `g`.
     #[must_use]
     pub fn within_group_sp3_compact(&self, g: usize) -> Option<CompactSp3View<'_>> {
-        self.compact.get(g)?.as_ref().map(CompactSp3::as_view)
+        self.within.compact_at(g).map(CompactSp3::as_view)
     }
 
     /// Read-only zero-copy view of the `C7`-transposed, `C18`-validated compact `SP3` operator
