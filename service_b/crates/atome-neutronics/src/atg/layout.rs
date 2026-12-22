@@ -172,7 +172,8 @@ impl AtgLayoutOptimizer {
 
         let predicted_ratio =
             usize_to_f64(best_params) / usize_to_f64(dense_params.max(1));
-        let accepted = predicted_ratio <= ANTI_BLOAT_RATIO_CAP;
+        let accepted =
+            atome_kernel::atg_layout::passes_anti_bloat_ratio(best_params, dense_params);
         let reject_reason = if accepted {
             None
         } else {
@@ -353,9 +354,10 @@ impl TtTensor {
     /// Returns `true` iff the realized TT parameter count satisfies [`ANTI_BLOAT_RATIO_CAP`].
     #[must_use]
     pub fn passes_anti_bloat(&self) -> bool {
-        let ratio =
-            usize_to_f64(self.num_params()) / usize_to_f64(self.dense_params().max(1));
-        ratio <= ANTI_BLOAT_RATIO_CAP
+        atome_kernel::atg_layout::passes_anti_bloat_ratio(
+            self.num_params(),
+            self.dense_params(),
+        )
     }
 
     /// Contracts all TT cores back into a dense row-major tensor in original mode order.
@@ -397,35 +399,19 @@ impl TtTensor {
 
 // - functions section                                                                - //
 
-/// Checked product of tensor mode extents.
+/// Checked product of tensor mode extents (`C42`).
 pub(crate) fn checked_product(dims: &[usize]) -> Result<usize, NeutronicsError> {
-    let mut prod = 1_usize;
-    for &d in dims {
-        if d == 0 {
-            return Err(NeutronicsError::InvalidInput(
-                "tensor dimensions must all be >= 1".to_owned(),
-            ));
-        }
-        prod = prod.checked_mul(d).ok_or_else(|| {
-            NeutronicsError::InvalidInput("tensor size overflow".to_owned())
-        })?;
-    }
-    Ok(prod)
+    atome_kernel::atg_layout::checked_tensor_len(dims).ok_or_else(|| {
+        NeutronicsError::InvalidInput(
+            "tensor dimensions must be 1..=16 positive extents without size overflow"
+                .to_owned(),
+        )
+    })
 }
 
-/// Returns `true` iff `perm` is a bijection on `0..d`.
+/// Returns `true` iff `perm` is a bijection on `0..d` (`C42`).
 fn valid_perm(perm: &[usize], d: usize) -> bool {
-    if perm.len() != d {
-        return false;
-    }
-    let mut seen = vec![false; d];
-    for &p in perm {
-        if p >= d || seen[p] {
-            return false;
-        }
-        seen[p] = true;
-    }
-    true
+    atome_kernel::atg_layout::validate_mode_perm(perm, d)
 }
 
 /// Converts a bitmask into sorted mode indices.

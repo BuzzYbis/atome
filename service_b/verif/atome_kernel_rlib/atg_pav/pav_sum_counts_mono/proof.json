@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pav_sum_counts_mono": { "prover": "alt-ergo", "time": 0.015 }
+    }
+  }
+}

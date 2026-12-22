@@ -102,6 +102,9 @@ pub(super) enum CachedBsrStorage {
         d_inv: DevDiagInvSingle,
         host_vals: Vec<Vec<f64>>,
     },
+    /// Follower lane in shared-base `CompactSp3` overlay batching: stores metadata only and
+    /// reuses lane 0's full matrices and `f32` inverse diagonals through the overlay kernels.
+    SharedBaseFollower,
 }
 
 // - structures section                                                               - //
@@ -276,6 +279,70 @@ impl CachedBsrOperator {
                 d_inv: DevDiagInvAll::F32(vec![d_inv]),
             },
             upload_bytes,
+        })
+    }
+
+    /// Creates a lightweight metadata-only [`CachedBsrOperator`] for follower lanes `1..n` in
+    /// shared-base `CompactSp3` overlay batching, avoiding duplicate VRAM allocations for
+    /// `d_vals`, `d_inv`, and pattern arrays.
+    pub(super) fn from_multigroup_follower(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+        precond: PrecondPrecision,
+    ) -> Result<Self, CudaError> {
+        let ng = op.n_groups;
+        let n_cells = op.n_cells;
+        let compacts =
+            validate_multigroup_compact(op, adjoint, n_cells)?.ok_or_else(|| {
+                CudaError::InvalidInput(
+                    "shared-base follower lane requires CompactSp3 views".to_owned(),
+                )
+            })?;
+        let c0 = compacts[0];
+        let n_off = c0.off_cols.len();
+        let nnz_blocks = n_cells.saturating_add(n_off);
+        let (host_rp, host_ci) = if let Some((rp, ci)) = op.cell_pattern() {
+            (rp.to_vec(), ci.to_vec())
+        } else {
+            let b0 = group_bsr_required(op, adjoint, 0)?;
+            (b0.indptr.clone(), b0.indices.clone())
+        };
+        let (rp_hash, ci_hash) = hash_u32_pattern(&host_rp, &host_ci);
+        let d_dummy = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy rp: {e:?}")))?;
+        let d_ci = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy ci: {e:?}")))?;
+        let d_off_ptr = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy off_ptr: {e:?}")))?;
+        let d_lower_end = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy lower_end: {e:?}")))?;
+        let d_off_cols = stream
+            .alloc_zeros::<i32>(1)
+            .map_err(|e| CudaError::Device(format!("follower dummy off_cols: {e:?}")))?;
+        Ok(Self {
+            n_cells,
+            n_groups: ng,
+            nnz_blocks,
+            precond,
+            rp_hash,
+            ci_hash,
+            host_rp,
+            host_ci,
+            d_rp: d_dummy,
+            d_ci,
+            compact: Some(CompactPattern {
+                n_off,
+                d_off_ptr,
+                d_lower_end,
+                d_off_cols,
+            }),
+            storage: CachedBsrStorage::SharedBaseFollower,
+            upload_bytes: 0,
         })
     }
 
@@ -638,6 +705,12 @@ impl CachedBsrOperator {
                     }
                 }
             }
+            CachedBsrStorage::SharedBaseFollower => {
+                return Err(CudaError::InvalidInput(
+                    "cannot update full BSR values on a SharedBaseFollower lane"
+                        .to_owned(),
+                ));
+            }
         }
         Ok(uploaded)
     }
@@ -734,6 +807,9 @@ impl CachedBsrOperator {
                     compact: compact_ref,
                 })
             }
+            CachedBsrStorage::SharedBaseFollower => Err(CudaError::InvalidInput(
+                "cannot call prepare_group on a SharedBaseFollower lane".to_owned(),
+            )),
         }
     }
 }
@@ -879,6 +955,46 @@ impl GpuSp3SessionCache {
             self.dedup = Some(d);
         }
 
+        if self.ws.as_ref().is_none_or(|w| w.x.len() != dof_g) {
+            self.ws = Some(GpuGroupPcgWorkspace::new(stream, dof_g)?);
+        }
+        if self
+            .cmfd_bufs
+            .as_ref()
+            .is_none_or(|b| b.n_cells != op.n_cells || b.n_groups != op.n_groups)
+        {
+            self.cmfd_bufs = None;
+            self.cmfd_bufs =
+                Some(GpuCmfdBuffers::new(stream, op.n_cells, op.n_groups, dof_g)?);
+        }
+        Ok(bytes_moved)
+    }
+
+    /// Prepares a follower lane in shared-base `CompactSp3` overlay mode: allocates only
+    /// per-lane PCG workspace, sweep buffers, and deduplicated scatter tables, skipping full
+    /// `d_vals` / `d_inv` matrix uploads.
+    pub(super) fn prepare_for_multigroup_follower(
+        &mut self,
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        op: &MultiGroupOperator,
+        adjoint: bool,
+    ) -> Result<usize, CudaError> {
+        let mut bytes_moved = 0_usize;
+        let dof_g = op.dof_per_group();
+        self.cached = None;
+        self.dedup = None;
+        let c = CachedBsrOperator::from_multigroup_follower(
+            stream,
+            op,
+            adjoint,
+            self.precond,
+        )?;
+        self.cached = Some(c);
+        self.adjoint = adjoint;
+        if let Some(d) = GpuDedupScatter::from_op(stream, op, adjoint)? {
+            bytes_moved = bytes_moved.saturating_add(d.upload_bytes);
+            self.dedup = Some(d);
+        }
         if self.ws.as_ref().is_none_or(|w| w.x.len() != dof_g) {
             self.ws = Some(GpuGroupPcgWorkspace::new(stream, dof_g)?);
         }

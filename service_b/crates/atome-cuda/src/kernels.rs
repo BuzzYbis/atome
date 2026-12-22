@@ -195,6 +195,14 @@ pub struct GpuKernelLibrary {
     pub sp3_compact_pcg_init_res_precond_lanes_f32_f64: cudarc::driver::CudaFunction,
     /// Lane-batched compact `SP3` fused `SpMV` + `<p, A p>` reduction + `alpha` update.
     pub sp3_compact_spmv_dot_alpha_lanes_f64: cudarc::driver::CudaFunction,
+    /// Shared-base `K=4` register-tiled compact `SP3` PCG init residual + `f32` preconditioner.
+    pub sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64:
+        cudarc::driver::CudaFunction,
+    /// Shared-base `K=4` register-tiled compact `SP3` fused `SpMV` + `<p, A p>` + `alpha`.
+    pub sp3_compact_shared_base_spmv_dot_alpha_lanes_f64: cudarc::driver::CudaFunction,
+    /// Shared-base `K=4` register-tiled PCG `x`/`r` update + `f32` precond + `beta`.
+    pub sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64:
+        cudarc::driver::CudaFunction,
     /// Core-wide 117,493-pin power reconstruction kernel.
     pub sp3_reconstruct_pins_f64: cudarc::driver::CudaFunction,
     /// Chunked batched `CRAM-16` `IPF` depletion kernel.
@@ -510,6 +518,18 @@ impl GpuKernelLibrary {
             sp3_compact_spmv_dot_alpha_lanes_f64: load_fn(
                 &m_sp3,
                 "sp3_compact_spmv_dot_alpha_lanes_f64",
+            )?,
+            sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64",
+            )?,
+            sp3_compact_shared_base_spmv_dot_alpha_lanes_f64: load_fn(
+                &m_sp3,
+                "sp3_compact_shared_base_spmv_dot_alpha_lanes_f64",
+            )?,
+            sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64: load_fn(
+                &m_sp3,
+                "sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64",
             )?,
             sp3_reconstruct_pins_f64: load_fn(&m_sp3, "sp3_reconstruct_pins_f64")?,
             cram16_batched_ipf_f64: load_fn(&m_cram, "cram16_batched_ipf_f64")?,

@@ -245,6 +245,12 @@ pub(crate) struct Deplete3dOpts {
     pub fast: bool,
     /// NEM convergence tier (`--tol precision|basic`; the FVM solver keeps its own tolerances).
     pub tol: SolverTolTier,
+    /// Use CUDA GPU backend (`--backend gpu`; requires `--features cuda`).
+    pub use_gpu: bool,
+    /// CUDA device ordinal (`--device N`, default `0`).
+    pub device: usize,
+    /// NVRTC PTX disk cache directory (`--ptx-cache <dir>`).
+    pub ptx_cache: PathBuf,
 }
 
 impl Default for Deplete3dOpts {
@@ -262,6 +268,9 @@ impl Default for Deplete3dOpts {
             pin_shells: (12, 4),
             fast: false,
             tol: SolverTolTier::Precision,
+            use_gpu: false,
+            device: 0,
+            ptx_cache: default_ptx_cache_dir(),
         }
     }
 }
@@ -353,6 +362,12 @@ pub(crate) struct Transient3dOpts {
     pub pin_shells: (usize, usize),
     /// Fast smoke mode flag.
     pub fast: bool,
+    /// Use CUDA GPU backend (`--backend gpu`; requires `--features cuda`).
+    pub use_gpu: bool,
+    /// CUDA device ordinal (`--device N`, default `0`).
+    pub device: usize,
+    /// NVRTC PTX disk cache directory (`--ptx-cache <dir>`).
+    pub ptx_cache: PathBuf,
 }
 
 impl Default for Transient3dOpts {
@@ -367,6 +382,9 @@ impl Default for Transient3dOpts {
             t_end_s: 100.0,
             pin_shells: (12, 4),
             fast: false,
+            use_gpu: false,
+            device: 0,
+            ptx_cache: default_ptx_cache_dir(),
         }
     }
 }
@@ -441,6 +459,90 @@ pub(crate) struct Transient3dBenchSummary {
 
 // - functions section                                                                - //
 /// Parses `--subdivision` labels (`hex1`, `tri1`, `tri2`) into `HexSubdivision`.
+/// Resolves the default NVRTC PTX disk cache directory (`ATOME_PTX_CACHE_DIR` or `export/ptx_cache`).
+fn default_ptx_cache_dir() -> PathBuf {
+    std::env::var_os("ATOME_PTX_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("export/ptx_cache"), PathBuf::from)
+}
+
+/// Initializes CPU or CUDA [`ComputeBackend`] from CLI options.
+fn init_driver_backend(
+    use_gpu: bool,
+    device: usize,
+    ptx_cache: &Path,
+) -> Result<ComputeBackend, String> {
+    if !use_gpu {
+        return Ok(ComputeBackend::Cpu);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let mut be = ComputeBackend::Cuda(crate::backend::CudaBackendCtx::init(
+            device, ptx_cache,
+        )?);
+        be.begin_stage();
+        Ok(be)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (device, ptx_cache);
+        Err("GPU backend requested (--backend gpu) in a non-CUDA build; rebuild with --no-default-features --features cuda".to_owned())
+    }
+}
+
+/// Advances all depletion zones by `dt_s`: uses GPU batched `CRAM-16` when running on CUDA with
+/// compact chains (`n_nuclides <= 64`) and CPU sparse AMD `CRAM-16` otherwise.
+fn deplete_zones_backend(
+    mats: &[CsrMatrixF64],
+    zone_states: &[Vec<f64>],
+    dt_s: f64,
+    cram_cfg: CramConfig,
+    ordering: &SymbolicOrdering,
+    n_nuclides: usize,
+    backend: &mut ComputeBackend,
+) -> Result<Vec<Vec<f64>>, String> {
+    #[cfg(feature = "cuda")]
+    if let ComputeBackend::Cuda(ctx) = backend
+        && n_nuclides <= 64
+        && let Some(m0) = mats.first()
+    {
+        let row_ptr: Vec<i32> = m0
+            .indptr
+            .iter()
+            .map(|&v| i32::try_from(v))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "CRAM row_ptr i32 overflow".to_owned())?;
+        let col_idx: Vec<i32> = m0
+            .indices
+            .iter()
+            .map(|&v| i32::try_from(v))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "CRAM col_idx i32 overflow".to_owned())?;
+        let zone_vals: Vec<&[f64]> = mats.iter().map(|m| m.values.as_slice()).collect();
+        let init_refs: Vec<&[f64]> = zone_states.iter().map(Vec::as_slice).collect();
+        let dts = vec![dt_s; mats.len()];
+        let eng = atome_cuda::GpuCram16Engine::new(&ctx.rt, &ctx.lib);
+        let res = eng
+            .deplete_batched_shared_csr(
+                n_nuclides,
+                &row_ptr,
+                &col_idx,
+                &zone_vals,
+                &dts,
+                &init_refs,
+                cram_cfg.m_sub,
+                cram_cfg.clamp_negative,
+            )
+            .map_err(|e| format!("GPU batched CRAM-16: {e:?}"))?;
+        ctx.record_bytes(res.bytes_moved);
+        return Ok(res.n_final_zones);
+    }
+    let _ = (n_nuclides, backend);
+    let res = deplete_zones_parallel(mats, zone_states, dt_s, cram_cfg, Some(ordering))
+        .map_err(|e| format!("CPU CRAM-16: {e:?}"))?;
+    Ok(res.into_iter().map(|(n, _)| n).collect())
+}
+
 fn parse_subdivision(label: &str) -> Result<HexSubdivision, String> {
     match label.to_ascii_lowercase().as_str() {
         "hex1" => Ok(HexSubdivision::Hex1),
@@ -1476,7 +1578,10 @@ fn solve_deplete_3d_coupled_state(
         max_outer: 120,
         ..EigenConfig::default()
     };
-    let cmfd_cfg = CmfdConfig::default();
+    let cmfd_cfg = CmfdConfig {
+        spatial_block: mesh.base_2d().cells_per_hex(),
+        ..CmfdConfig::default()
+    };
 
     let mut keff = 1.0_f64;
     let mut phi_norm = FluxVec(Vec::new());
@@ -1531,6 +1636,28 @@ fn solve_deplete_3d_coupled_state(
         let t1 = Instant::now();
         let (k_sol, flux_raw) = match opts.solver {
             Deplete3dSolver::Fvm => {
+                #[cfg(feature = "cuda")]
+                let op = if matches!(backend, ComputeBackend::Cuda(_))
+                    && atome_cuda::gpu_compact_sp3_enabled()
+                {
+                    MultiGroupOperator::assemble_steady_compact_with_pattern(
+                        mesh,
+                        &xs,
+                        eigen_cfg.precond,
+                        &cache.pattern,
+                    )
+                    .map_err(|e| format!("deplete3d compact assemble: {e:?}"))?
+                } else {
+                    MultiGroupOperator::assemble_with_pattern(
+                        TransportMode::TransportSp3,
+                        mesh,
+                        &xs,
+                        eigen_cfg.precond,
+                        &cache.pattern,
+                    )
+                    .map_err(|e| format!("deplete3d assemble: {e:?}"))?
+                };
+                #[cfg(not(feature = "cuda"))]
                 let op = MultiGroupOperator::assemble_with_pattern(
                     TransportMode::TransportSp3,
                     mesh,
@@ -1547,6 +1674,37 @@ fn solve_deplete_3d_coupled_state(
                 (sol.solution.keff, sol.solution.flux)
             }
             Deplete3dSolver::Nem => {
+                #[cfg(feature = "cuda")]
+                let (sol, warm) = if let ComputeBackend::Cuda(ctx) = backend
+                    && mesh.num_cells() >= 32_768
+                    && atome_cuda::gpu_device_coarse_enabled()
+                {
+                    let mut dev = atome_cuda::GpuCoarseEigen::new(&ctx.rt, &ctx.lib);
+                    let res = nem_solver
+                        .solve_eigenvalue_warm(
+                            mesh,
+                            &xs,
+                            &iter_tol,
+                            cache.nem_setup.as_ref(),
+                            cache.nem_warm.as_ref(),
+                            Some(&mut dev),
+                        )
+                        .map_err(|e| format!("deplete3d nem (gpu coarse): {e:?}"))?;
+                    ctx.record_bytes(dev.stats.bytes_moved);
+                    res
+                } else {
+                    nem_solver
+                        .solve_eigenvalue_warm(
+                            mesh,
+                            &xs,
+                            &iter_tol,
+                            cache.nem_setup.as_ref(),
+                            cache.nem_warm.as_ref(),
+                            None,
+                        )
+                        .map_err(|e| format!("deplete3d nem: {e:?}"))?
+                };
+                #[cfg(not(feature = "cuda"))]
                 let (sol, warm) = nem_solver
                     .solve_eigenvalue_warm(
                         mesh,
@@ -1685,7 +1843,7 @@ pub(crate) fn run_deplete_3d_bench(
         m_sub: 1,
         clamp_negative: true,
     };
-    let mut backend = ComputeBackend::Cpu;
+    let mut backend = init_driver_backend(opts.use_gpu, opts.device, &opts.ptx_cache)?;
 
     let mut xs_total = 0.0_f64;
     let mut neut_total = 0.0_f64;
@@ -1786,15 +1944,16 @@ pub(crate) fn run_deplete_3d_bench(
 
         // 1. CE/LI Predictor CRAM-16 step using BOS Bateman matrices.
         let t_c1 = Instant::now();
-        let pred_res = deplete_zones_parallel(
+        let pred_states = deplete_zones_backend(
             &mats_bos,
             &zone_states,
             dt_s,
             cram_cfg,
-            Some(&chain.ordering),
+            &chain.ordering,
+            opts.n_nuclides,
+            &mut backend,
         )
-        .map_err(|e| format!("step {step} predictor CRAM-16: {e:?}"))?;
-        let pred_states: Vec<Vec<f64>> = pred_res.into_iter().map(|(n, _)| n).collect();
+        .map_err(|e| format!("step {step} predictor: {e}"))?;
         step_cram += t_c1.elapsed().as_secs_f64();
 
         // 2. Predictor-end coupled 3D 33G flux + 919-SA TH solve (NEVER skipped — Decision #3).
@@ -1834,15 +1993,16 @@ pub(crate) fn run_deplete_3d_bench(
             &cache.th_cur,
         )?;
         let mats_mid = average_bateman_csrs(&mats_bos, &mats_pred)?;
-        let corr_res = deplete_zones_parallel(
+        zone_states = deplete_zones_backend(
             &mats_mid,
             &zone_states,
             dt_s,
             cram_cfg,
-            Some(&chain.ordering),
+            &chain.ordering,
+            opts.n_nuclides,
+            &mut backend,
         )
-        .map_err(|e| format!("step {step} corrector CRAM-16: {e:?}"))?;
-        zone_states = corr_res.into_iter().map(|(n, _)| n).collect();
+        .map_err(|e| format!("step {step} corrector: {e}"))?;
         step_cram += t_c2.elapsed().as_secs_f64();
 
         // 4. EOC coupled 3D 33G flux + 919-SA TH solve (becomes BOS of next step).
@@ -1917,7 +2077,8 @@ pub(crate) fn run_deplete_3d_bench(
     let drho_swing_pcm = (1.0 / k_boc - 1.0 / k_last) * 1.0e5;
     let burnup_eoc_gwd_thm = power_gw * opts.total_efpd / hm_boc_thm.max(1.0e-12);
     let n_flux_solves = 1 + 2 * opts.n_steps;
-    let pass_gate = wall_time_s <= 300.0;
+    let gate_s = if opts.use_gpu { 120.0 } else { 300.0 };
+    let pass_gate = wall_time_s <= gate_s;
 
     let mut sum_csv = String::from(
         "library_id,preset,solver,n_groups,n_cells,n_zones,n_nuclides,n_steps,n_flux_solves,total_efpd,k_boc,k_eoc,drho_swing_pcm,burnup_eoc_gwd_thm,br_eoc,fissile_pu_boc_kg,fissile_pu_eoc_kg,t_fuel_max_eoc_k,t_clad_max_eoc_k,t_na_out_max_eoc_k,max_atom_bal_err,wall_time_s,xs_time_s,neut_time_s,th_time_s,cram_time_s,gate_le_300s\n",
@@ -1947,7 +2108,7 @@ pub(crate) fn run_deplete_3d_bench(
          EOC TH Peaks   : T_fuel_max = {t_fuel_max_eoc_k:.1} K, T_clad_max = {t_clad_max_eoc_k:.1} K, T_Na_out_max = {t_na_out_max_eoc_k:.1} K\n\
          Atom Balance   : max rel err = {max_atom_bal_err:.3e}\n\
          Wall Time      : {wall_time_s:.2} s (XS={xs_total:.2}s, Neut={neut_total:.2}s, TH={th_total:.2}s, CRAM={cram_total:.2}s)\n\
-         Feat 2 Gate    : {} (target <= 300.0 s)\n",
+         Feat 2 Gate    : {} (target <= {gate_s:.1} s)\n",
         mesh.num_cells(),
         opts.subdivision,
         zones.len(),
@@ -2430,7 +2591,10 @@ fn solve_spx_transient_steady_init(
         max_outer: 150,
         ..EigenConfig::default()
     };
-    let cmfd_cfg = CmfdConfig::default();
+    let cmfd_cfg = CmfdConfig {
+        spatial_block: mesh.base_2d().cells_per_hex(),
+        ..CmfdConfig::default()
+    };
     let tol = if fast {
         EigenTol {
             k_tol: 1.0e-7,
@@ -2613,6 +2777,7 @@ fn run_transient_3d_scenario(
     th_model: &MultiChannelThModel,
     cell_to_th_node: &[usize],
     steady: &SpxTransientSteadyInit,
+    backend: &mut ComputeBackend,
 ) -> Result<Transient3dScenarioSummary, String> {
     let mut mesh = mesh_base.clone();
     let delayed_lambda = bundle.manifest().delayed_lambda_s_inv.clone();
@@ -2686,11 +2851,51 @@ fn run_transient_3d_scenario(
             dt = 15.0 - state.t_s;
         }
         let bc_next = scenario_bc_at(scenario, &steady.bc0, state.t_s + dt);
-        let stats = solver
-            .step_pcqm(
-                &neut, &mut mesh, xs_prov, th_model, &bc_next, &mut state, dt,
-            )
-            .map_err(|e| format!("{scenario} PCQM step at t={:.3}s: {e:?}", state.t_s))?;
+        #[cfg(feature = "cuda")]
+        let stats = if let ComputeBackend::Cuda(ctx) = backend {
+            let mut gpu_st = atome_cuda::GpuSpaceTimeLinear::new(
+                &ctx.rt,
+                &ctx.lib,
+                &mut ctx.sp3_cache,
+            );
+            let res = solver
+                .step_pcqm_with_backend(
+                    &neut,
+                    &mut mesh,
+                    xs_prov,
+                    th_model,
+                    &bc_next,
+                    &mut state,
+                    dt,
+                    None,
+                    Some(&mut gpu_st),
+                )
+                .map_err(|e| {
+                    format!("{scenario} PCQM step at t={:.3}s (gpu): {e:?}", state.t_s)
+                })?;
+            let bytes = gpu_st.bytes_moved;
+            ctx.record_bytes(bytes);
+            res
+        } else {
+            solver
+                .step_pcqm(
+                    &neut, &mut mesh, xs_prov, th_model, &bc_next, &mut state, dt,
+                )
+                .map_err(|e| {
+                    format!("{scenario} PCQM step at t={:.3}s: {e:?}", state.t_s)
+                })?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let stats = {
+            let _ = &backend;
+            solver
+                .step_pcqm(
+                    &neut, &mut mesh, xs_prov, th_model, &bc_next, &mut state, dt,
+                )
+                .map_err(|e| {
+                    format!("{scenario} PCQM step at t={:.3}s: {e:?}", state.t_s)
+                })?
+        };
 
         n_steps += 1;
         n_rejections += stats.rejections;
@@ -2844,7 +3049,7 @@ pub(crate) fn run_transient_3d_bench(
 
     // Initial HFP critical operating state (30% SCP bank insertion, SAC ARO).
     let z_cr0 = [30.0_f64, 30.0, 0.0];
-    let mut backend = ComputeBackend::Cpu;
+    let mut backend = init_driver_backend(opts.use_gpu, opts.device, &opts.ptx_cache)?;
     let t_init = Instant::now();
     let steady = solve_spx_transient_steady_init(
         &mesh,
@@ -2877,6 +3082,7 @@ pub(crate) fn run_transient_3d_bench(
             &th_model,
             &cell_to_th_node,
             &steady,
+            &mut backend,
         )?;
         scenarios.push(sum);
     }
@@ -2982,9 +3188,25 @@ pub(crate) fn run_transient_3d_bench(
 // CLI Dispatchers
 // ---------------------------------------------------------------------------
 
+fn parse_backend_flag(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "cpu" => Ok(false),
+        "gpu" | "cuda" => Ok(true),
+        other => Err(format!("unknown --backend '{other}' (expected cpu|gpu)")),
+    }
+}
+
+fn parse_device_flag(v: &str) -> Result<usize, String> {
+    v.parse().map_err(|_| format!("invalid --device '{v}'"))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "parses all CLI flags for deplete-3d-bench including backend and solver options"
+)]
 fn parse_deplete_3d_args(args: &[String]) -> Result<(PathBuf, Deplete3dOpts), String> {
     let out_dir = PathBuf::from(args.get(2).ok_or_else(|| {
-        "usage: atome-cli deplete-3d-bench <out_dir> [--bundle <dir>] [--preset cmp|c1d|nominal] [--subdivision hex1|tri1] [--nz N] [--steps N] [--efpd F] [--nuclides N] [--solver fvm|nem] [--tol precision|basic] [--pin-shells NF,NC] [--fast]".to_string()
+        "usage: atome-cli deplete-3d-bench <out_dir> [--bundle <dir>] [--preset cmp|c1d|nominal] [--subdivision hex1|tri1] [--nz N] [--steps N] [--efpd F] [--nuclides N] [--solver fvm|nem] [--tol precision|basic] [--pin-shells NF,NC] [--backend cpu|gpu] [--device N] [--ptx-cache <dir>] [--fast]".to_string()
     })?);
     let mut opts = Deplete3dOpts::default();
     let (mut nz_set, mut steps_set, mut efpd_set, mut nuc_set, mut shells_set) =
@@ -3061,6 +3283,21 @@ fn parse_deplete_3d_args(args: &[String]) -> Result<(PathBuf, Deplete3dOpts), St
             "--tol" => {
                 let v = args.get(i + 1).ok_or("--tol requires precision|basic")?;
                 opts.tol = SolverTolTier::parse(v)?;
+                i += 2;
+            }
+            "--backend" => {
+                let v = args.get(i + 1).ok_or("--backend requires cpu|gpu")?;
+                opts.use_gpu = parse_backend_flag(v)?;
+                i += 2;
+            }
+            "--device" => {
+                let v = args.get(i + 1).ok_or("--device requires an integer")?;
+                opts.device = parse_device_flag(v)?;
+                i += 2;
+            }
+            "--ptx-cache" => {
+                let v = args.get(i + 1).ok_or("--ptx-cache requires a path")?;
+                opts.ptx_cache = PathBuf::from(v);
                 i += 2;
             }
             "--fast" => {
@@ -3179,7 +3416,7 @@ fn parse_transient_3d_args(
     args: &[String],
 ) -> Result<(PathBuf, Transient3dOpts), String> {
     let out_dir = PathBuf::from(args.get(2).ok_or_else(|| {
-        "usage: atome-cli transient-3d-bench <out_dir> [--bundle <dir>] [--preset cmp|c1d|nominal] [--subdivision hex1|tri1] [--nz N] [--scenario crw|ulof|both] [--t-end S] [--pin-shells NF,NC] [--fast]".to_string()
+        "usage: atome-cli transient-3d-bench <out_dir> [--bundle <dir>] [--preset cmp|c1d|nominal] [--subdivision hex1|tri1] [--nz N] [--scenario crw|ulof|both] [--t-end S] [--pin-shells NF,NC] [--backend cpu|gpu] [--device N] [--ptx-cache <dir>] [--fast]".to_string()
     })?);
     let mut opts = Transient3dOpts::default();
     let (mut nz_set, mut tend_set, mut shells_set) = (false, false, false);
@@ -3234,6 +3471,21 @@ fn parse_transient_3d_args(
                 let v = args.get(i + 1).ok_or("--pin-shells requires NF,NC")?;
                 opts.pin_shells = parse_pin_shells(v)?;
                 shells_set = true;
+                i += 2;
+            }
+            "--backend" => {
+                let v = args.get(i + 1).ok_or("--backend requires cpu|gpu")?;
+                opts.use_gpu = parse_backend_flag(v)?;
+                i += 2;
+            }
+            "--device" => {
+                let v = args.get(i + 1).ok_or("--device requires an integer")?;
+                opts.device = parse_device_flag(v)?;
+                i += 2;
+            }
+            "--ptx-cache" => {
+                let v = args.get(i + 1).ok_or("--ptx-cache requires a path")?;
+                opts.ptx_cache = PathBuf::from(v);
                 i += 2;
             }
             "--fast" => {
@@ -3414,5 +3666,52 @@ mod tests {
         assert!(dir.join("transient_3d_report.txt").exists());
         assert!(dir.join("run_meta.csv").exists());
         fs::remove_dir_all(&dir).expect("cleanup transient-3d smoke dir");
+    }
+
+    #[test]
+    fn deplete_and_transient_3d_parse_backend_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let (_, d) = parse_deplete_3d_args(&s(&[
+            "atome-cli",
+            "deplete-3d-bench",
+            "/tmp/d",
+            "--backend",
+            "gpu",
+            "--device",
+            "1",
+            "--ptx-cache",
+            "/tmp/ptx",
+        ]))
+        .expect("parse deplete gpu");
+        assert!(d.use_gpu);
+        assert_eq!(d.device, 1);
+        assert_eq!(d.ptx_cache, PathBuf::from("/tmp/ptx"));
+
+        let (_, t) = parse_transient_3d_args(&s(&[
+            "atome-cli",
+            "transient-3d-bench",
+            "/tmp/t",
+            "--backend",
+            "gpu",
+            "--device",
+            "2",
+            "--ptx-cache",
+            "/tmp/ptx2",
+        ]))
+        .expect("parse transient gpu");
+        assert!(t.use_gpu);
+        assert_eq!(t.device, 2);
+        assert_eq!(t.ptx_cache, PathBuf::from("/tmp/ptx2"));
+
+        assert!(
+            parse_deplete_3d_args(&s(&[
+                "atome-cli",
+                "deplete-3d-bench",
+                "/tmp/d",
+                "--backend",
+                "tpu",
+            ]))
+            .is_err()
+        );
     }
 }

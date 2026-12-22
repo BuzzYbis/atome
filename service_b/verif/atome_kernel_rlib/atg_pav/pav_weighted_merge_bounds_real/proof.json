@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_pav_weighted_merge_bounds_real": { "prover": "z3", "time": 0.005 }
+    }
+  }
+}

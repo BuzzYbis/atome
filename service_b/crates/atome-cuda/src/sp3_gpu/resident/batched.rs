@@ -28,9 +28,14 @@ use atome_neutronics::{
 };
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
 
-use super::{GpuResidentCmfd, Kern, ResidentGpuStats, dev_err, elapsed_ns};
+use super::{
+    GpuResidentCmfd, Kern, ResidentGpuStats, SharedResidentGeom, dev_err, elapsed_ns,
+};
 use crate::kernels::GpuKernelLibrary;
-use crate::sp3_gpu::{GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS, WARM_PCG_BATCH_CAP};
+use crate::sp3_gpu::{
+    GpuSp3SessionCache, PCG_REDUCE_MAX_BLOCKS, WARM_PCG_BATCH_CAP,
+    build_shared_base_pert_map, extract_shared_base_overlay, gpu_shared_base_enabled,
+};
 
 // - constants section                                                                - //
 
@@ -83,6 +88,21 @@ fn dptr<T>(s: &CudaSlice<T>, stream: &CudaStream) -> u64 {
 
 // - structures section                                                               - //
 
+/// Device-resident low-perturbation `CompactSp3` overlay shared by a [`GpuBatchedResidentCmfd`].
+struct SharedBaseDevice {
+    n_pert: usize,
+    total_pert_off: usize,
+    d_pert_slot: CudaSlice<i32>,
+    d_pert_off_ptr: CudaSlice<i32>,
+    /// Keep per-(group, lane) overlay buffers alive for the lifetime of raw pointers in
+    /// `all_pert_tables` (synchronized on `Drop`).
+    _d_pert_diag: Vec<Vec<CudaSlice<f64>>>,
+    _d_pert_off: Vec<Vec<CudaSlice<f64>>>,
+    _d_pert_inv: Vec<Vec<CudaSlice<f32>>>,
+    /// `[ng][3][n_lanes]` raw device pointers `(diag, off, inv_f32)`.
+    all_pert_tables: CudaSlice<u64>,
+}
+
 /// Lane-batched device resident CMFD backend (see the module docs).
 pub struct GpuBatchedResidentCmfd<'a> {
     lanes: Vec<GpuResidentCmfd<'a>>,
@@ -107,6 +127,8 @@ pub struct GpuBatchedResidentCmfd<'a> {
     mat_table: CudaSlice<u64>,
     /// Prebuilt `[ng][2][lane]` pointer table when all lanes keep every group BSR resident.
     all_mat_tables: Option<CudaSlice<u64>>,
+    /// Low-perturbation shared-base `CompactSp3` overlay when lane 0 supplies the base matrix.
+    shared_base: Option<SharedBaseDevice>,
     /// Shared `C18` compact off-diagonal count when all lanes use `CompactSp3`.
     compact_n_off: Option<usize>,
     /// PCG iterations run by the batched sweeps (all lanes), for the logs.
@@ -131,6 +153,10 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
     /// Returns [`CudaError::InvalidInput`] if the slices differ in length, the lanes do not share
     /// one sparsity pattern, or a device allocation fails, and the errors of
     /// [`GpuResidentCmfd::new`].
+    #[allow(
+        clippy::too_many_lines,
+        reason = "constructs lane 0 first, gates shared-base overlay safely, and uploads compact overlay buffers"
+    )]
     pub fn new(
         rt: &'a crate::context::CudaRuntime,
         lib: &'a GpuKernelLibrary,
@@ -153,17 +179,151 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 tables.len()
             )));
         }
-        let lanes = caches
-            .iter_mut()
-            .zip(stats.iter_mut())
-            .zip(ops)
-            .zip(tables)
-            .map(|(((cache, st), op), t)| {
-                GpuResidentCmfd::new(rt, lib, cache, op, t, st)
-                    .map(|b| b.with_device_coarse(false))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Self::from_prepared_lanes(rt, lib, lanes)
+        let mut shared_geom: Option<Arc<SharedResidentGeom>> = None;
+        let is_adjoint = tables[0].adjoint;
+        let allow_overlay = gpu_shared_base_enabled()
+            && batched_pcg_enabled()
+            && !is_adjoint
+            && !ops.iter().any(|o| o.has_upscatter);
+        let pert_map = if allow_overlay {
+            build_shared_base_pert_map(ops, is_adjoint)
+        } else {
+            None
+        };
+        let overlay = match pert_map.as_ref() {
+            Some(map) => Some(extract_shared_base_overlay(ops, map)?),
+            None => None,
+        };
+        let mut caches_it = caches.iter_mut();
+        let mut stats_it = stats.iter_mut();
+        let mut lanes = Vec::with_capacity(n);
+        let lane0 = GpuResidentCmfd::new_shared_base_lane(
+            rt,
+            lib,
+            caches_it.next().ok_or_else(|| {
+                CudaError::InvalidInput("missing lane 0 cache".to_owned())
+            })?,
+            ops[0],
+            &tables[0],
+            &mut shared_geom,
+            false,
+            stats_it.next().ok_or_else(|| {
+                CudaError::InvalidInput("missing lane 0 stats".to_owned())
+            })?,
+        )?
+        .with_device_coarse(false);
+        let lane0_resident_compact_f32 = lane0.cache.cached.as_ref().is_some_and(|c| {
+            c.compact.is_some()
+                && matches!(
+                    &c.storage,
+                    super::super::cache::CachedBsrStorage::AllGroupsResident {
+                        d_inv: super::super::cache::DevDiagInvAll::F32(_),
+                        ..
+                    }
+                )
+        });
+        let use_overlay =
+            pert_map.is_some() && overlay.is_some() && lane0_resident_compact_f32;
+        lanes.push(lane0);
+        for ((cache, st), (op, t)) in caches_it
+            .zip(stats_it)
+            .zip(ops[1..].iter().zip(&tables[1..]))
+        {
+            let lane = GpuResidentCmfd::new_shared_base_lane(
+                rt,
+                lib,
+                cache,
+                op,
+                t,
+                &mut shared_geom,
+                use_overlay,
+                st,
+            )?
+            .with_device_coarse(false);
+            lanes.push(lane);
+        }
+        let shared_base =
+            if use_overlay && let (Some(map), Some(ov)) = (pert_map, overlay) {
+                let stream = rt.context().default_stream();
+                let ng = ops[0].n_groups;
+                let n_pert = map.n_pert();
+                let d_pert_slot = stream
+                    .clone_htod(&map.pert_slot)
+                    .map_err(|e| dev_err("shared-base pert_slot", e))?;
+                let d_pert_off_ptr = stream
+                    .clone_htod(&map.pert_off_ptr)
+                    .map_err(|e| dev_err("shared-base pert_off_ptr", e))?;
+                let mut d_pert_diag = Vec::with_capacity(ng);
+                let mut d_pert_off = Vec::with_capacity(ng);
+                let mut d_pert_inv = Vec::with_capacity(ng);
+                let mut ptrs = vec![0_u64; ng * 3 * n];
+                let zf64 = [0.0_f64];
+                let zf32 = [0.0_f32];
+                let mut ov_bytes = (map.pert_slot.len() + map.pert_off_ptr.len()) * 4;
+                for g in 0..ng {
+                    let mut gd = Vec::with_capacity(n);
+                    let mut go = Vec::with_capacity(n);
+                    let mut gi = Vec::with_capacity(n);
+                    for l in 0..n {
+                        let ds = if ov.pert_diag[g][l].is_empty() {
+                            &zf64[..]
+                        } else {
+                            &ov.pert_diag[g][l]
+                        };
+                        let os = if ov.pert_off[g][l].is_empty() {
+                            &zf64[..]
+                        } else {
+                            &ov.pert_off[g][l]
+                        };
+                        let is = if ov.pert_inv_f32[g][l].is_empty() {
+                            &zf32[..]
+                        } else {
+                            &ov.pert_inv_f32[g][l]
+                        };
+                        let dd = stream
+                            .clone_htod(ds)
+                            .map_err(|e| dev_err("shared-base pert_diag", e))?;
+                        let do_ = stream
+                            .clone_htod(os)
+                            .map_err(|e| dev_err("shared-base pert_off", e))?;
+                        let di = stream
+                            .clone_htod(is)
+                            .map_err(|e| dev_err("shared-base pert_inv", e))?;
+                        ov_bytes = ov_bytes
+                            .saturating_add(ds.len() * 8 + os.len() * 8 + is.len() * 4);
+                        let base = g * 3 * n;
+                        ptrs[base + l] = dptr(&dd, &stream);
+                        ptrs[base + n + l] = dptr(&do_, &stream);
+                        ptrs[base + 2 * n + l] = dptr(&di, &stream);
+                        gd.push(dd);
+                        go.push(do_);
+                        gi.push(di);
+                    }
+                    d_pert_diag.push(gd);
+                    d_pert_off.push(go);
+                    d_pert_inv.push(gi);
+                }
+                let all_pert_tables = stream
+                    .clone_htod(&ptrs)
+                    .map_err(|e| dev_err("shared-base pert ptr table", e))?;
+                lanes[0].stats.bytes_moved =
+                    lanes[0].stats.bytes_moved.saturating_add(ov_bytes);
+                Some(SharedBaseDevice {
+                    n_pert,
+                    total_pert_off: map.total_pert_off,
+                    d_pert_slot,
+                    d_pert_off_ptr,
+                    _d_pert_diag: d_pert_diag,
+                    _d_pert_off: d_pert_off,
+                    _d_pert_inv: d_pert_inv,
+                    all_pert_tables,
+                })
+            } else {
+                None
+            };
+        let mut batched = Self::from_prepared_lanes(rt, lib, lanes)?;
+        batched.shared_base = shared_base;
+        Ok(batched)
     }
 
     /// Assembles a [`GpuBatchedResidentCmfd`] from pre-uploaded streaming [`GpuResidentCmfd`] lanes
@@ -356,7 +516,48 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 )
             })
         });
-        let all_mat_tables = if all_resident {
+        let has_follower = lanes.iter().skip(1).any(|l| {
+            l.cache.cached.as_ref().is_some_and(|c| {
+                matches!(
+                    c.storage,
+                    super::super::cache::CachedBsrStorage::SharedBaseFollower
+                )
+            })
+        });
+        let all_mat_tables = if has_follower {
+            let c0 = lanes[0].cache.cached.as_ref().ok_or_else(|| {
+                CudaError::InvalidInput("shared-base lane 0 cached BSR".to_owned())
+            })?;
+            let super::super::cache::CachedBsrStorage::AllGroupsResident {
+                d_vals,
+                d_inv,
+            } = &c0.storage
+            else {
+                return Err(CudaError::InvalidInput(
+                    "shared-base lane 0 must be AllGroupsResident".to_owned(),
+                ));
+            };
+            let super::super::cache::DevDiagInvAll::F32(invs) = d_inv else {
+                return Err(CudaError::InvalidInput(
+                    "shared-base lane 0 requires f32 preconditioner".to_owned(),
+                ));
+            };
+            let mut host = vec![0_u64; ng * 2 * n];
+            for g in 0..ng {
+                let p_v = dptr(&d_vals[g], &stream);
+                let p_i = dptr(&invs[g], &stream);
+                let base = g * 2 * n;
+                for l in 0..n {
+                    host[base + slot(table_slot(2, n, 0, l))?] = p_v;
+                    host[base + slot(table_slot(2, n, 1, l))?] = p_i;
+                }
+            }
+            Some(
+                stream
+                    .clone_htod(&host)
+                    .map_err(|e| dev_err("shared-base matrix table", e))?,
+            )
+        } else if all_resident {
             let mut host = vec![0_u64; ng * 2 * n];
             let need_vals = match compact_n_off {
                 Some(n_off) => nc
@@ -434,6 +635,7 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
                 .alloc_zeros::<u64>(2 * n)
                 .map_err(|e| dev_err("batched matrix table", e))?,
             all_mat_tables,
+            shared_base: None,
             compact_n_off,
             tols: alloc_f64(n, "batched tolerances")?,
             vec_table,
@@ -657,9 +859,17 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         }
         let nc = self.lanes[0].c.n_cells;
         let ndof = 2 * nc;
-        let mat_bytes = match self.compact_n_off {
-            Some(n_off) => nc * 32 + n_off * 20 + (nc + 1) * 4 + nc * 4,
-            None => nnz_blocks_lane * 36 + (nc + 1) * 4,
+        let mat_bytes = if let Some(sb) = self.shared_base.as_ref() {
+            let n_off = self.compact_n_off.unwrap_or(0);
+            let base_bytes = nc * 32 + n_off * 20 + (nc + 1) * 4 + nc * 4;
+            let active_l = mask.iter().filter(|m| **m).count().max(1);
+            let pert_bytes = sb.n_pert * 48 + sb.total_pert_off * 16;
+            base_bytes / active_l + pert_bytes
+        } else {
+            match self.compact_n_off {
+                Some(n_off) => nc * 32 + n_off * 20 + (nc + 1) * 4 + nc * 4,
+                None => nnz_blocks_lane * 36 + (nc + 1) * 4,
+            }
         };
         let iter_bytes = mat_bytes + nc * 16 + ndof * 88;
         let init_vec_bytes = ndof * 56 + mat_bytes;
@@ -777,7 +987,69 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
         .src_i32(&self.base_lane_on, n)
         .launch_2d(grid_cells, lanes_u32, 256)?;
 
-        if let Some(cp) = cached0.compact.as_ref() {
+        if let (Some(cp), Some(sb)) =
+            (cached0.compact.as_ref(), self.shared_base.as_ref())
+        {
+            let super::super::cache::CachedBsrStorage::AllGroupsResident {
+                d_vals,
+                d_inv,
+            } = &cached0.storage
+            else {
+                return Err(CudaError::InvalidInput(
+                    "shared-base lane 0 must be AllGroupsResident".to_owned(),
+                ));
+            };
+            let super::super::cache::DevDiagInvAll::F32(invs) = d_inv else {
+                return Err(CudaError::InvalidInput(
+                    "shared-base lane 0 requires f32 preconditioner".to_owned(),
+                ));
+            };
+            let n_i = i32_of(n, "n_lanes")?;
+            let n_tiles = atome_kernel::batch_layout::shared_base_tile_count(n)
+                .ok_or_else(|| CudaError::InvalidInput("shared-base lanes".to_owned()))?;
+            let n_tiles_u32 = u32::try_from(n_tiles)
+                .map_err(|_| CudaError::InvalidInput("tiles".to_owned()))?;
+            let base_vals_len = nc
+                .checked_mul(4)
+                .and_then(|d| d.checked_add(cp.n_off.checked_mul(2)?))
+                .ok_or_else(|| {
+                    CudaError::InvalidInput("shared-base vals extent overflow".to_owned())
+                })?;
+            let pert_tbl = sb.all_pert_tables.slice(g * 3 * n..(g + 1) * 3 * n);
+            let (t_pd, t_po, t_pi) = (
+                pert_tbl.slice(0..n),
+                pert_tbl.slice(n..2 * n),
+                pert_tbl.slice(2 * n..3 * n),
+            );
+            crate::launch::CheckedLaunch::new(
+                &self.stream,
+                &self
+                    .lib
+                    .sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64,
+                "sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64",
+            )?
+            .int(&nc_i)
+            .int(&n_i)
+            .int(&stride_i)
+            .src_i32(&cp.d_off_ptr, nc + 1)
+            .src_i32(&cp.d_lower_end, nc)
+            .src_i32(&cp.d_off_cols, cp.n_off)
+            .src_i32(&sb.d_pert_slot, nc)
+            .src_i32(&sb.d_pert_off_ptr, sb.n_pert + 1)
+            .src_f64(&d_vals[g], base_vals_len)
+            .src_f32(&invs[g], nc * 4)
+            .src_u64_view(&t_pd, n)
+            .src_u64_view(&t_po, n)
+            .src_u64_view(&t_pi, n)
+            .src_u64_view(&vt_b, n)
+            .src_u64_view(&vt_x, n)
+            .src_u64_view(&vt_r, n)
+            .src_u64_view(&vt_z, n)
+            .src_u64_view(&vt_p, n)
+            .src_i32(&self.base_lane_on, n)
+            .dst_f64(&mut self.partials, PART_STRIDE * n)
+            .launch_2d(grid_red, n_tiles_u32, 256)?;
+        } else if let Some(cp) = cached0.compact.as_ref() {
             crate::launch::CheckedLaunch::new(
                 &self.stream,
                 &self.lib.sp3_compact_pcg_init_res_precond_lanes_f32_f64,
@@ -967,63 +1239,151 @@ impl<'a> GpuBatchedResidentCmfd<'a> {
             }
             let batch_len = min_rem.min(step_len);
             for _ in 0..batch_len {
-                if let Some(cp) = cached0.compact.as_ref() {
+                if let (Some(cp), Some(sb)) =
+                    (cached0.compact.as_ref(), self.shared_base.as_ref())
+                {
+                    let super::super::cache::CachedBsrStorage::AllGroupsResident {
+                        d_vals,
+                        d_inv,
+                    } = &cached0.storage
+                    else {
+                        return Err(CudaError::InvalidInput(
+                            "shared-base lane 0 must be AllGroupsResident".to_owned(),
+                        ));
+                    };
+                    let super::super::cache::DevDiagInvAll::F32(invs) = d_inv else {
+                        return Err(CudaError::InvalidInput(
+                            "shared-base lane 0 requires f32 preconditioner".to_owned(),
+                        ));
+                    };
+                    let n_i = i32::try_from(n)
+                        .map_err(|_| CudaError::InvalidInput("n_lanes".to_owned()))?;
+                    let n_tiles = atome_kernel::batch_layout::shared_base_tile_count(n)
+                        .ok_or_else(|| {
+                        CudaError::InvalidInput("shared-base lanes".to_owned())
+                    })?;
+                    let n_tiles_u32 = u32::try_from(n_tiles)
+                        .map_err(|_| CudaError::InvalidInput("tiles".to_owned()))?;
+                    let base_vals_len = nc
+                        .checked_mul(4)
+                        .and_then(|d| d.checked_add(cp.n_off.checked_mul(2)?))
+                        .ok_or_else(|| {
+                            CudaError::InvalidInput(
+                                "shared-base vals extent overflow".to_owned(),
+                            )
+                        })?;
+                    let pert_tbl = sb.all_pert_tables.slice(g * 3 * n..(g + 1) * 3 * n);
+                    let (t_pd, t_po, t_pi) = (
+                        pert_tbl.slice(0..n),
+                        pert_tbl.slice(n..2 * n),
+                        pert_tbl.slice(2 * n..3 * n),
+                    );
                     crate::launch::CheckedLaunch::new(
                         &self.stream,
-                        &self.lib.sp3_compact_spmv_dot_alpha_lanes_f64,
-                        "sp3_compact_spmv_dot_alpha_lanes_f64",
+                        &self.lib.sp3_compact_shared_base_spmv_dot_alpha_lanes_f64,
+                        "sp3_compact_shared_base_spmv_dot_alpha_lanes_f64",
                     )?
                     .int(&nc_i)
+                    .int(&n_i)
                     .int(&stride_i)
                     .src_i32(&cp.d_off_ptr, nc + 1)
                     .src_i32(&cp.d_lower_end, nc)
                     .src_i32(&cp.d_off_cols, cp.n_off)
-                    .src_u64_view(&t_vals, n)
+                    .src_i32(&sb.d_pert_slot, nc)
+                    .src_i32(&sb.d_pert_off_ptr, sb.n_pert + 1)
+                    .src_f64(&d_vals[g], base_vals_len)
+                    .src_u64_view(&t_pd, n)
+                    .src_u64_view(&t_po, n)
                     .src_u64_view(&t_p, n)
                     .src_u64_view(&t_ap, n)
                     .src_i32(&self.iter_lane_on, n)
                     .dst_f64(&mut self.scalars, 8 * n)
                     .dst_f64(&mut self.partials, PART_STRIDE * n)
                     .dst_i32(&mut self.tickets, n)
-                    .launch_2d(grid_red, lanes_u32, 256)?;
-                } else {
+                    .launch_2d(grid_red, n_tiles_u32, 256)?;
+
                     crate::launch::CheckedLaunch::new(
                         &self.stream,
-                        &self.lib.sp3_bsr2x2_spmv_dot_alpha_lanes_f64,
-                        "sp3_bsr2x2_spmv_dot_alpha_lanes_f64",
+                        &self
+                            .lib
+                            .sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64,
+                        "sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64",
+                    )?
+                    .int(&nc_i)
+                    .int(&n_i)
+                    .int(&stride_i)
+                    .src_i32(&sb.d_pert_slot, nc)
+                    .src_f32(&invs[g], nc * 4)
+                    .src_u64_view(&t_pi, n)
+                    .src_u64_view(&t_p, n)
+                    .src_u64_view(&t_ap, n)
+                    .src_u64_view(&t_x, n)
+                    .src_u64_view(&t_r, n)
+                    .src_u64_view(&t_z, n)
+                    .src_i32(&self.iter_lane_on, n)
+                    .dst_f64(&mut self.scalars, 8 * n)
+                    .dst_f64(&mut self.partials, PART_STRIDE * n)
+                    .dst_i32(&mut self.tickets, n)
+                    .launch_2d(grid_red, n_tiles_u32, 256)?;
+                } else {
+                    if let Some(cp) = cached0.compact.as_ref() {
+                        crate::launch::CheckedLaunch::new(
+                            &self.stream,
+                            &self.lib.sp3_compact_spmv_dot_alpha_lanes_f64,
+                            "sp3_compact_spmv_dot_alpha_lanes_f64",
+                        )?
+                        .int(&nc_i)
+                        .int(&stride_i)
+                        .src_i32(&cp.d_off_ptr, nc + 1)
+                        .src_i32(&cp.d_lower_end, nc)
+                        .src_i32(&cp.d_off_cols, cp.n_off)
+                        .src_u64_view(&t_vals, n)
+                        .src_u64_view(&t_p, n)
+                        .src_u64_view(&t_ap, n)
+                        .src_i32(&self.iter_lane_on, n)
+                        .dst_f64(&mut self.scalars, 8 * n)
+                        .dst_f64(&mut self.partials, PART_STRIDE * n)
+                        .dst_i32(&mut self.tickets, n)
+                        .launch_2d(grid_red, lanes_u32, 256)?;
+                    } else {
+                        crate::launch::CheckedLaunch::new(
+                            &self.stream,
+                            &self.lib.sp3_bsr2x2_spmv_dot_alpha_lanes_f64,
+                            "sp3_bsr2x2_spmv_dot_alpha_lanes_f64",
+                        )?
+                        .int(&nc_i)
+                        .int(&stride_i)
+                        .src_i32(rp, nc + 1)
+                        .src_i32(ci, nnz)
+                        .src_u64_view(&t_vals, n)
+                        .src_u64_view(&t_p, n)
+                        .src_u64_view(&t_ap, n)
+                        .src_i32(&self.iter_lane_on, n)
+                        .dst_f64(&mut self.scalars, 8 * n)
+                        .dst_f64(&mut self.partials, PART_STRIDE * n)
+                        .dst_i32(&mut self.tickets, n)
+                        .launch_2d(grid_red, lanes_u32, 256)?;
+                    }
+
+                    crate::launch::CheckedLaunch::new(
+                        &self.stream,
+                        &self.lib.sp3_pcg_xr_precond_dots_beta_lanes_f32_f64,
+                        "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64",
                     )?
                     .int(&nc_i)
                     .int(&stride_i)
-                    .src_i32(rp, nc + 1)
-                    .src_i32(ci, nnz)
-                    .src_u64_view(&t_vals, n)
+                    .src_u64_view(&t_inv, n)
                     .src_u64_view(&t_p, n)
                     .src_u64_view(&t_ap, n)
+                    .src_u64_view(&t_x, n)
+                    .src_u64_view(&t_r, n)
+                    .src_u64_view(&t_z, n)
                     .src_i32(&self.iter_lane_on, n)
                     .dst_f64(&mut self.scalars, 8 * n)
                     .dst_f64(&mut self.partials, PART_STRIDE * n)
                     .dst_i32(&mut self.tickets, n)
                     .launch_2d(grid_red, lanes_u32, 256)?;
                 }
-
-                crate::launch::CheckedLaunch::new(
-                    &self.stream,
-                    &self.lib.sp3_pcg_xr_precond_dots_beta_lanes_f32_f64,
-                    "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64",
-                )?
-                .int(&nc_i)
-                .int(&stride_i)
-                .src_u64_view(&t_inv, n)
-                .src_u64_view(&t_p, n)
-                .src_u64_view(&t_ap, n)
-                .src_u64_view(&t_x, n)
-                .src_u64_view(&t_r, n)
-                .src_u64_view(&t_z, n)
-                .src_i32(&self.iter_lane_on, n)
-                .dst_f64(&mut self.scalars, 8 * n)
-                .dst_f64(&mut self.partials, PART_STRIDE * n)
-                .dst_i32(&mut self.tickets, n)
-                .launch_2d(grid_red, lanes_u32, 256)?;
 
                 crate::launch::CheckedLaunch::new(
                     &self.stream,

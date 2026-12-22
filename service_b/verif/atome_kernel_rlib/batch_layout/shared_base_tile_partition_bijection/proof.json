@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_shared_base_tile_partition_bijection": {
+        "prover": "alt-ergo",
+        "time": 0.033
+      }
+    }
+  }
+}

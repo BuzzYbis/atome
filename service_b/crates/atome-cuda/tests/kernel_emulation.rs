@@ -4589,3 +4589,420 @@ fn emulated_atg_ozaki_tiled_gemm_matches_fp64_and_host_bitwise() {
         );
     }
 }
+
+#[test]
+fn emulated_shared_base_compact_kernels_match_lane_kernels_bit_exact() {
+    let Some(emu) = emulator() else { return };
+    let nc = 313_usize;
+    let ndof = 2 * nc;
+    let rg = nc.div_ceil(256).max(1);
+    let stride = 3 * rg;
+
+    // Build a deterministic symmetric tridiagonal+ring CompactSp3 pattern.
+    let mut off_ptr = vec![0_i32; nc + 1];
+    let mut lower_end = vec![0_i32; nc];
+    let mut off_cols = Vec::<i32>::new();
+    for i in 0..nc {
+        if i > 0 {
+            off_cols.push(i32_of(i - 1));
+        }
+        if i >= 7 {
+            off_cols.push(i32_of(i - 7));
+        }
+        off_cols.sort_unstable();
+        lower_end[i] = i32_of(off_cols.len());
+        if i + 1 < nc {
+            off_cols.push(i32_of(i + 1));
+        }
+        if i + 7 < nc {
+            off_cols.push(i32_of(i + 7));
+        }
+        off_ptr[i + 1] = i32_of(off_cols.len());
+    }
+    let n_off = off_cols.len();
+    let mut base_vals = vec![0.0_f64; 4 * nc + 2 * n_off];
+    for i in 0..nc {
+        let f = atome_kernel::cast::usize_to_f64(i);
+        base_vals[4 * i] = 8.0 + 0.01 * (f % 17.0);
+        base_vals[4 * i + 1] = -0.35 - 0.002 * (f % 11.0);
+        base_vals[4 * i + 2] = -0.35 - 0.002 * (f % 11.0);
+        base_vals[4 * i + 3] = 5.5 + 0.01 * (f % 13.0);
+    }
+    for k in 0..n_off {
+        let f = atome_kernel::cast::usize_to_f64(k);
+        base_vals[4 * nc + 2 * k] = -0.15 - 0.001 * (f % 9.0);
+        base_vals[4 * nc + 2 * k + 1] = -0.12 - 0.001 * (f % 7.0);
+    }
+
+    // Mark ~10% of cells as perturbed (including cell 0, interior, and last cell).
+    let mut pert_slot = vec![-1_i32; nc];
+    let mut pert_cells = Vec::<usize>::new();
+    let mut pert_off_ptr = vec![0_i32];
+    for i in 0..nc {
+        if i == 0 || i == nc - 1 || i % 11 == 3 {
+            pert_slot[i] = i32_of(pert_cells.len());
+            pert_cells.push(i);
+            let n_row_off = usize::try_from(off_ptr[i + 1] - off_ptr[i]).unwrap();
+            let last_off = usize::try_from(*pert_off_ptr.last().unwrap()).unwrap();
+            pert_off_ptr.push(i32_of(last_off + n_row_off));
+        }
+    }
+    let n_pert = pert_cells.len();
+    let total_pert_off = usize::try_from(*pert_off_ptr.last().unwrap()).unwrap();
+
+    let inv_2x2 = |d: &[f64]| -> [f32; 4] {
+        let det = d[0] * d[3] - d[1] * d[2];
+        let inv_det = 1.0 / det;
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "test helper narrows finite f64 diag inverse to f32"
+        )]
+        [
+            (d[3] * inv_det) as f32,
+            (-d[1] * inv_det) as f32,
+            (-d[2] * inv_det) as f32,
+            (d[0] * inv_det) as f32,
+        ]
+    };
+
+    for (n_lanes, disabled) in [
+        (1_usize, vec![]),
+        (4, vec![2_usize]),
+        (5, vec![1_usize, 4]),
+        (11, vec![0_usize, 3, 4, 7, 10]),
+    ] {
+        let mut lane_on_h = vec![1_i32; n_lanes];
+        for &d in &disabled {
+            lane_on_h[d] = 0;
+        }
+        let mut full_vals_h = Vec::<Vec<f64>>::with_capacity(n_lanes);
+        let mut pert_diag_h = Vec::<Vec<f64>>::with_capacity(n_lanes);
+        let mut pert_off_h = Vec::<Vec<f64>>::with_capacity(n_lanes);
+        let mut pert_inv_h = Vec::<Vec<f32>>::with_capacity(n_lanes);
+        let mut b_h = Vec::<Vec<f64>>::with_capacity(n_lanes);
+        let mut x_h = Vec::<Vec<f64>>::with_capacity(n_lanes);
+        let mut tols_h = vec![0.0_f64; n_lanes];
+
+        for (l, tol_slot) in tols_h.iter_mut().enumerate() {
+            let l_f = atome_kernel::cast::usize_to_f64(l);
+            let mut v = base_vals.clone();
+            let mut pd = vec![0.0_f64; 4 * n_pert];
+            let mut po = vec![0.0_f64; 2 * total_pert_off];
+            let mut pi = vec![0.0_f32; 4 * n_pert];
+            let scale = 1.0 + 0.05 * l_f;
+            for (slot_idx, &cell) in pert_cells.iter().enumerate() {
+                for j in 0..4 {
+                    let val = base_vals[4 * cell + j]
+                        * if j == 0 || j == 3 {
+                            scale
+                        } else {
+                            1.0 + 0.02 * l_f
+                        };
+                    v[4 * cell + j] = val;
+                    pd[4 * slot_idx + j] = val;
+                }
+                let inv = inv_2x2(&pd[4 * slot_idx..4 * slot_idx + 4]);
+                pi[4 * slot_idx..4 * slot_idx + 4].copy_from_slice(&inv);
+                let s = usize::try_from(off_ptr[cell]).unwrap();
+                let e = usize::try_from(off_ptr[cell + 1]).unwrap();
+                let ps = usize::try_from(pert_off_ptr[slot_idx]).unwrap();
+                for j in 0..(e - s) {
+                    let o0 = base_vals[4 * nc + 2 * (s + j)] * (1.0 + 0.03 * l_f);
+                    let o1 = base_vals[4 * nc + 2 * (s + j) + 1] * (1.0 + 0.02 * l_f);
+                    v[4 * nc + 2 * (s + j)] = o0;
+                    v[4 * nc + 2 * (s + j) + 1] = o1;
+                    po[2 * (ps + j)] = o0;
+                    po[2 * (ps + j) + 1] = o1;
+                }
+            }
+            full_vals_h.push(v);
+            pert_diag_h.push(pd);
+            pert_off_h.push(po);
+            pert_inv_h.push(pi);
+            b_h.push(
+                (0..ndof)
+                    .map(|j| {
+                        0.5 + 0.01 * atome_kernel::cast::usize_to_f64((j + 3 * l) % 29)
+                    })
+                    .collect(),
+            );
+            x_h.push(
+                (0..ndof)
+                    .map(|j| 0.03 * atome_kernel::cast::usize_to_f64((j + 5 * l) % 19))
+                    .collect(),
+            );
+            *tol_slot = 1.0e-12;
+        }
+
+        let run_case = |shared_base: bool| -> HashMap<String, Vec<f64>> {
+            let mut sc = Script::new(&format!("sb_{n_lanes}_{shared_base}"));
+            let op_buf = sc.i32s(emu, &off_ptr);
+            let le_buf = sc.i32s(emu, &lower_end);
+            let oc_buf = sc.i32s(emu, &off_cols);
+            let ps_buf = sc.i32s(emu, &pert_slot);
+            let pop_buf = sc.i32s(emu, &pert_off_ptr);
+            let bv_buf = sc.f64s(emu, &base_vals);
+            let binv_buf = sc.f32s(emu, &vec![0.0_f32; 4 * nc]);
+            let lane_on = sc.i32s(emu, &lane_on_h);
+            let tols = sc.f64s(emu, &tols_h);
+            let part = sc.zeros(n_lanes * stride);
+            let scalars = sc.zeros(n_lanes * 8);
+            let tickets = sc.i32s(emu, &vec![0_i32; n_lanes]);
+
+            let (mut bv_l, mut bi_l, mut pd_l, mut po_l, mut pi_l) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut bb_l, mut bx_l, mut br_l, mut bz_l, mut bp_l, mut bap_l) = (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            for l in 0..n_lanes {
+                bv_l.push(sc.f64s(emu, &full_vals_h[l]));
+                bi_l.push(sc.f32s(emu, &vec![0.0_f32; 4 * nc]));
+                pd_l.push(sc.f64s(emu, &pert_diag_h[l]));
+                po_l.push(sc.f64s(emu, &pert_off_h[l]));
+                pi_l.push(sc.f32s(emu, &pert_inv_h[l]));
+                bb_l.push(sc.f64s(emu, &b_h[l]));
+                bx_l.push(sc.f64s(emu, &x_h[l]));
+                br_l.push(sc.zeros(ndof));
+                bz_l.push(sc.zeros(ndof));
+                bp_l.push(sc.zeros(ndof));
+                bap_l.push(sc.zeros(ndof));
+            }
+            let tv = sc.ptrs(&bv_l);
+            let tinv = sc.ptrs(&bi_l);
+            let tpd = sc.ptrs(&pd_l);
+            let tpo = sc.ptrs(&po_l);
+            let tpi = sc.ptrs(&pi_l);
+            let tb = sc.ptrs(&bb_l);
+            let tx = sc.ptrs(&bx_l);
+            let tr = sc.ptrs(&br_l);
+            let tz = sc.ptrs(&bz_l);
+            let tp = sc.ptrs(&bp_l);
+            let tap = sc.ptrs(&bap_l);
+
+            let nc_a = Arg::I(i32_of(nc));
+            let nl_a = Arg::I(i32_of(n_lanes));
+            let st_a = Arg::I(i32_of(stride));
+            let n_tiles = n_lanes.div_ceil(4);
+
+            if shared_base {
+                sc.launch(
+                    "sp3_compact_extract_diag_inv_f32",
+                    grid(nc),
+                    256,
+                    &[nc_a, Arg::B(bv_buf), Arg::B(binv_buf)],
+                );
+                sc.launch_2d(
+                    "sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64",
+                    (rg, n_tiles),
+                    256,
+                    &[
+                        nc_a,
+                        nl_a,
+                        st_a,
+                        Arg::B(op_buf),
+                        Arg::B(le_buf),
+                        Arg::B(oc_buf),
+                        Arg::B(ps_buf),
+                        Arg::B(pop_buf),
+                        Arg::B(bv_buf),
+                        Arg::B(binv_buf),
+                        Arg::B(tpd),
+                        Arg::B(tpo),
+                        Arg::B(tpi),
+                        Arg::B(tb),
+                        Arg::B(tx),
+                        Arg::B(tr),
+                        Arg::B(tz),
+                        Arg::B(tp),
+                        Arg::B(lane_on),
+                        Arg::B(part),
+                    ],
+                );
+            } else {
+                for l in 0..n_lanes {
+                    sc.launch(
+                        "sp3_compact_extract_diag_inv_f32",
+                        grid(nc),
+                        256,
+                        &[nc_a, Arg::B(bv_l[l]), Arg::B(bi_l[l])],
+                    );
+                }
+                sc.launch_2d(
+                    "sp3_compact_pcg_init_res_precond_lanes_f32_f64",
+                    (rg, n_lanes),
+                    256,
+                    &[
+                        nc_a,
+                        st_a,
+                        Arg::B(op_buf),
+                        Arg::B(le_buf),
+                        Arg::B(oc_buf),
+                        Arg::B(tv),
+                        Arg::B(tinv),
+                        Arg::B(tb),
+                        Arg::B(tx),
+                        Arg::B(tr),
+                        Arg::B(tz),
+                        Arg::B(tp),
+                        Arg::B(lane_on),
+                        Arg::B(part),
+                    ],
+                );
+            }
+            sc.launch_2d(
+                "sp3_pcg_init_scalars_tol_lanes_f64",
+                (1, n_lanes),
+                256,
+                &[
+                    Arg::I(i32_of(rg)),
+                    st_a,
+                    Arg::B(tols),
+                    Arg::B(lane_on),
+                    Arg::B(part),
+                    Arg::B(scalars),
+                ],
+            );
+            for _iter in 0..2 {
+                if shared_base {
+                    sc.launch_2d(
+                        "sp3_compact_shared_base_spmv_dot_alpha_lanes_f64",
+                        (rg, n_tiles),
+                        256,
+                        &[
+                            nc_a,
+                            nl_a,
+                            st_a,
+                            Arg::B(op_buf),
+                            Arg::B(le_buf),
+                            Arg::B(oc_buf),
+                            Arg::B(ps_buf),
+                            Arg::B(pop_buf),
+                            Arg::B(bv_buf),
+                            Arg::B(tpd),
+                            Arg::B(tpo),
+                            Arg::B(tp),
+                            Arg::B(tap),
+                            Arg::B(lane_on),
+                            Arg::B(scalars),
+                            Arg::B(part),
+                            Arg::B(tickets),
+                        ],
+                    );
+                    sc.launch_2d(
+                        "sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64",
+                        (rg, n_tiles),
+                        256,
+                        &[
+                            nc_a,
+                            nl_a,
+                            st_a,
+                            Arg::B(ps_buf),
+                            Arg::B(binv_buf),
+                            Arg::B(tpi),
+                            Arg::B(tp),
+                            Arg::B(tap),
+                            Arg::B(tx),
+                            Arg::B(tr),
+                            Arg::B(tz),
+                            Arg::B(lane_on),
+                            Arg::B(scalars),
+                            Arg::B(part),
+                            Arg::B(tickets),
+                        ],
+                    );
+                } else {
+                    sc.launch_2d(
+                        "sp3_compact_spmv_dot_alpha_lanes_f64",
+                        (rg, n_lanes),
+                        256,
+                        &[
+                            nc_a,
+                            st_a,
+                            Arg::B(op_buf),
+                            Arg::B(le_buf),
+                            Arg::B(oc_buf),
+                            Arg::B(tv),
+                            Arg::B(tp),
+                            Arg::B(tap),
+                            Arg::B(lane_on),
+                            Arg::B(scalars),
+                            Arg::B(part),
+                            Arg::B(tickets),
+                        ],
+                    );
+                    sc.launch_2d(
+                        "sp3_pcg_xr_precond_dots_beta_lanes_f32_f64",
+                        (rg, n_lanes),
+                        256,
+                        &[
+                            nc_a,
+                            st_a,
+                            Arg::B(tinv),
+                            Arg::B(tp),
+                            Arg::B(tap),
+                            Arg::B(tx),
+                            Arg::B(tr),
+                            Arg::B(tz),
+                            Arg::B(lane_on),
+                            Arg::B(scalars),
+                            Arg::B(part),
+                            Arg::B(tickets),
+                        ],
+                    );
+                }
+                sc.launch_2d(
+                    "sp3_pcg_update_p_lanes_f64",
+                    (ndof.div_ceil(256), n_lanes),
+                    256,
+                    &[
+                        Arg::I(i32_of(ndof)),
+                        Arg::B(tz),
+                        Arg::B(tp),
+                        Arg::B(lane_on),
+                        Arg::B(scalars),
+                    ],
+                );
+            }
+            sc.dump(emu, "scalars", scalars);
+            sc.dump(emu, "partials", part);
+            for l in 0..n_lanes {
+                sc.dump(emu, &format!("x_{l}"), bx_l[l]);
+                sc.dump(emu, &format!("r_{l}"), br_l[l]);
+                sc.dump(emu, &format!("z_{l}"), bz_l[l]);
+                sc.dump(emu, &format!("p_{l}"), bp_l[l]);
+                sc.dump(emu, &format!("ap_{l}"), bap_l[l]);
+            }
+            sc.run(emu)
+        };
+
+        let want = run_case(false);
+        let got = run_case(true);
+        assert_bits(
+            &format!("shared_base(lanes={n_lanes}) scalars"),
+            &got["scalars"],
+            &want["scalars"],
+        );
+        for (l, &on) in lane_on_h.iter().enumerate() {
+            if on == 0 {
+                continue;
+            }
+            for tag in ["x", "r", "z", "p", "ap"] {
+                let k = format!("{tag}_{l}");
+                assert_bits(
+                    &format!("shared_base(lanes={n_lanes}) {k}"),
+                    &got[&k],
+                    &want[&k],
+                );
+            }
+        }
+        eprintln!(
+            "[emu] shared_base K=4 compact kernels (n_lanes={n_lanes}, disabled={disabled:?}): BIT-EXACT"
+        );
+    }
+}

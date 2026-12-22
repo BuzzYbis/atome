@@ -1,0 +1,15 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_checked_add": { "prover": "alt-ergo", "time": 0.01 },
+      "vc_elim_Some": { "prover": "alt-ergo", "time": 0.018 },
+      "vc_screen_wilks_band_counts": { "prover": "z3", "time": 0.012 },
+      "vc_wilks_order_95_95": { "prover": "alt-ergo", "time": 0.017 },
+      "vc_wilks_two_sided_order_95_95": {
+        "prover": "alt-ergo",
+        "time": 0.015
+      }
+    }
+  }
+}

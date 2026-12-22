@@ -74,9 +74,9 @@ pub use sp3_gpu::{
 #[cfg(feature = "cuda")]
 pub use sp3_gpu::{
     GpuBatchedResidentCmfd, GpuCmfdSweeper, GpuCoarseEigen, GpuCoarseEigenStats,
-    GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, GpuWielandt, GpuWielandtStats,
-    ResidentGpuStats, SharedResidentGeom, gpu_compact_sp3_enabled,
-    gpu_device_coarse_enabled, gpu_wielandt_enabled,
+    GpuResidentCmfd, GpuSp3SessionCache, GpuSp3Solver, GpuSpaceTimeLinear, GpuWielandt,
+    GpuWielandtStats, ResidentGpuStats, SharedResidentGeom, gpu_compact_sp3_enabled,
+    gpu_device_coarse_enabled, gpu_shared_base_enabled, gpu_wielandt_enabled,
 };
 #[cfg(feature = "cuda")]
 pub use subchannel_gpu::GpuSubchannelEngine;

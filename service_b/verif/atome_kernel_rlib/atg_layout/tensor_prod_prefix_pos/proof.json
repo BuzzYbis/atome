@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_tensor_prod_prefix_pos": { "prover": "alt-ergo", "time": 0.016 }
+    }
+  }
+}

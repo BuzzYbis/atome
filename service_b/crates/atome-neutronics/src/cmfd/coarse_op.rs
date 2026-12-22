@@ -73,7 +73,7 @@ pub(super) fn csr_matvec_slices(
     x: &[f64],
     y: &mut [f64],
 ) {
-    if n < PAR_CELL_THRESHOLD {
+    if n < PAR_CELL_THRESHOLD || rayon::current_thread_index().is_some() {
         for (r, y_out) in y.iter_mut().enumerate().take(n) {
             let (start, end) = csr_row_range(indptr, r);
             let mut acc = 0.0_f64;
@@ -118,7 +118,7 @@ pub(super) fn csr_shifted_matvec_1g(
     x: &[f64],
     y: &mut [f64],
 ) {
-    if n < PAR_CELL_THRESHOLD {
+    if n < PAR_CELL_THRESHOLD || rayon::current_thread_index().is_some() {
         for r in 0..n {
             let (start, end) = csr_row_range(indptr, r);
             let mut acc = 0.0_f64;

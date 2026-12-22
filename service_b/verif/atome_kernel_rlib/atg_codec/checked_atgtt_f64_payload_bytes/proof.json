@@ -1,0 +1,12 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_checked_atgtt_f64_payload_bytes": {
+        "prover": "alt-ergo",
+        "time": 0.018
+      },
+      "vc_checked_mul": { "prover": "alt-ergo", "time": 0.012 }
+    }
+  }
+}

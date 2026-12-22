@@ -19,7 +19,7 @@ use crate::sp3::{TransportMode, WithinGroupOperator};
 
 /// Per-linear-solve precomputed group-major coefficient tables and zero-allocation scratch
 /// buffers reused across every GMRES iteration in `solve_space_time_linear`.
-pub(crate) struct SpaceTimeLinearCache {
+pub struct SpaceTimeLinearCache {
     nc: usize,
     ng: usize,
     is_sp3: bool,
@@ -46,12 +46,112 @@ pub(crate) struct SpaceTimeLinearCache {
 // - functions section                                                                - //
 
 impl MultiGroupOperator {
+    /// Clones `self` with the time-shift `(gamma_t * V_ref[i] * inv_vel[i, g])` added to each
+    /// group's `2x2` diagonal blocks (`[+w, -2w; -2w, +c22*w]`), leaving off-diagonals, scatter,
+    /// and fission metadata untouched. Used by GPU space-time linear backends.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError::InvalidInput`] if `self.mode != TransportSp3`, `gamma_t < 0`,
+    /// or `volumes` mismatches `n_cells`.
+    pub fn clone_time_shifted_sp3(
+        &self,
+        gamma_t: f64,
+        volumes: &[f64],
+        include_phi2_dt: bool,
+    ) -> Result<Self, NeutronicsError> {
+        if self.mode != TransportMode::TransportSp3
+            || !gamma_t.is_finite()
+            || gamma_t < 0.0
+            || volumes.len() != self.n_cells
+            || volumes.iter().any(|&v| !v.is_finite() || v <= 0.0)
+        {
+            return Err(NeutronicsError::InvalidInput(
+                "clone_time_shifted_sp3 requires TransportSp3, gamma_t >= 0, and positive volumes"
+                    .to_string(),
+            ));
+        }
+        let nc = self.n_cells;
+        let ng = self.n_groups;
+        let c22 = if include_phi2_dt { 9.0 } else { 4.0 };
+        let mut out = self.clone();
+        out.adjoint = std::sync::OnceLock::new();
+        out.preconds = std::sync::OnceLock::new();
+        out.preconds_t = std::sync::OnceLock::new();
+        if gamma_t > 0.0 {
+            for g in 0..ng {
+                if let Some(Some(cp)) = out.compact.get_mut(g) {
+                    for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                        let w = gamma_t * vol * out.inv_vel[i * ng + g];
+                        cp.diag[i][0] += w;
+                        cp.diag[i][1] += -2.0 * w;
+                        cp.diag[i][2] += -2.0 * w;
+                        cp.diag[i][3] += c22 * w;
+                    }
+                }
+                if let Some(WithinGroupOperator::Sp3(bsr)) = out.within_group.get_mut(g) {
+                    for (i, &vol) in volumes.iter().enumerate().take(nc) {
+                        let w = gamma_t * vol * out.inv_vel[i * ng + g];
+                        let col_u32 = usize_to_u32(i)?;
+                        let k = find_bsr_entry(&bsr.indptr, &bsr.indices, i, col_u32)
+                            .ok_or_else(|| {
+                                NeutronicsError::InvalidInput(format!(
+                                    "missing BSR diagonal ({i},{i}) in clone_time_shifted_sp3"
+                                ))
+                            })?;
+                        bsr.blocks[k][0] += w;
+                        bsr.blocks[k][1] += -2.0 * w;
+                        bsr.blocks[k][2] += -2.0 * w;
+                        bsr.blocks[k][3] += c22 * w;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Computes cell-major effective fission spectrum `chi_eff[i * G + g]` and scaled
+    /// `prod[i * G + g] = inv_k0 * nu_sig_f[i * G + g]` matching `apply_space_time_a_cached`
+    /// and GPU `cmfd_fission_f64`.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError::InvalidInput`] if `w1.len() != self.delayed_groups`.
+    pub fn space_time_fission_tables(
+        &self,
+        inv_k0: f64,
+        w1: &[f64],
+    ) -> Result<(Vec<f64>, Vec<f64>), NeutronicsError> {
+        let (nc, ng, i_del) = (self.n_cells, self.n_groups, self.delayed_groups);
+        if w1.len() != i_del {
+            return Err(NeutronicsError::InvalidInput(
+                "space_time_fission_tables w1 length mismatch".to_string(),
+            ));
+        }
+        let mut prod = vec![0.0_f64; nc * ng];
+        let mut emit = vec![0.0_f64; nc * ng];
+        for i in 0..nc {
+            let b_base = i * i_del;
+            let beta_tot: f64 = self.beta_i[b_base..b_base + i_del].iter().sum();
+            let base = i * ng;
+            for g in 0..ng {
+                let mut del_em = 0.0_f64;
+                for (d, &wd) in w1.iter().enumerate() {
+                    del_em += wd
+                        * self.beta_i[b_base + d]
+                        * self.chi_d[(i * i_del + d) * ng + g];
+                }
+                emit[base + g] = (1.0 - beta_tot) * self.chi_p[base + g] + del_em;
+                prod[base + g] = inv_k0 * self.nu_sig_f[base + g];
+            }
+        }
+        Ok((prod, emit))
+    }
+
     /// Builds a [`SpaceTimeLinearCache`] once per space-time linear solve (reused across all
     /// GMRES matvecs, preconditioner sweeps, and coarse-residual restrictions).
     ///
     /// # Errors
     /// Returns [`NeutronicsError::InvalidInput`] on length mismatch or invalid `gamma_t`.
-    pub(crate) fn build_space_time_linear_cache(
+    pub fn build_space_time_linear_cache(
         &self,
         gamma_t: f64,
         volumes: &[f64],
@@ -127,7 +227,10 @@ impl MultiGroupOperator {
     /// `b_c[i] = sum_g (r - (gamma_t V_ref^{-1} + M - F_tr) y)_{i, g, 0}` using `cache`.
     ///
     /// Replaces cell-outer BSR jumps across 33 groups with sequential group-major streaming.
-    pub(crate) fn restrict_space_time_residual_row0_cached(
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError::InvalidInput`] on vector-length mismatch with `total_dof`.
+    pub fn restrict_space_time_residual_row0_cached(
         &self,
         cache: &mut SpaceTimeLinearCache,
         r: &[f64],
@@ -248,7 +351,10 @@ impl MultiGroupOperator {
 
     /// Zero-allocation space-time matvec `y = (gamma_t V_ref^{-1} + M - F_tr) x` using precomputed
     /// group-major `chi_eff` and `time_w_g` inside `cache`.
-    pub(crate) fn apply_space_time_a_cached(
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError::InvalidInput`] if `x` or `y` mismatches `total_dof`.
+    pub fn apply_space_time_a_cached(
         &self,
         cache: &mut SpaceTimeLinearCache,
         x: &[f64],
@@ -368,7 +474,10 @@ impl MultiGroupOperator {
     }
 
     /// Zero-allocation cached variant of [`Self::apply_time_shifted_m_precond_into`].
-    pub(crate) fn apply_time_shifted_m_precond_cached(
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError::InvalidInput`] on vector or sweep-count mismatch.
+    pub fn apply_time_shifted_m_precond_cached(
         &self,
         precond: &TimeShiftedMPrecond,
         cache: &mut SpaceTimeLinearCache,
@@ -734,7 +843,7 @@ impl MultiGroupOperator {
         clippy::cognitive_complexity,
         reason = "exact Galerkin 1G space-time CMFD assembly validates shared CSR pattern, collapses within-group coupling, and factors full-matrix ILU(0)"
     )]
-    pub(crate) fn build_space_time_1g_cmfd(
+    pub fn build_space_time_1g_cmfd(
         &self,
         gamma_t: f64,
         ref_volumes: &[f64],
@@ -1146,7 +1255,7 @@ pub struct TimeShiftedMPrecond {
 
 /// Exact 1-group cell-wise Galerkin CMFD coarse preconditioner for the space-time linear system
 /// `(gamma_t V^{-1} + M - F_tr) x = b` (`toward-m10.md` §2.3 & Finding #11).
-pub(crate) struct SpaceTimeCmfd {
+pub struct SpaceTimeCmfd {
     nc: usize,
     ng: usize,
     dof_g: usize,
@@ -1232,7 +1341,7 @@ impl SpaceTimeCmfd {
     }
 
     /// Prolongs coarse cell multipliers `e_c` using `phi_ref` and accumulates into `fine` in place.
-    pub(crate) fn prolong_add(&self, e_c: &[f64], fine: &mut [f64]) {
+    pub fn prolong_add(&self, e_c: &[f64], fine: &mut [f64]) {
         let (nc, dof_g) = (self.nc, self.dof_g);
         let is_sp3 = self.is_sp3;
         let update_group = |g: usize, f_g: &mut [f64]| {
@@ -1271,7 +1380,8 @@ impl SpaceTimeCmfd {
     }
 
     /// Solves `A_c e_c = b` for a pre-restricted coarse RHS `b` (`len == nc`) with capped iterations.
-    pub(crate) fn solve_coarse_rhs(
+    #[must_use]
+    pub fn solve_coarse_rhs(
         &self,
         b: Vec<f64>,
         rel_tol: f64,

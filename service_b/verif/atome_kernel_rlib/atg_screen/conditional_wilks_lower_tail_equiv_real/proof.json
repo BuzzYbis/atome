@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_conditional_wilks_lower_tail_equiv_real": {
+        "prover": "alt-ergo",
+        "time": 0.017
+      }
+    }
+  }
+}

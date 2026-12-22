@@ -49,9 +49,10 @@ impl GpuSp3Solver<'_> {
             CachedBsrStorage::AllGroupsResident { d_vals, .. } => {
                 (&cached.d_rp, &cached.d_ci, &d_vals[0])
             }
-            CachedBsrStorage::StreamingSingleGroup { .. } => {
+            CachedBsrStorage::StreamingSingleGroup { .. }
+            | CachedBsrStorage::SharedBaseFollower => {
                 return Err(CudaError::InvalidInput(
-                    "unexpected streaming single-group".to_owned(),
+                    "unexpected non-resident single-group storage".to_owned(),
                 ));
             }
         };

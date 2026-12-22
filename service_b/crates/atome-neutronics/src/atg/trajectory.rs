@@ -3,11 +3,16 @@
 //! Insight 5: Multi-step depletion, transient, and BEPU flux trajectory `ATG-TT` compression
 //! with optional dyadic core quantization and hard `0.85x` anti-bloat fallback to dense storage.
 
+use atome_kernel::atg_codec::{
+    ATG_TT_HEADER_LEN, ATG_TT_MAGIC, ATG_TT_MAX_ELEMS, ATG_TT_VERSION,
+    checked_atgtt_f64_payload_bytes, checked_slice_advance, validate_atgtt_header,
+    validate_atgtt_tt_meta,
+};
 use atome_kernel::cast::usize_to_f64;
 
 use crate::NeutronicsError;
 use crate::atg::dyadic::quantize_dyadic;
-use crate::atg::layout::{ANTI_BLOAT_RATIO_CAP, AtgLayoutOptimizer, TtTensor};
+use crate::atg::layout::{AtgLayoutOptimizer, TtTensor};
 use crate::atg::linalg::rel_l2_err;
 
 // - structures section                                                               - //
@@ -120,7 +125,7 @@ impl AtgCompressedTrajectory {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
         let m = self.manifest();
-        buf.extend_from_slice(ATG_TT_MAGIC);
+        buf.extend_from_slice(&ATG_TT_MAGIC);
         push_u32(&mut buf, ATG_TT_VERSION);
         buf.push(u8::from(matches!(self, Self::Tt { .. })));
         push_u32(&mut buf, u32::try_from(m.dims.len()).unwrap_or(0));
@@ -175,20 +180,13 @@ impl AtgCompressedTrajectory {
         reason = "validates header, manifest fields, and TT/dense payload sequentially with bounds checks"
     )]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NeutronicsError> {
+        let is_tt = validate_atgtt_header(bytes).ok_or_else(|| {
+            NeutronicsError::InvalidInput(
+                "invalid or unsupported .atgtt header".to_owned(),
+            )
+        })?;
         let mut r = ByteReader::new(bytes);
-        let magic = r.take(ATG_TT_MAGIC.len())?;
-        if magic != ATG_TT_MAGIC {
-            return Err(NeutronicsError::InvalidInput(
-                "invalid .atgtt magic header".to_owned(),
-            ));
-        }
-        let version = r.read_u32()?;
-        if version != ATG_TT_VERSION {
-            return Err(NeutronicsError::InvalidInput(format!(
-                "unsupported .atgtt version {version}"
-            )));
-        }
-        let is_tt = r.read_u8()? == 1;
+        let _ = r.take(ATG_TT_HEADER_LEN)?;
         let ndims = r.read_usize_u32()?;
         let mut dims = Vec::with_capacity(ndims);
         for _ in 0..ndims {
@@ -232,19 +230,25 @@ impl AtgCompressedTrajectory {
         };
         if is_tt {
             let ncores = r.read_usize_u32()?;
+            if !validate_atgtt_tt_meta(dims.len(), perm.len(), ranks.len(), ncores) {
+                return Err(NeutronicsError::InvalidInput(
+                    "inconsistent .atgtt TT core/rank/perm/dims count".to_owned(),
+                ));
+            }
             let mut cores = Vec::with_capacity(ncores);
             for _ in 0..ncores {
                 let clen = r.read_usize_u64()?;
+                let _ = checked_atgtt_f64_payload_bytes(clen, ATG_TT_MAX_ELEMS)
+                    .ok_or_else(|| {
+                        NeutronicsError::InvalidInput(
+                            ".atgtt TT core element count exceeds cap".to_owned(),
+                        )
+                    })?;
                 let mut core = Vec::with_capacity(clen);
                 for _ in 0..clen {
                     core.push(r.read_f64()?);
                 }
                 cores.push(core);
-            }
-            if perm.len() != dims.len() || cores.len() != dims.len() {
-                return Err(NeutronicsError::InvalidInput(
-                    "inconsistent .atgtt TT core/perm/dims count".to_owned(),
-                ));
             }
             let perm_dims: Vec<usize> = perm
                 .iter()
@@ -268,6 +272,13 @@ impl AtgCompressedTrajectory {
             Ok(Self::Tt { tensor, manifest })
         } else {
             let dlen = r.read_usize_u64()?;
+            let _ = checked_atgtt_f64_payload_bytes(dlen, ATG_TT_MAX_ELEMS).ok_or_else(
+                || {
+                    NeutronicsError::InvalidInput(
+                        ".atgtt dense payload element count exceeds cap".to_owned(),
+                    )
+                },
+            )?;
             let mut data = Vec::with_capacity(dlen);
             for _ in 0..dlen {
                 data.push(r.read_f64()?);
@@ -276,11 +287,6 @@ impl AtgCompressedTrajectory {
         }
     }
 }
-
-/// Magic bytes prefixing every binary `.atgtt` trajectory archive.
-const ATG_TT_MAGIC: &[u8; 8] = b"ATOMEATG";
-/// Binary schema version of `.atgtt` trajectory archives.
-const ATG_TT_VERSION: u32 = 1;
 
 fn push_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
@@ -306,12 +312,13 @@ impl<'a> ByteReader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], NeutronicsError> {
-        let end = self.pos.checked_add(n).ok_or_else(|| {
-            NeutronicsError::InvalidInput(".atgtt offset overflow".to_owned())
-        })?;
-        let slice = self.data.get(self.pos..end).ok_or_else(|| {
-            NeutronicsError::InvalidInput("truncated .atgtt payload".to_owned())
-        })?;
+        let end =
+            checked_slice_advance(self.pos, n, self.data.len()).ok_or_else(|| {
+                NeutronicsError::InvalidInput(
+                    "truncated .atgtt payload or overflow".to_owned(),
+                )
+            })?;
+        let slice = &self.data[self.pos..end];
         self.pos = end;
         Ok(slice)
     }
@@ -398,9 +405,10 @@ pub fn compress_flux_trajectory_atg(
             dyadic_err = dyadic_err.max(err);
         }
     }
-    let param_ratio =
-        usize_to_f64(tensor.num_params()) / usize_to_f64(tensor.dense_params().max(1));
-    if param_ratio > ANTI_BLOAT_RATIO_CAP {
+    if !atome_kernel::atg_layout::passes_anti_bloat_ratio(
+        tensor.num_params(),
+        tensor.dense_params(),
+    ) {
         let manifest = AtgTrajectoryManifest {
             dims: dims.to_vec(),
             perm: dec.best_perm,

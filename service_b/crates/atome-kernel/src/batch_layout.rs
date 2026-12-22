@@ -211,6 +211,8 @@ pub fn lane_mask(active: &[bool]) -> Option<Vec<i32>> {
 pub const VEC_TABLE_SLOTS: usize = 14;
 /// Number of per-lane group-matrix pointer tables in [`batched_mat_slot_min_len`] (`C36`).
 pub const MAT_TABLE_SLOTS: usize = 2;
+/// Register-tile lane width used by the shared-base `CompactSp3` CUDA kernels (`C47`).
+pub const SHARED_BASE_TILE_LANES: usize = 4;
 
 // - functions section                                                                - //
 
@@ -287,6 +289,170 @@ pub fn batched_mat_slot_min_len(
     }
 }
 
+/// Number of `K = 4` register tiles covering `n_lanes` (`1..=MAX_BATCH`), or `None` outside
+/// range (`C47`).
+#[ensures(match result {
+    Some(t) => 1 <= n_lanes@ && n_lanes@ <= MAX_BATCH@
+        && t@ >= 1 && t@ * 4 >= n_lanes@ && (t@ - 1) * 4 < n_lanes@,
+    None => n_lanes@ == 0 || n_lanes@ > MAX_BATCH@,
+})]
+#[must_use]
+pub fn shared_base_tile_count(n_lanes: usize) -> Option<usize> {
+    if n_lanes == 0 || n_lanes > MAX_BATCH {
+        return None;
+    }
+    Some((n_lanes + 3) / SHARED_BASE_TILE_LANES)
+}
+
+/// Base lane index and active lane count `(tile_base, tile_len)` for tile `tile` of a `K = 4`
+/// shared-base launch over `n_lanes` (`C47`).
+#[ensures(match result {
+    Some((base, len)) => 1 <= n_lanes@ && n_lanes@ <= MAX_BATCH@
+        && tile@ < (n_lanes@ + 3) / 4
+        && base@ == tile@ * 4
+        && base@ < n_lanes@
+        && 1 <= len@ && len@ <= 4
+        && base@ + len@ <= n_lanes@,
+    None => n_lanes@ == 0 || n_lanes@ > MAX_BATCH@ || tile@ >= (n_lanes@ + 3) / 4,
+})]
+#[must_use]
+pub fn shared_base_tile_bounds(n_lanes: usize, tile: usize) -> Option<(usize, usize)> {
+    let t = shared_base_tile_count(n_lanes)?;
+    if tile >= t {
+        return None;
+    }
+    let base = tile * SHARED_BASE_TILE_LANES;
+    let rem = n_lanes - base;
+    let len = if rem < SHARED_BASE_TILE_LANES {
+        rem
+    } else {
+        SHARED_BASE_TILE_LANES
+    };
+    Some((base, len))
+}
+
+/// Proves every `lane in 0..n_lanes` maps bijectively to `(lane / 4, lane % 4)` inside its
+/// `K = 4` shared-base register tile (`C47`).
+#[logic]
+#[requires(1 <= n_lanes && n_lanes <= MAX_BATCH@ && 0 <= lane && lane < n_lanes)]
+#[ensures(lane / 4 < (n_lanes + 3) / 4)]
+#[ensures(0 <= lane % 4 && lane % 4 < 4)]
+#[ensures((lane / 4) * 4 + (lane % 4) == lane)]
+pub fn shared_base_tile_partition_bijection(n_lanes: Int, lane: Int) {}
+
+/// Predicate: valid sparse shared-base perturbation overlay map (`<= 25%` perturbed cells,
+/// monotone non-negative CSR pointers, matching per-row off-diagonal counts) (`C47`).
+#[logic(open)]
+pub fn is_valid_shared_base_pert_map(
+    n_cells: Int,
+    off_ptr: Seq<i32>,
+    pert_slot: Seq<i32>,
+    pert_off_ptr: Seq<i32>,
+    n_pert: Int,
+) -> bool {
+    pearlite! {
+        n_cells > 0
+            && n_pert * 4 <= n_cells
+            && off_ptr.len() == n_cells + 1
+            && pert_slot.len() == n_cells
+            && pert_off_ptr.len() == n_pert + 1
+            && off_ptr[0]@ >= 0
+            && pert_off_ptr[0]@ == 0
+            && (forall<c: Int> 0 <= c && c < n_cells ==>
+                0 <= off_ptr[c]@ && off_ptr[c]@ <= off_ptr[c + 1]@)
+            && (forall<s: Int> 0 <= s && s < n_pert ==>
+                0 <= pert_off_ptr[s]@ && pert_off_ptr[s]@ <= pert_off_ptr[s + 1]@)
+            && (forall<c: Int> 0 <= c && c < n_cells ==>
+                pert_slot[c]@ == -1
+                    || (0 <= pert_slot[c]@
+                        && pert_slot[c]@ < n_pert
+                        && pert_off_ptr[pert_slot[c]@ + 1]@ - pert_off_ptr[pert_slot[c]@]@
+                            == off_ptr[c + 1]@ - off_ptr[c]@))
+    }
+}
+
+/// Validates a shared-base perturbation overlay map (`C47`).
+#[ensures(result == is_valid_shared_base_pert_map(n_cells@, off_ptr@, pert_slot@, pert_off_ptr@, n_pert@))]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    reason = "Creusot Coma proof session requires direct range-checked i32-to-usize casts"
+)]
+pub fn validate_shared_base_pert_map(
+    n_cells: usize,
+    off_ptr: &[i32],
+    pert_slot: &[i32],
+    pert_off_ptr: &[i32],
+    n_pert: usize,
+) -> bool {
+    if n_cells == 0 || n_pert > n_cells / 4 {
+        return false;
+    }
+    let Some(off_last) = off_ptr.len().checked_sub(1) else {
+        return false;
+    };
+    let Some(pert_last) = pert_off_ptr.len().checked_sub(1) else {
+        return false;
+    };
+    if off_last != n_cells || pert_slot.len() != n_cells || pert_last != n_pert {
+        return false;
+    }
+    if off_ptr[0] < 0 || pert_off_ptr[0] != 0 {
+        return false;
+    }
+    let mut c: usize = 0;
+    #[invariant(c@ <= n_cells@)]
+    #[invariant(forall<k: Int> 0 <= k && k < c@ ==>
+        0 <= off_ptr@[k]@ && off_ptr@[k]@ <= off_ptr@[k + 1]@)]
+    #[variant(n_cells@ - c@)]
+    while c < n_cells {
+        if off_ptr[c] < 0 || off_ptr[c] > off_ptr[c + 1] {
+            return false;
+        }
+        c += 1;
+    }
+    let mut s: usize = 0;
+    #[invariant(s@ <= n_pert@)]
+    #[invariant(forall<k: Int> 0 <= k && k < s@ ==>
+        0 <= pert_off_ptr@[k]@ && pert_off_ptr@[k]@ <= pert_off_ptr@[k + 1]@)]
+    #[variant(n_pert@ - s@)]
+    while s < n_pert {
+        if pert_off_ptr[s] < 0 || pert_off_ptr[s] > pert_off_ptr[s + 1] {
+            return false;
+        }
+        s += 1;
+    }
+    let mut i: usize = 0;
+    #[invariant(i@ <= n_cells@)]
+    #[invariant(forall<k: Int> 0 <= k && k < i@ ==>
+        pert_slot@[k]@ == -1
+            || (0 <= pert_slot@[k]@
+                && pert_slot@[k]@ < n_pert@
+                && pert_off_ptr@[pert_slot@[k]@ + 1]@ - pert_off_ptr@[pert_slot@[k]@]@
+                    == off_ptr@[k + 1]@ - off_ptr@[k]@))]
+    #[variant(n_cells@ - i@)]
+    while i < n_cells {
+        let slot = pert_slot[i];
+        if slot != -1 {
+            if slot < 0 {
+                return false;
+            }
+            let su = slot as usize;
+            if su >= n_pert {
+                return false;
+            }
+            let w_pert = pert_off_ptr[su + 1] - pert_off_ptr[su];
+            let w_base = off_ptr[i + 1] - off_ptr[i];
+            if w_pert != w_base {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 // ------------------------------------------------------------------------------------ //
 // - tests section                                                                    - //
 // ------------------------------------------------------------------------------------ //
@@ -356,5 +522,61 @@ mod tests {
         assert_eq!(batched_mat_slot_min_len(1, nc, nnz), Some(4 * nc));
         assert_eq!(batched_mat_slot_min_len(MAT_TABLE_SLOTS, nc, nnz), None);
         assert_eq!(batched_mat_slot_min_len(0, nc, 0), None);
+    }
+
+    #[test]
+    fn c47_shared_base_tiles_and_pert_map() {
+        assert_eq!(shared_base_tile_count(0), None);
+        assert_eq!(shared_base_tile_count(MAX_BATCH + 1), None);
+        for n in 1..=MAX_BATCH {
+            let t = shared_base_tile_count(n).unwrap();
+            assert_eq!(t, n.div_ceil(4));
+            let mut covered = 0_usize;
+            for tile in 0..t {
+                let (base, len) = shared_base_tile_bounds(n, tile).unwrap();
+                assert_eq!(base, covered);
+                assert!((1..=4).contains(&len));
+                covered += len;
+            }
+            assert_eq!(covered, n);
+            assert_eq!(shared_base_tile_bounds(n, t), None);
+        }
+
+        let off_ptr = [0_i32, 2, 5, 7, 10, 12, 15, 17, 20];
+        let pert_slot = [-1_i32, 0, -1, -1, -1, 1, -1, -1];
+        let pert_off_ptr = [0_i32, 3, 6];
+        assert!(validate_shared_base_pert_map(
+            8,
+            &off_ptr,
+            &pert_slot,
+            &pert_off_ptr,
+            2
+        ));
+        // > 25% perturbed rejected (3 * 4 > 8)
+        assert!(!validate_shared_base_pert_map(
+            8,
+            &off_ptr,
+            &pert_slot,
+            &[0, 3, 6, 9],
+            3
+        ));
+        // Bad slot rejected
+        let mut bad_slot = pert_slot;
+        bad_slot[1] = 2;
+        assert!(!validate_shared_base_pert_map(
+            8,
+            &off_ptr,
+            &bad_slot,
+            &pert_off_ptr,
+            2
+        ));
+        // Mismatched off-diagonal width rejected
+        assert!(!validate_shared_base_pert_map(
+            8,
+            &off_ptr,
+            &pert_slot,
+            &[0, 2, 5],
+            2
+        ));
     }
 }

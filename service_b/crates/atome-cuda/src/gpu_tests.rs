@@ -2405,3 +2405,228 @@ fn gpu_atg_ozaki_tiled_matches_fp64_and_host_bitwise() {
         }
     }
 }
+
+#[test]
+fn gpu_shared_base_batched_matches_single_lane() {
+    let Some(g) = gpu("gpu_shared_base_batched_matches_single_lane") else {
+        return;
+    };
+    let coords = hex_ring_coords(3);
+    let n_hex = coords.len();
+    let (nz, ng) = (4_usize, 3_usize);
+    let cph = 6_usize;
+    let reg_2d = vec![0_usize; n_hex];
+    let z_edges: Vec<f64> = (0..=nz)
+        .map(|k| 100.0 * usize_to_f64(k) / usize_to_f64(nz))
+        .collect();
+    let reg_3d = vec![0_usize; nz * n_hex * cph];
+    let base = Hex2dMesh::new(
+        &coords,
+        &reg_2d,
+        17.90,
+        HexSubdivision::Tri(1),
+        None,
+        BoundaryCond::Vacuum,
+    )
+    .unwrap();
+    let mesh = HexZMesh::new(base, z_edges, Some(reg_3d), BoundaryCond::Vacuum).unwrap();
+    let pattern = atome_neutronics::MeshSparsityPattern::build(&mesh).unwrap();
+    let nc = atome_mesh::GeometryEngine::num_cells(&mesh);
+
+    let make_xs = |rod_layers: usize| -> MacroXsField {
+        let mut regs = vec![0_usize; nc];
+        for iz in 0..rod_layers.min(nz) {
+            for s in 0..cph {
+                regs[iz * n_hex * cph + s] = 1;
+            }
+        }
+        build_xs(&regs, ng, false)
+    };
+    let lanes = 5_usize;
+    let xs: Vec<MacroXsField> = (0..lanes).map(make_xs).collect();
+    let ops: Vec<MultiGroupOperator> = xs
+        .iter()
+        .map(|x| {
+            MultiGroupOperator::assemble_steady_compact_with_pattern(
+                &mesh,
+                x,
+                PrecondKind::BlockJacobi,
+                &pattern,
+            )
+            .unwrap()
+        })
+        .collect();
+    let op_refs: Vec<&MultiGroupOperator> = ops.iter().collect();
+    let map = crate::sp3_gpu::build_shared_base_pert_map(&op_refs, false)
+        .expect("single-assembly rod sweep must activate shared-base overlay");
+    assert!(map.n_pert() > 0 && map.n_pert() * 4 <= nc);
+
+    let ecfg = EigenConfig {
+        precond: PrecondKind::BlockJacobi,
+        ..eigen_cfg()
+    };
+    let cfg = CmfdConfig {
+        spatial_block: cph,
+        ..Default::default()
+    };
+    let tol = test_tol();
+    let members: Vec<BatchMember<'_>> = (0..lanes)
+        .map(|l| BatchMember {
+            xs: &xs[l],
+            op: &ops[l],
+            guess: None,
+        })
+        .collect();
+    let mut caches: Vec<GpuSp3SessionCache> =
+        (0..lanes).map(|_| GpuSp3SessionCache::new()).collect();
+    let mut stats = vec![ResidentGpuStats::default(); lanes];
+    let batched = solve_eigenvalue_cmfd_resident_batched(
+        &mesh,
+        &members,
+        &ecfg,
+        &cfg,
+        &tol,
+        |o, t| {
+            GpuBatchedResidentCmfd::new(&g.rt, &g.lib, &mut caches, &mut stats, o, t)
+                .map_err(Into::into)
+        },
+    )
+    .unwrap();
+    let sp3 = GpuSp3Solver::new(&g.rt, &g.lib);
+    for (l, b_res) in batched.into_iter().enumerate() {
+        let b = b_res.unwrap();
+        let mut c_single = GpuSp3SessionCache::new();
+        let (s, _) = sp3
+            .solve_eigen_cmfd_gpu_cached(
+                &mesh,
+                &xs[l],
+                &ops[l],
+                &ecfg,
+                &cfg,
+                &tol,
+                None,
+                &mut c_single,
+            )
+            .unwrap();
+        let dk = (b.solution.keff - s.solution.keff).abs();
+        let df = rel_diff(&b.solution.flux.0, &s.solution.flux.0);
+        assert!(
+            dk <= 1.0e-12 && df <= 1.0e-11,
+            "shared-base lane {l}: dk={dk:.2e} df={df:.2e}"
+        );
+    }
+    eprintln!(
+        "[gpu-test] shared-base K=4 compact batched ({lanes} lanes, n_pert={}/{nc}): matches single-lane <= 1e-12",
+        map.n_pert()
+    );
+}
+
+#[test]
+fn gpu_space_time_linear_matches_cpu() {
+    use atome_data::DecayHeatMetadata;
+    use atome_neutronics::{
+        IrradiationHistory, SpaceTimeLinearBackend, TransientConfig, TransientState,
+        exp_diff_weights,
+    };
+    let Some(g) = gpu("gpu_space_time_linear_matches_cpu") else {
+        return;
+    };
+    let (label, mesh, xs, op, _cfg, ecfg) = core(false, 2, 1, 4, 3, false);
+    let tol = EigenTol {
+        k_tol: 1.0e-9,
+        flux_tol: 1.0e-8,
+        fiss_tol: 1.0e-9,
+        inner_floor: 1.0e-10,
+    };
+    let cmfd_cfg = CmfdConfig {
+        spatial_block: 6,
+        ..Default::default()
+    };
+    let fwd =
+        solve_eigenvalue_cmfd(&mesh, &xs, &op, &ecfg, &cmfd_cfg, &tol, None).unwrap();
+    let adj = atome_neutronics::solve_adjoint_cmfd(
+        &mesh,
+        &xs,
+        &op,
+        &ecfg,
+        &cmfd_cfg,
+        &tol,
+        Some(fwd.solution.keff),
+        None,
+    )
+    .unwrap();
+    let th0 = atome_data::ThField {
+        n_channels: 1,
+        n_axial: 1,
+        n_radial: 0,
+        t_eff: vec![atome_data::Kelvin::new(900.0); 1],
+        t_clad: vec![atome_data::Kelvin::new(700.0); 1],
+        t_na: vec![atome_data::Kelvin::new(650.0); 1],
+        rho_na: vec![860.0; 1],
+        p_na: vec![atome_data::Pascal::new(1.0e5); 1],
+        mdot_ch: vec![atome_data::KgPerS::new(10.0); 1],
+        boiling_margin: vec![atome_data::Kelvin::new(300.0); 1],
+        t_pin: Vec::new(),
+        t_fuel_max: vec![atome_data::Kelvin::new(1000.0); 1],
+        t_clad_inner: vec![atome_data::Kelvin::new(710.0); 1],
+        t_clad_outer: vec![atome_data::Kelvin::new(690.0); 1],
+        q_wall: vec![0.0; 1],
+        q_node_w: vec![0.0; 1],
+        h_na: vec![atome_data::JPerKg::new(5.0e5); 1],
+        h_in_ch: vec![atome_data::JPerKg::new(4.5e5); 1],
+        h_out_ch: vec![atome_data::JPerKg::new(5.5e5); 1],
+        delta_p_core: atome_data::Pascal::new(1.0e5),
+    };
+    let state = TransientState::from_steady(
+        &op,
+        &mesh,
+        fwd.solution.keff,
+        &fwd.solution.flux,
+        &adj.solution.flux,
+        vec![0.0124],
+        DecayHeatMetadata::ans51_default_23(),
+        IrradiationHistory::Equilibrium,
+        th0,
+        Vec::new(),
+        true,
+    )
+    .unwrap();
+    let gamma_t = 2.0_f64;
+    let dt = 0.5_f64;
+    let w1 = exp_diff_weights(0.0124, dt).unwrap();
+    let weights = [w1];
+    let tcfg = TransientConfig {
+        linear_tol: 1.0e-9,
+        gmres_restart: 25,
+        max_gmres_restarts: 4,
+        ..TransientConfig::production()
+    };
+    let rhs: Vec<f64> = fwd.solution.flux.0.iter().map(|&v| v * 1.0e-2).collect();
+    let guess = fwd.solution.flux.0.clone();
+
+    let mut cpu_cache = GpuSp3SessionCache::new();
+    let mut cpu_be = crate::GpuSpaceTimeLinear::new(&g.rt, &g.lib, &mut cpu_cache)
+        .with_min_gpu_dof(usize::MAX);
+    let (cpu_sol, cpu_it) = cpu_be
+        .solve_space_time_linear(
+            &op, &state, gamma_t, &weights, &rhs, &guess, &tcfg, true,
+        )
+        .unwrap();
+
+    let mut gpu_cache = GpuSp3SessionCache::new();
+    let mut gpu_be =
+        crate::GpuSpaceTimeLinear::new(&g.rt, &g.lib, &mut gpu_cache).with_min_gpu_dof(0);
+    let (gpu_sol, gpu_it) = gpu_be
+        .solve_space_time_linear(
+            &op, &state, gamma_t, &weights, &rhs, &guess, &tcfg, true,
+        )
+        .unwrap();
+    let rel = rel_diff(&gpu_sol.0, &cpu_sol.0);
+    assert!(
+        rel <= 1.0e-7,
+        "GpuSpaceTimeLinear vs CPU ({label}): rel={rel:.3e} (iters gpu={gpu_it}, cpu={cpu_it})"
+    );
+    eprintln!(
+        "[gpu-test] space-time linear ({label}): rel={rel:.3e} iters gpu={gpu_it} cpu={cpu_it}"
+    );
+}

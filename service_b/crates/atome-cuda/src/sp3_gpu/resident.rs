@@ -652,7 +652,36 @@ impl<'a> GpuResidentCmfd<'a> {
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
-        Self::init_inner(rt, lib, cache, Some(op), op, tables, None, stats)
+        Self::init_inner(rt, lib, cache, Some(op), op, tables, None, false, stats)
+    }
+
+    /// Shared-base constructor sharing `shared_geom` across all lanes; when `follower_only` is
+    /// `true`, skips full `d_vals` / `d_inv` uploads because lane 0 holds the base matrices.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared-base lane constructor retaining op borrow for optional fallback"
+    )]
+    pub(super) fn new_shared_base_lane(
+        rt: &'a crate::context::CudaRuntime,
+        lib: &'a GpuKernelLibrary,
+        cache: &'a mut GpuSp3SessionCache,
+        op: &'a MultiGroupOperator,
+        tables: &ResidentTables<'_>,
+        shared_geom: &mut Option<Arc<SharedResidentGeom>>,
+        follower_only: bool,
+        stats: &'a mut ResidentGpuStats,
+    ) -> Result<Self, CudaError> {
+        Self::init_inner(
+            rt,
+            lib,
+            cache,
+            Some(op),
+            op,
+            tables,
+            Some(shared_geom),
+            follower_only,
+            stats,
+        )
     }
 
     /// Streaming constructor that uploads `op` into `cache` without retaining a long-lived
@@ -669,7 +698,7 @@ impl<'a> GpuResidentCmfd<'a> {
         tables: &ResidentTables<'_>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
-        Self::init_inner(rt, lib, cache, None, op, tables, None, stats)
+        Self::init_inner(rt, lib, cache, None, op, tables, None, false, stats)
     }
 
     /// Streaming constructor that shares immutable mesh-geometry device buffers across lanes
@@ -687,14 +716,25 @@ impl<'a> GpuResidentCmfd<'a> {
         shared_geom: &mut Option<Arc<SharedResidentGeom>>,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
-        Self::init_inner(rt, lib, cache, None, op, tables, Some(shared_geom), stats)
+        Self::init_inner(
+            rt,
+            lib,
+            cache,
+            None,
+            op,
+            tables,
+            Some(shared_geom),
+            false,
+            stats,
+        )
     }
 
-    /// Shared initializer for [`Self::new`] (retains `op` for optional GPU Wielandt fallback) and
-    /// [`Self::new_streaming`] (uploads `op` into `cache` without keeping a borrow on it).
+    /// Shared initializer for [`Self::new`] (retains `op` for optional GPU Wielandt fallback),
+    /// [`Self::new_streaming`] (uploads `op` into `cache` without keeping a borrow on it), and
+    /// shared-base follower lanes (`follower_only = true`).
     #[allow(
         clippy::too_many_arguments,
-        reason = "shared resident initializer threading optional operator borrow and shared geometry"
+        reason = "shared resident initializer threading optional operator borrow, shared geometry, and overlay mode"
     )]
     fn init_inner(
         rt: &'a crate::context::CudaRuntime,
@@ -704,6 +744,7 @@ impl<'a> GpuResidentCmfd<'a> {
         op: &MultiGroupOperator,
         tables: &ResidentTables<'_>,
         shared_geom: Option<&mut Option<Arc<SharedResidentGeom>>>,
+        follower_only: bool,
         stats: &'a mut ResidentGpuStats,
     ) -> Result<Self, CudaError> {
         let t0 = std::time::Instant::now();
@@ -714,7 +755,11 @@ impl<'a> GpuResidentCmfd<'a> {
                 "resident CMFD tables do not match the operator".to_owned(),
             ));
         }
-        let up_bytes = cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?;
+        let up_bytes = if follower_only {
+            cache.prepare_for_multigroup_follower(&stream, op, tables.adjoint)?
+        } else {
+            cache.prepare_for_multigroup(lib, &stream, op, tables.adjoint)?
+        };
         stats.bytes_moved = stats.bytes_moved.saturating_add(up_bytes);
         if cache.dedup.is_none() {
             return Err(CudaError::InvalidInput(

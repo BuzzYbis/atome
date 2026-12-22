@@ -25,7 +25,7 @@ pub use solver::{
     FvmNeutronicsSolver, ProfiledEigen, compute_kinetics_params, exact_perturbation_rho,
     normalize_power,
 };
-pub use spacetime::TimeShiftedMPrecond;
+pub use spacetime::{SpaceTimeCmfd, SpaceTimeLinearCache, TimeShiftedMPrecond};
 
 // - enumerations section                                                             - //
 

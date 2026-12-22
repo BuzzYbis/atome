@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_len_u8": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_validate_screen_partition": { "prover": "alt-ergo", "time": 0.071 }
+    }
+  }
+}

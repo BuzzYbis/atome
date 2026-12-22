@@ -276,7 +276,7 @@ pub struct CompactSp3View<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct CompactSp3 {
     nc: usize,
-    diag: Vec<[f64; 4]>,
+    pub(crate) diag: Vec<[f64; 4]>,
     off_ptr: std::sync::Arc<[u32]>,
     lower_end: std::sync::Arc<[u32]>,
     off_cols: std::sync::Arc<[u32]>,
@@ -3168,7 +3168,7 @@ where
 
 /// Reusable Arnoldi basis, preconditioned directions, Hessenberg, and Givens buffers for `FGMRES(m)`.
 #[derive(Default)]
-pub(crate) struct GmresWorkspace {
+pub struct GmresWorkspace {
     w: Vec<f64>,
     v: Vec<f64>,
     z: Vec<f64>,
@@ -3333,7 +3333,11 @@ where
     clippy::too_many_arguments,
     reason = "internal zero-allocation restarted GMRES(m) driver"
 )]
-pub(crate) fn gmres_matrix_free_ws<FMat, FPrec>(
+/// Reusable-workspace variant of [`gmres_matrix_free`].
+///
+/// # Errors
+/// Returns [`NeutronicsError`] on invalid tolerances/dimensions, operator failure, or non-convergence.
+pub fn gmres_matrix_free_ws<FMat, FPrec>(
     n: usize,
     mut apply_a: FMat,
     mut apply_precond: FPrec,

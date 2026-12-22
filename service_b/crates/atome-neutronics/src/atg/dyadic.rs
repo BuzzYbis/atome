@@ -65,7 +65,7 @@ pub struct AtgDyadicCertifier;
 
 impl AtgDyadicCertifier {
     // functions
-    /// Plans the minimum Ozaki slice count `S` achieving `est_rel_err <= target_rel_err`.
+    /// Plans the minimum Ozaki slice count `S` achieving `est_rel_err <= target_rel_err` (`C43`).
     ///
     /// # Errors
     /// Returns [`NeutronicsError::InvalidInput`] on invalid tolerance or overflow.
@@ -73,24 +73,12 @@ impl AtgDyadicCertifier {
         target_rel_err: f64,
         k_inner: usize,
     ) -> Result<TwoErrorBudget, NeutronicsError> {
-        if !target_rel_err.is_finite() || target_rel_err <= 0.0 {
-            return Err(NeutronicsError::InvalidInput(format!(
-                "target_rel_err must be finite and > 0, got {target_rel_err}"
-            )));
-        }
-        let mut chosen = OZAKI_MAX_SLICES;
-        for s in 1..=OZAKI_MAX_SLICES {
-            let eff = u32::try_from(s).unwrap_or(8) * OZAKI_SLICE_BITS;
-            let est = (-f64::from(eff.saturating_sub(1))).exp2();
-            if est <= target_rel_err {
-                chosen = s;
-                break;
-            }
-        }
+        let chosen = atome_kernel::atg_dyadic::ozaki_plan_slices_f64(target_rel_err)
+            .map_err(|e| NeutronicsError::InvalidInput(e.to_string()))?;
         Self::certify_slices(chosen, k_inner)
     }
 
-    /// Certifies wraparound-freedom and error bound for a fixed slice count `n_slices`.
+    /// Certifies wraparound-freedom and error bound for a fixed slice count `n_slices` (`C43`).
     ///
     /// # Errors
     /// Returns [`NeutronicsError::InvalidInput`] if `n_slices` is outside `1..=8`.
@@ -98,20 +86,28 @@ impl AtgDyadicCertifier {
         n_slices: usize,
         k_inner: usize,
     ) -> Result<TwoErrorBudget, NeutronicsError> {
-        if !(1..=OZAKI_MAX_SLICES).contains(&n_slices) {
-            return Err(NeutronicsError::InvalidInput(format!(
-                "n_slices must be in 1..={OZAKI_MAX_SLICES}, got {n_slices}"
-            )));
-        }
-        let s_u32 = u32::try_from(n_slices).unwrap_or(1);
-        let b_frac_bits = s_u32 * OZAKI_SLICE_BITS;
-        let q_guard_bits = b_frac_bits + OZAKI_GUARD_BITS_MIN;
-        let k_i64 = i64::try_from(k_inner).unwrap_or(i64::MAX);
-        let max_slice_dot_bound_i64 = k_i64.saturating_mul(127 * 127);
-        let max_diag_bound_i64 = max_slice_dot_bound_i64.saturating_mul(i64::from(s_u32));
-        let wraparound_free = max_slice_dot_bound_i64 <= i64::from(i32::MAX)
-            && max_diag_bound_i64 < i64::MAX / 2;
-        let est_rel_err = (-f64::from(b_frac_bits.saturating_sub(1))).exp2();
+        let b_eff = atome_kernel::atg_dyadic::ozaki_effective_bits(n_slices).ok_or_else(
+            || {
+                NeutronicsError::InvalidInput(format!(
+                    "n_slices must be in 1..={OZAKI_MAX_SLICES}, got {n_slices}"
+                ))
+            },
+        )?;
+        let q_guard_bits = atome_kernel::atg_dyadic::ozaki_guard_bits(n_slices)
+            .ok_or_else(|| {
+                NeutronicsError::InvalidInput(format!(
+                    "n_slices must be in 1..={OZAKI_MAX_SLICES}, got {n_slices}"
+                ))
+            })?;
+        let (max_slice_dot_bound_i64, wraparound_free) =
+            atome_kernel::atg_dyadic::ozaki_slice_dot_bound(n_slices, k_inner)
+                .ok_or_else(|| {
+                    NeutronicsError::InvalidInput(format!(
+                        "n_slices must be in 1..={OZAKI_MAX_SLICES}, got {n_slices}"
+                    ))
+                })?;
+        let b_frac_bits = b_eff + 1;
+        let est_rel_err = (-f64::from(b_eff)).exp2();
         Ok(TwoErrorBudget {
             b_frac_bits,
             q_guard_bits,
@@ -156,9 +152,21 @@ impl PackedOzakiMatrix {
                 mat.len()
             )));
         }
-        let k_words = cols.div_ceil(4);
+        let k_words =
+            atome_kernel::atg_dyadic::ozaki_packed_k_words(cols).ok_or_else(|| {
+                NeutronicsError::InvalidInput(
+                    "PackedOzakiMatrix k_words overflow".to_owned(),
+                )
+            })?;
+        let packed_len =
+            atome_kernel::atg_dyadic::ozaki_packed_buf_len(n_slices, rows, cols)
+                .ok_or_else(|| {
+                    NeutronicsError::InvalidInput(
+                        "PackedOzakiMatrix packed buffer overflow".to_owned(),
+                    )
+                })?;
         let mut row_exps = vec![0_i32; rows];
-        let mut packed_s8x4 = vec![0_i32; n_slices * rows * k_words];
+        let mut packed_s8x4 = vec![0_i32; packed_len];
         let mut rem = vec![0.0_f64; cols];
         let step_mul = usize_to_f64(1_usize << OZAKI_SLICE_BITS);
 

@@ -1,0 +1,14 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_checked_sub": { "prover": "alt-ergo", "time": 0.014 },
+      "vc_elim_Some": { "prover": "alt-ergo", "time": 0.018 },
+      "vc_len_i32": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_validate_shared_base_pert_map": {
+        "tactic": "compute_specified",
+        "children": [ { "prover": "z3", "time": 0.209 } ]
+      }
+    }
+  }
+}

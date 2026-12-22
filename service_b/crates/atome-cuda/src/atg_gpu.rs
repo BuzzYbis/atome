@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::CudaError;
+#[cfg(feature = "cuda")]
 use atome_neutronics::atg::{AtgDyadicCertifier, PackedOzakiMatrix, rel_l2_err};
 
 // - enumerations section                                                             - //

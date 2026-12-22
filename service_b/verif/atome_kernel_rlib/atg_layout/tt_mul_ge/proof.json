@@ -1,0 +1,4 @@
+{
+  "profile": [],
+  "proofs": { "Coma": { "vc_tt_mul_ge": { "prover": "z3", "time": 0.006 } } }
+}

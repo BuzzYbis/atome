@@ -15,8 +15,11 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use atome_kernel::atg_screen::{
+    ROLE_EXACT_PILOT, ROLE_EXACT_VERIFIED, ROLE_SCREENED_INTERIOR,
+    certify_wilks_bound_slots, screen_wilks_band_counts, validate_screen_partition,
+};
 use atome_kernel::cast::usize_to_f64;
-use atome_kernel::wilks::wilks_order_95_95;
 use atome_mesh::GeometryEngine;
 use atome_neutronics::atg::{compress_flux_trajectory_atg, jacobi_sym_eigen};
 use atome_uq::run_ensemble;
@@ -481,11 +484,10 @@ pub(crate) fn select_extreme_candidates(
     loo_rms_tfuel: f64,
     margin: usize,
 ) -> Vec<usize> {
-    if n_pilot >= n_tot {
+    let Some((m1, m2, m_hi, m_lo)) = screen_wilks_band_counts(n_tot, n_pilot, margin)
+    else {
         return Vec::new();
-    }
-    let m1 = wilks_order_95_95(n_tot).max(1);
-    let m2 = if n_tot >= 153 { 2_usize } else { 1_usize };
+    };
 
     let mut all_t: Vec<f64> = pred_tfuel.iter().copied().take(n_tot).collect();
     all_t.sort_by(f64::total_cmp);
@@ -498,8 +500,6 @@ pub(crate) fn select_extreme_candidates(
     let mut by_k: Vec<usize> = (n_pilot..n_tot).collect();
     by_k.sort_by(|&a, &b| pred_k[a].total_cmp(&pred_k[b]));
 
-    let m_hi = (m1 + margin).min(by_t.len());
-    let m_lo = (m2 + margin).min(by_t.len());
     let m_k = (margin / 2).max(4).min(by_k.len());
     for &i in by_t.iter().take(m_lo) {
         chosen.insert(i);
@@ -832,11 +832,20 @@ pub(super) fn run_single_regime_atg_screened(
     let w2 = wilks_two_sided_95_95(&merged_t);
     let t_upper = w1.upper;
     let t_two = w2.lower.zip(w2.upper);
-    let wilks_bound_exact = t_upper.is_some_and(|u| {
-        merged_tagged
-            .iter()
-            .any(|&(v, is_exact)| is_exact && (v - u).abs() <= 1.0e-12)
-    });
+    let role_codes: Vec<u8> = role
+        .iter()
+        .map(|&r| match r {
+            "exact_pilot" => ROLE_EXACT_PILOT,
+            "exact_verified" => ROLE_EXACT_VERIFIED,
+            _ => ROLE_SCREENED_INTERIOR,
+        })
+        .collect();
+    if validate_screen_partition(&role_codes, n_pilot).is_none() {
+        return Err("C46: ATG screen partition invariant violated".to_owned());
+    }
+    let is_exact_sorted: Vec<bool> = merged_tagged.iter().map(|&(_, ex)| ex).collect();
+    let (wilks_bound_exact, _two_sided_exact) =
+        certify_wilks_bound_slots(&is_exact_sorted);
     if t_upper.is_some() && !wilks_bound_exact {
         tracing::warn!(
             "ATG screening Wilks upper bound fell on a non-exact interior replica; increase --atg-verify-margin"

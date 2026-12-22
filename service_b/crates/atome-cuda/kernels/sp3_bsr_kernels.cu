@@ -2368,3 +2368,757 @@ extern "C" __global__
         partials + static_cast<atome::int64_t>(lane) * part_stride,
         tickets + lane);
 }
+
+namespace atome::sp3 {
+
+constexpr atome::int32_t k_shared_base_tile = 4;
+
+}  // namespace atome::sp3
+
+/*@
+  context_everywhere n_cells >= 0 && n_lanes >= 0 && blockDim.x == 256
+                     && part_stride >= 3 * gridDim.x;
+  requires \pointer(off_ptr, n_cells + 1, read)
+        && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(pert_slot, n_cells, read)
+        && \pointer(pert_off_ptr, n_pert + 1, read)
+        && \pointer(base_vals, 4 * n_cells + 2 * off_ptr[n_cells], read)
+        && \pointer(base_inv, 4 * n_cells, read)
+        && \pointer(pert_diag_ptrs, n_lanes, read)
+        && \pointer(pert_off_ptrs, n_lanes, read)
+        && \pointer(pert_inv_ptrs, n_lanes, read)
+        && \pointer(b_ptrs, n_lanes, read)
+        && \pointer(x_ptrs, n_lanes, read)
+        && \pointer(r_ptrs, n_lanes, read)
+        && \pointer(z_ptrs, n_lanes, read)
+        && \pointer(p_ptrs, n_lanes, read)
+        && \pointer(lane_on, n_lanes, read)
+        && \pointer(partials, part_stride * n_lanes, write);
+  ensures enabled lane l in each K=4 tile matches sp3_compact_pcg_init_res_precond_lanes_f32_f64 bit for bit;
+@*/
+extern "C" __global__
+    __launch_bounds__(256) void sp3_compact_shared_base_pcg_init_res_precond_lanes_f32_f64(
+        const atome::int32_t n_cells,
+        const atome::int32_t n_lanes,
+        const atome::int32_t part_stride,
+        const atome::int32_t* __restrict__ off_ptr,
+        const atome::int32_t* __restrict__ lower_end,
+        const atome::int32_t* __restrict__ off_cols,
+        const atome::int32_t* __restrict__ pert_slot,
+        const atome::int32_t* __restrict__ pert_off_ptr,
+        const atome::f64* __restrict__ base_vals,
+        const atome::f32* __restrict__ base_inv,
+        const atome::uint64_t* __restrict__ pert_diag_ptrs,
+        const atome::uint64_t* __restrict__ pert_off_ptrs,
+        const atome::uint64_t* __restrict__ pert_inv_ptrs,
+        const atome::uint64_t* __restrict__ b_ptrs,
+        const atome::uint64_t* __restrict__ x_ptrs,
+        const atome::uint64_t* __restrict__ r_ptrs,
+        const atome::uint64_t* __restrict__ z_ptrs,
+        const atome::uint64_t* __restrict__ p_ptrs,
+        const atome::int32_t* __restrict__ lane_on,
+        atome::f64* __restrict__ partials)
+{
+    constexpr atome::int32_t k_tile = atome::sp3::k_shared_base_tile;
+    const atome::int32_t tile_base  = static_cast<atome::int32_t>(blockIdx.y)
+                                      * k_tile;
+    const atome::int32_t rem        = n_lanes - tile_base;
+    if (rem <= 0) {
+        return;
+    }
+    const atome::int32_t tile_len = (rem < k_tile) ? rem : k_tile;
+    bool                 active[k_tile];
+    bool                 any_active = false;
+    const atome::f64*    pert_diag[k_tile];
+    const atome::f64*    pert_off[k_tile];
+    const atome::f32*    pert_inv[k_tile];
+    const atome::f64*    b_l[k_tile];
+    const atome::f64*    x_l[k_tile];
+    atome::f64*          r_l[k_tile];
+    atome::f64*          z_l[k_tile];
+    atome::f64*          p_l[k_tile];
+    atome::f64           local_bb[k_tile];
+    atome::f64           local_rr[k_tile];
+    atome::f64           local_rz[k_tile];
+#pragma unroll
+    for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+        const bool on = (kl < tile_len) && (lane_on[tile_base + kl] != 0);
+        active[kl]    = on;
+        local_bb[kl]  = 0.0;
+        local_rr[kl]  = 0.0;
+        local_rz[kl]  = 0.0;
+        if (on) {
+            const atome::int32_t l = tile_base + kl;
+            any_active             = true;
+            pert_diag[kl]          = reinterpret_cast<const atome::f64*>(
+                pert_diag_ptrs[l]);
+            pert_off[kl] = reinterpret_cast<const atome::f64*>(
+                pert_off_ptrs[l]);
+            pert_inv[kl] = reinterpret_cast<const atome::f32*>(
+                pert_inv_ptrs[l]);
+            b_l[kl] = reinterpret_cast<const atome::f64*>(b_ptrs[l]);
+            x_l[kl] = reinterpret_cast<const atome::f64*>(x_ptrs[l]);
+            r_l[kl] = reinterpret_cast<atome::f64*>(r_ptrs[l]);
+            z_l[kl] = reinterpret_cast<atome::f64*>(z_ptrs[l]);
+            p_l[kl] = reinterpret_cast<atome::f64*>(p_ptrs[l]);
+        } else {
+            pert_diag[kl] = nullptr;
+            pert_off[kl]  = nullptr;
+            pert_inv[kl]  = nullptr;
+            b_l[kl]       = nullptr;
+            x_l[kl]       = nullptr;
+            r_l[kl]       = nullptr;
+            z_l[kl]       = nullptr;
+            p_l[kl]       = nullptr;
+        }
+    }
+    if (!any_active) {
+        return;
+    }
+
+    __shared__ atome::f64 s_bb[256];
+    __shared__ atome::f64 s_rr[256];
+    __shared__ atome::f64 s_rz[256];
+    const atome::int32_t  tid    = static_cast<atome::int32_t>(threadIdx.x);
+    const atome::int64_t  idx    = static_cast<atome::int64_t>(blockIdx.x)
+                                       * blockDim.x
+                                   + tid;
+    const atome::int64_t  stride = static_cast<atome::int64_t>(gridDim.x)
+                                   * blockDim.x;
+    const atome::f64* off_base   = base_vals
+                                   + static_cast<atome::int64_t>(n_cells) * 4;
+
+    for (atome::int64_t i = idx; i < n_cells; i += stride) {
+        const atome::int64_t i2    = i * 2;
+        const atome::int64_t i4    = i * 4;
+        const atome::int32_t s     = off_ptr[i];
+        const atome::int32_t m     = lower_end[i];
+        const atome::int32_t e     = off_ptr[i + 1];
+        const atome::int32_t pslot = pert_slot[i];
+
+        if (pslot < 0) {
+            atome::f64 acc0[k_tile];
+            atome::f64 acc1[k_tile];
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                acc0[kl] = 0.0;
+                acc1[kl] = 0.0;
+            }
+            for (atome::int32_t k = s; k < m; ++k) {
+                const atome::int64_t col2 =
+                    static_cast<atome::int64_t>(off_cols[k]) * 2;
+                const atome::f64* v  = off_base
+                                       + static_cast<atome::int64_t>(k) * 2;
+                const atome::f64  v0 = v[0];
+                const atome::f64  v1 = v[1];
+#pragma unroll
+                for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                    if (active[kl]) {
+                        acc0[kl] += v0 * x_l[kl][col2];
+                        acc1[kl] += v1 * x_l[kl][col2 + 1];
+                    }
+                }
+            }
+            const atome::f64 d0 = base_vals[i4];
+            const atome::f64 d1 = base_vals[i4 + 1];
+            const atome::f64 d2 = base_vals[i4 + 2];
+            const atome::f64 d3 = base_vals[i4 + 3];
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (active[kl]) {
+                    const atome::f64 x0 = x_l[kl][i2];
+                    const atome::f64 x1 = x_l[kl][i2 + 1];
+                    acc0[kl] += d0 * x0 + d1 * x1;
+                    acc1[kl] += d2 * x0 + d3 * x1;
+                }
+            }
+            for (atome::int32_t k = m; k < e; ++k) {
+                const atome::int64_t col2 =
+                    static_cast<atome::int64_t>(off_cols[k]) * 2;
+                const atome::f64* v  = off_base
+                                       + static_cast<atome::int64_t>(k) * 2;
+                const atome::f64  v0 = v[0];
+                const atome::f64  v1 = v[1];
+#pragma unroll
+                for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                    if (active[kl]) {
+                        acc0[kl] += v0 * x_l[kl][col2];
+                        acc1[kl] += v1 * x_l[kl][col2 + 1];
+                    }
+                }
+            }
+            const atome::f64 a00 = static_cast<atome::f64>(base_inv[i4]);
+            const atome::f64 a01 = static_cast<atome::f64>(base_inv[i4 + 1]);
+            const atome::f64 a10 = static_cast<atome::f64>(base_inv[i4 + 2]);
+            const atome::f64 a11 = static_cast<atome::f64>(base_inv[i4 + 3]);
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (active[kl]) {
+                    const atome::f64 b0 = b_l[kl][i2];
+                    const atome::f64 b1 = b_l[kl][i2 + 1];
+                    local_bb[kl] += b0 * b0 + b1 * b1;
+                    const atome::f64 r0 = b0 - acc0[kl];
+                    const atome::f64 r1 = b1 - acc1[kl];
+                    r_l[kl][i2]         = r0;
+                    r_l[kl][i2 + 1]     = r1;
+                    const atome::f64 z0 = a00 * r0 + a01 * r1;
+                    const atome::f64 z1 = a10 * r0 + a11 * r1;
+                    z_l[kl][i2]         = z0;
+                    z_l[kl][i2 + 1]     = z1;
+                    p_l[kl][i2]         = z0;
+                    p_l[kl][i2 + 1]     = z1;
+                    local_rr[kl] += r0 * r0 + r1 * r1;
+                    local_rz[kl] += r0 * z0 + r1 * z1;
+                }
+            }
+        } else {
+            const atome::int64_t ps4  = static_cast<atome::int64_t>(pslot) * 4;
+            const atome::int32_t po0  = pert_off_ptr[pslot];
+            const atome::int32_t nlow = m - s;
+            const atome::int32_t noff = e - s;
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (!active[kl]) {
+                    continue;
+                }
+                const atome::f64* po = pert_off[kl]
+                                       + static_cast<atome::int64_t>(po0) * 2;
+                atome::f64        acc0 = 0.0;
+                atome::f64        acc1 = 0.0;
+                for (atome::int32_t j = 0; j < nlow; ++j) {
+                    const atome::int64_t col2 =
+                        static_cast<atome::int64_t>(off_cols[s + j]) * 2;
+                    const atome::f64* v = po
+                                          + static_cast<atome::int64_t>(j) * 2;
+                    acc0 += v[0] * x_l[kl][col2];
+                    acc1 += v[1] * x_l[kl][col2 + 1];
+                }
+                const atome::f64* pd = pert_diag[kl] + ps4;
+                const atome::f64  x0 = x_l[kl][i2];
+                const atome::f64  x1 = x_l[kl][i2 + 1];
+                acc0 += pd[0] * x0 + pd[1] * x1;
+                acc1 += pd[2] * x0 + pd[3] * x1;
+                for (atome::int32_t j = nlow; j < noff; ++j) {
+                    const atome::int64_t col2 =
+                        static_cast<atome::int64_t>(off_cols[s + j]) * 2;
+                    const atome::f64* v = po
+                                          + static_cast<atome::int64_t>(j) * 2;
+                    acc0 += v[0] * x_l[kl][col2];
+                    acc1 += v[1] * x_l[kl][col2 + 1];
+                }
+                const atome::f64 b0 = b_l[kl][i2];
+                const atome::f64 b1 = b_l[kl][i2 + 1];
+                local_bb[kl] += b0 * b0 + b1 * b1;
+                const atome::f64 r0 = b0 - acc0;
+                const atome::f64 r1 = b1 - acc1;
+                r_l[kl][i2]         = r0;
+                r_l[kl][i2 + 1]     = r1;
+                atome::f64 z0       = 0.0;
+                atome::f64 z1       = 0.0;
+                atome::sp3::diag_precond2x2<atome::f32>(
+                    pslot, pert_inv[kl], r0, r1, z0, z1);
+                z_l[kl][i2]     = z0;
+                z_l[kl][i2 + 1] = z1;
+                p_l[kl][i2]     = z0;
+                p_l[kl][i2 + 1] = z1;
+                local_rr[kl] += r0 * r0 + r1 * r1;
+                local_rz[kl] += r0 * z0 + r1 * z1;
+            }
+        }
+    }
+
+    const atome::int64_t gdim = gridDim.x;
+    for (atome::int32_t kl = 0; kl < tile_len; ++kl) {
+        if (!active[kl]) {
+            continue;
+        }
+        atome::f64 r_bb = 0.0;
+        atome::f64 r_rr = 0.0;
+        atome::f64 r_rz = 0.0;
+        atome::sp3::sp3_block_reduce_sum3_256(local_bb[kl],
+                                              local_rr[kl],
+                                              local_rz[kl],
+                                              s_bb,
+                                              s_rr,
+                                              s_rz,
+                                              r_bb,
+                                              r_rr,
+                                              r_rz);
+        if (tid == 0) {
+            atome::f64* dst = partials
+                              + static_cast<atome::int64_t>(tile_base + kl)
+                                    * part_stride;
+            dst[blockIdx.x] = r_bb;
+            dst[gdim + blockIdx.x]     = r_rr;
+            dst[2 * gdim + blockIdx.x] = r_rz;
+        }
+        __syncthreads();
+    }
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_lanes >= 0 && blockDim.x == 256
+                     && part_stride >= 2 * gridDim.x;
+  requires \pointer(off_ptr, n_cells + 1, read)
+        && \pointer(lower_end, n_cells, read)
+        && \pointer(off_cols, off_ptr[n_cells], read)
+        && \pointer(pert_slot, n_cells, read)
+        && \pointer(pert_off_ptr, n_pert + 1, read)
+        && \pointer(base_vals, 4 * n_cells + 2 * off_ptr[n_cells], read)
+        && \pointer(pert_diag_ptrs, n_lanes, read)
+        && \pointer(pert_off_ptrs, n_lanes, read)
+        && \pointer(p_ptrs, n_lanes, read)
+        && \pointer(ap_ptrs, n_lanes, read)
+        && \pointer(lane_on, n_lanes, read)
+        && \pointer(scalars, 8 * n_lanes, write)
+        && \pointer(partials, part_stride * n_lanes, write)
+        && \pointer(tickets, n_lanes, write);
+  ensures enabled running lane l in each K=4 tile matches sp3_compact_spmv_dot_alpha_lanes_f64 bit for bit;
+@*/
+extern "C" __global__
+    __launch_bounds__(256) void sp3_compact_shared_base_spmv_dot_alpha_lanes_f64(
+        const atome::int32_t n_cells,
+        const atome::int32_t n_lanes,
+        const atome::int32_t part_stride,
+        const atome::int32_t* __restrict__ off_ptr,
+        const atome::int32_t* __restrict__ lower_end,
+        const atome::int32_t* __restrict__ off_cols,
+        const atome::int32_t* __restrict__ pert_slot,
+        const atome::int32_t* __restrict__ pert_off_ptr,
+        const atome::f64* __restrict__ base_vals,
+        const atome::uint64_t* __restrict__ pert_diag_ptrs,
+        const atome::uint64_t* __restrict__ pert_off_ptrs,
+        const atome::uint64_t* __restrict__ p_ptrs,
+        const atome::uint64_t* __restrict__ ap_ptrs,
+        const atome::int32_t* __restrict__ lane_on,
+        atome::f64* __restrict__ scalars,
+        atome::f64* __restrict__ partials,
+        atome::int32_t* __restrict__ tickets)
+{
+    constexpr atome::int32_t k_tile = atome::sp3::k_shared_base_tile;
+    const atome::int32_t tile_base  = static_cast<atome::int32_t>(blockIdx.y)
+                                      * k_tile;
+    const atome::int32_t rem        = n_lanes - tile_base;
+    if (rem <= 0) {
+        return;
+    }
+    const atome::int32_t tile_len = (rem < k_tile) ? rem : k_tile;
+    bool                 run[k_tile];
+    bool                 any_run = false;
+    const atome::f64*    pert_diag[k_tile];
+    const atome::f64*    pert_off[k_tile];
+    const atome::f64*    p_l[k_tile];
+    atome::f64*          ap_l[k_tile];
+    atome::f64           local_dot[k_tile];
+#pragma unroll
+    for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+        const atome::int32_t l = tile_base + kl;
+        const bool on          = (kl < tile_len) && (lane_on[l] != 0)
+                                 && (scalars[static_cast<atome::int64_t>(l) * 8
+                                             + atome::sp3::k_scalar_done_flag]
+                                     == atome::sp3::k_scalar_status_run);
+        run[kl]                = on;
+        local_dot[kl]          = 0.0;
+        if (on) {
+            any_run       = true;
+            pert_diag[kl] = reinterpret_cast<const atome::f64*>(
+                pert_diag_ptrs[l]);
+            pert_off[kl] = reinterpret_cast<const atome::f64*>(
+                pert_off_ptrs[l]);
+            p_l[kl]  = reinterpret_cast<const atome::f64*>(p_ptrs[l]);
+            ap_l[kl] = reinterpret_cast<atome::f64*>(ap_ptrs[l]);
+        } else {
+            pert_diag[kl] = nullptr;
+            pert_off[kl]  = nullptr;
+            p_l[kl]       = nullptr;
+            ap_l[kl]      = nullptr;
+        }
+    }
+    if (!any_run) {
+        return;
+    }
+
+    __shared__ atome::f64 sdata[256];
+    __shared__ atome::int32_t s_last;
+    const atome::int32_t      tid = static_cast<atome::int32_t>(threadIdx.x);
+    const atome::int64_t      idx = static_cast<atome::int64_t>(blockIdx.x)
+                                        * blockDim.x
+                                    + tid;
+    const atome::int64_t      stride = static_cast<atome::int64_t>(gridDim.x)
+                                       * blockDim.x;
+    const atome::f64* off_base = base_vals
+                                 + static_cast<atome::int64_t>(n_cells) * 4;
+
+    for (atome::int64_t i = idx; i < n_cells; i += stride) {
+        const atome::int64_t i2    = i * 2;
+        const atome::int64_t i4    = i * 4;
+        const atome::int32_t s     = off_ptr[i];
+        const atome::int32_t m     = lower_end[i];
+        const atome::int32_t e     = off_ptr[i + 1];
+        const atome::int32_t pslot = pert_slot[i];
+
+        if (pslot < 0) {
+            atome::f64 acc0[k_tile];
+            atome::f64 acc1[k_tile];
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                acc0[kl] = 0.0;
+                acc1[kl] = 0.0;
+            }
+            for (atome::int32_t k = s; k < m; ++k) {
+                const atome::int64_t col2 =
+                    static_cast<atome::int64_t>(off_cols[k]) * 2;
+                const atome::f64* v  = off_base
+                                       + static_cast<atome::int64_t>(k) * 2;
+                const atome::f64  v0 = v[0];
+                const atome::f64  v1 = v[1];
+#pragma unroll
+                for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                    if (run[kl]) {
+                        acc0[kl] += v0 * p_l[kl][col2];
+                        acc1[kl] += v1 * p_l[kl][col2 + 1];
+                    }
+                }
+            }
+            const atome::f64 d0 = base_vals[i4];
+            const atome::f64 d1 = base_vals[i4 + 1];
+            const atome::f64 d2 = base_vals[i4 + 2];
+            const atome::f64 d3 = base_vals[i4 + 3];
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (run[kl]) {
+                    const atome::f64 x0 = p_l[kl][i2];
+                    const atome::f64 x1 = p_l[kl][i2 + 1];
+                    acc0[kl] += d0 * x0 + d1 * x1;
+                    acc1[kl] += d2 * x0 + d3 * x1;
+                }
+            }
+            for (atome::int32_t k = m; k < e; ++k) {
+                const atome::int64_t col2 =
+                    static_cast<atome::int64_t>(off_cols[k]) * 2;
+                const atome::f64* v  = off_base
+                                       + static_cast<atome::int64_t>(k) * 2;
+                const atome::f64  v0 = v[0];
+                const atome::f64  v1 = v[1];
+#pragma unroll
+                for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                    if (run[kl]) {
+                        acc0[kl] += v0 * p_l[kl][col2];
+                        acc1[kl] += v1 * p_l[kl][col2 + 1];
+                    }
+                }
+            }
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (run[kl]) {
+                    ap_l[kl][i2]     = acc0[kl];
+                    ap_l[kl][i2 + 1] = acc1[kl];
+                    local_dot[kl] += p_l[kl][i2] * acc0[kl]
+                                     + p_l[kl][i2 + 1] * acc1[kl];
+                }
+            }
+        } else {
+            const atome::int64_t ps4  = static_cast<atome::int64_t>(pslot) * 4;
+            const atome::int32_t po0  = pert_off_ptr[pslot];
+            const atome::int32_t nlow = m - s;
+            const atome::int32_t noff = e - s;
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (!run[kl]) {
+                    continue;
+                }
+                const atome::f64* po = pert_off[kl]
+                                       + static_cast<atome::int64_t>(po0) * 2;
+                atome::f64        acc0 = 0.0;
+                atome::f64        acc1 = 0.0;
+                for (atome::int32_t j = 0; j < nlow; ++j) {
+                    const atome::int64_t col2 =
+                        static_cast<atome::int64_t>(off_cols[s + j]) * 2;
+                    const atome::f64* v = po
+                                          + static_cast<atome::int64_t>(j) * 2;
+                    acc0 += v[0] * p_l[kl][col2];
+                    acc1 += v[1] * p_l[kl][col2 + 1];
+                }
+                const atome::f64* pd = pert_diag[kl] + ps4;
+                const atome::f64  x0 = p_l[kl][i2];
+                const atome::f64  x1 = p_l[kl][i2 + 1];
+                acc0 += pd[0] * x0 + pd[1] * x1;
+                acc1 += pd[2] * x0 + pd[3] * x1;
+                for (atome::int32_t j = nlow; j < noff; ++j) {
+                    const atome::int64_t col2 =
+                        static_cast<atome::int64_t>(off_cols[s + j]) * 2;
+                    const atome::f64* v = po
+                                          + static_cast<atome::int64_t>(j) * 2;
+                    acc0 += v[0] * p_l[kl][col2];
+                    acc1 += v[1] * p_l[kl][col2 + 1];
+                }
+                ap_l[kl][i2]     = acc0;
+                ap_l[kl][i2 + 1] = acc1;
+                local_dot[kl] += x0 * acc0 + x1 * acc1;
+            }
+        }
+    }
+
+    const atome::int32_t n_blocks = static_cast<atome::int32_t>(gridDim.x);
+    for (atome::int32_t kl = 0; kl < tile_len; ++kl) {
+        if (!run[kl]) {
+            continue;
+        }
+        const atome::int32_t l = tile_base + kl;
+        atome::f64*      bp = partials
+                              + static_cast<atome::int64_t>(l) * part_stride;
+        atome::f64*      sc = scalars + static_cast<atome::int64_t>(l) * 8;
+        atome::int32_t*  tk = tickets + l;
+        const atome::f64 r  = atome::sp3::sp3_block_reduce_sum_256(
+            local_dot[kl], sdata);
+        if (tid == 0) {
+            bp[blockIdx.x] = r;
+            __threadfence();
+            s_last = (atomicAdd(tk, 1) == n_blocks - 1) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_last != 0) {
+            __threadfence();
+            atome::f64 local_sum = 0.0;
+            for (atome::int32_t i = tid; i < n_blocks;
+                 i += atome::sp3::k_block_size) {
+                local_sum += __ldcg(bp + i);
+            }
+            const atome::f64 pap = atome::sp3::sp3_block_reduce_sum_256(
+                local_sum, sdata);
+            if (tid == 0) {
+                sc[atome::sp3::k_scalar_pap] = pap;
+                if (isfinite(pap) && pap > 0.0) {
+                    sc[atome::sp3::k_scalar_alpha] =
+                        sc[atome::sp3::k_scalar_rz_cur] / pap;
+                    sc[atome::sp3::k_scalar_active_iters] += 1.0;
+                } else {
+                    sc[atome::sp3::k_scalar_alpha] = 0.0;
+                    sc[atome::sp3::k_scalar_done_flag] =
+                        atome::sp3::k_scalar_status_breakdown;
+                }
+                *tk = 0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/*@
+  context_everywhere n_cells >= 0 && n_lanes >= 0 && blockDim.x == 256
+                     && part_stride >= 2 * gridDim.x;
+  requires \pointer(pert_slot, n_cells, read)
+        && \pointer(base_inv, 4 * n_cells, read)
+        && \pointer(pert_inv_ptrs, n_lanes, read)
+        && \pointer(p_ptrs, n_lanes, read)
+        && \pointer(ap_ptrs, n_lanes, read)
+        && \pointer(x_ptrs, n_lanes, read)
+        && \pointer(r_ptrs, n_lanes, read)
+        && \pointer(z_ptrs, n_lanes, read)
+        && \pointer(lane_on, n_lanes, read)
+        && \pointer(scalars, 8 * n_lanes, write)
+        && \pointer(partials, part_stride * n_lanes, write)
+        && \pointer(tickets, n_lanes, write);
+  ensures enabled running lane l in each K=4 tile matches sp3_pcg_xr_precond_dots_beta_lanes_f32_f64 bit for bit;
+@*/
+extern "C" __global__
+    __launch_bounds__(256) void sp3_shared_base_pcg_xr_precond_dots_beta_lanes_f32_f64(
+        const atome::int32_t n_cells,
+        const atome::int32_t n_lanes,
+        const atome::int32_t part_stride,
+        const atome::int32_t* __restrict__ pert_slot,
+        const atome::f32* __restrict__ base_inv,
+        const atome::uint64_t* __restrict__ pert_inv_ptrs,
+        const atome::uint64_t* __restrict__ p_ptrs,
+        const atome::uint64_t* __restrict__ ap_ptrs,
+        const atome::uint64_t* __restrict__ x_ptrs,
+        const atome::uint64_t* __restrict__ r_ptrs,
+        const atome::uint64_t* __restrict__ z_ptrs,
+        const atome::int32_t* __restrict__ lane_on,
+        atome::f64* __restrict__ scalars,
+        atome::f64* __restrict__ partials,
+        atome::int32_t* __restrict__ tickets)
+{
+    constexpr atome::int32_t k_tile = atome::sp3::k_shared_base_tile;
+    const atome::int32_t tile_base  = static_cast<atome::int32_t>(blockIdx.y)
+                                      * k_tile;
+    const atome::int32_t rem        = n_lanes - tile_base;
+    if (rem <= 0) {
+        return;
+    }
+    const atome::int32_t tile_len = (rem < k_tile) ? rem : k_tile;
+    bool                 run[k_tile];
+    bool                 any_run = false;
+    const atome::f32*    pert_inv[k_tile];
+    const atome::f64*    p_l[k_tile];
+    const atome::f64*    ap_l[k_tile];
+    atome::f64*          x_l[k_tile];
+    atome::f64*          r_l[k_tile];
+    atome::f64*          z_l[k_tile];
+    atome::f64           alpha[k_tile];
+    atome::f64           local_rr[k_tile];
+    atome::f64           local_rz[k_tile];
+#pragma unroll
+    for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+        const atome::int32_t l = tile_base + kl;
+        const bool on          = (kl < tile_len) && (lane_on[l] != 0)
+                                 && (scalars[static_cast<atome::int64_t>(l) * 8
+                                             + atome::sp3::k_scalar_done_flag]
+                                     == atome::sp3::k_scalar_status_run);
+        run[kl]                = on;
+        local_rr[kl]           = 0.0;
+        local_rz[kl]           = 0.0;
+        alpha[kl]              = 0.0;
+        if (on) {
+            any_run      = true;
+            alpha[kl]    = scalars[static_cast<atome::int64_t>(l) * 8
+                                   + atome::sp3::k_scalar_alpha];
+            pert_inv[kl] = reinterpret_cast<const atome::f32*>(
+                pert_inv_ptrs[l]);
+            p_l[kl]  = reinterpret_cast<const atome::f64*>(p_ptrs[l]);
+            ap_l[kl] = reinterpret_cast<const atome::f64*>(ap_ptrs[l]);
+            x_l[kl]  = reinterpret_cast<atome::f64*>(x_ptrs[l]);
+            r_l[kl]  = reinterpret_cast<atome::f64*>(r_ptrs[l]);
+            z_l[kl]  = reinterpret_cast<atome::f64*>(z_ptrs[l]);
+        } else {
+            pert_inv[kl] = nullptr;
+            p_l[kl]      = nullptr;
+            ap_l[kl]     = nullptr;
+            x_l[kl]      = nullptr;
+            r_l[kl]      = nullptr;
+            z_l[kl]      = nullptr;
+        }
+    }
+    if (!any_run) {
+        return;
+    }
+
+    __shared__ atome::f64 s_rr[256];
+    __shared__ atome::f64 s_rz[256];
+    __shared__ atome::int32_t s_last;
+    const atome::int32_t      tid = static_cast<atome::int32_t>(threadIdx.x);
+    const atome::int64_t      idx = static_cast<atome::int64_t>(blockIdx.x)
+                                        * blockDim.x
+                                    + tid;
+    const atome::int64_t      stride = static_cast<atome::int64_t>(gridDim.x)
+                                       * blockDim.x;
+
+    for (atome::int64_t i = idx; i < n_cells; i += stride) {
+        const atome::int64_t i2    = i * 2;
+        const atome::int64_t i4    = i * 4;
+        const atome::int32_t pslot = pert_slot[i];
+        if (pslot < 0) {
+            const atome::f64 a00 = static_cast<atome::f64>(base_inv[i4]);
+            const atome::f64 a01 = static_cast<atome::f64>(base_inv[i4 + 1]);
+            const atome::f64 a10 = static_cast<atome::f64>(base_inv[i4 + 2]);
+            const atome::f64 a11 = static_cast<atome::f64>(base_inv[i4 + 3]);
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (run[kl]) {
+                    const atome::f64 a  = alpha[kl];
+                    const atome::f64 p0 = p_l[kl][i2];
+                    const atome::f64 p1 = p_l[kl][i2 + 1];
+                    x_l[kl][i2] += a * p0;
+                    x_l[kl][i2 + 1] += a * p1;
+                    const atome::f64 r0 = r_l[kl][i2] - a * ap_l[kl][i2];
+                    const atome::f64 r1 = r_l[kl][i2 + 1]
+                                          - a * ap_l[kl][i2 + 1];
+                    r_l[kl][i2]         = r0;
+                    r_l[kl][i2 + 1]     = r1;
+                    const atome::f64 z0 = a00 * r0 + a01 * r1;
+                    const atome::f64 z1 = a10 * r0 + a11 * r1;
+                    z_l[kl][i2]         = z0;
+                    z_l[kl][i2 + 1]     = z1;
+                    local_rr[kl] += r0 * r0 + r1 * r1;
+                    local_rz[kl] += r0 * z0 + r1 * z1;
+                }
+            }
+        } else {
+#pragma unroll
+            for (atome::int32_t kl = 0; kl < k_tile; ++kl) {
+                if (run[kl]) {
+                    const atome::f64 a  = alpha[kl];
+                    const atome::f64 p0 = p_l[kl][i2];
+                    const atome::f64 p1 = p_l[kl][i2 + 1];
+                    x_l[kl][i2] += a * p0;
+                    x_l[kl][i2 + 1] += a * p1;
+                    const atome::f64 r0 = r_l[kl][i2] - a * ap_l[kl][i2];
+                    const atome::f64 r1 = r_l[kl][i2 + 1]
+                                          - a * ap_l[kl][i2 + 1];
+                    r_l[kl][i2]         = r0;
+                    r_l[kl][i2 + 1]     = r1;
+                    atome::f64 z0       = 0.0;
+                    atome::f64 z1       = 0.0;
+                    atome::sp3::diag_precond2x2<atome::f32>(
+                        pslot, pert_inv[kl], r0, r1, z0, z1);
+                    z_l[kl][i2]     = z0;
+                    z_l[kl][i2 + 1] = z1;
+                    local_rr[kl] += r0 * r0 + r1 * r1;
+                    local_rz[kl] += r0 * z0 + r1 * z1;
+                }
+            }
+        }
+    }
+
+    const atome::int32_t n_blocks = static_cast<atome::int32_t>(gridDim.x);
+    for (atome::int32_t kl = 0; kl < tile_len; ++kl) {
+        if (!run[kl]) {
+            continue;
+        }
+        const atome::int32_t l = tile_base + kl;
+        atome::f64*     bp   = partials
+                               + static_cast<atome::int64_t>(l) * part_stride;
+        atome::f64*     sc   = scalars + static_cast<atome::int64_t>(l) * 8;
+        atome::int32_t* tk   = tickets + l;
+        atome::f64      r_rr = 0.0;
+        atome::f64      r_rz = 0.0;
+        atome::sp3::sp3_block_reduce_sum2_256(
+            local_rr[kl], local_rz[kl], s_rr, s_rz, r_rr, r_rz);
+        if (tid == 0) {
+            bp[blockIdx.x]                                         = r_rr;
+            bp[static_cast<atome::int64_t>(n_blocks) + blockIdx.x] = r_rz;
+            __threadfence();
+            s_last = (atomicAdd(tk, 1) == n_blocks - 1) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_last != 0) {
+            __threadfence();
+            atome::f64 sum_rr = 0.0;
+            atome::f64 sum_rz = 0.0;
+            for (atome::int32_t i = tid; i < n_blocks;
+                 i += atome::sp3::k_block_size) {
+                sum_rr += __ldcg(bp + i);
+                sum_rz += __ldcg(bp + static_cast<atome::int64_t>(n_blocks)
+                                 + i);
+            }
+            atome::f64 rr     = 0.0;
+            atome::f64 rz_new = 0.0;
+            atome::sp3::sp3_block_reduce_sum2_256(
+                sum_rr, sum_rz, s_rr, s_rz, rr, rz_new);
+            if (tid == 0) {
+                const atome::f64 rz_prev = sc[atome::sp3::k_scalar_rz_cur];
+                const atome::f64 tsq = sc[atome::sp3::k_scalar_rz_prev_tol];
+                sc[atome::sp3::k_scalar_rr] = rr;
+                if (!isfinite(rr) || !isfinite(rz_new)) {
+                    sc[atome::sp3::k_scalar_beta] = 0.0;
+                    sc[atome::sp3::k_scalar_done_flag] =
+                        atome::sp3::k_scalar_status_breakdown;
+                } else if (rr <= tsq) {
+                    sc[atome::sp3::k_scalar_beta] = 0.0;
+                    sc[atome::sp3::k_scalar_done_flag] =
+                        atome::sp3::k_scalar_status_converged;
+                } else if (rz_prev == 0.0 || rz_new == 0.0) {
+                    sc[atome::sp3::k_scalar_beta] = 0.0;
+                    sc[atome::sp3::k_scalar_done_flag] =
+                        atome::sp3::k_scalar_status_breakdown;
+                } else {
+                    sc[atome::sp3::k_scalar_beta]   = rz_new / rz_prev;
+                    sc[atome::sp3::k_scalar_rz_cur] = rz_new;
+                }
+                *tk = 0;
+            }
+        }
+        __syncthreads();
+    }
+}

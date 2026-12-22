@@ -63,6 +63,31 @@ pub fn take_transient_phase_secs() -> [f64; 9] {
 
 // - traits section                                                                   - //
 
+/// Optional accelerated linear backend for solving `(gamma_t V^-1 + M - F_eff) phi = rhs` inside
+/// [`FvmTransientSolver::step_pcqm_with_backend`] (e.g. GPU `f32`-preconditioned sweep + CMFD).
+pub trait SpaceTimeLinearBackend {
+    // required functions
+    /// Solves the space-time linear system for one Picard trial, returning `(phi, krylov_iters)`.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] on invalid inputs or linear-solver failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches FvmTransientSolver::solve_space_time_linear contract"
+    )]
+    fn solve_space_time_linear(
+        &mut self,
+        op: &MultiGroupOperator,
+        state: &TransientState,
+        gamma_t: f64,
+        weights: &[ExpDiffWeights],
+        rhs: &[f64],
+        x_guess: &[f64],
+        cfg: &TransientConfig,
+        use_cmfd_precond: bool,
+    ) -> Result<(FluxVec, usize), NeutronicsError>;
+}
+
 /// Core space-time neutronics-TH transient solver contract (`ATOME-SPEC-02` Sec. 6.3).
 pub trait TransientSolver: Send + Sync {
     // required functions
@@ -622,12 +647,13 @@ impl FvmTransientSolver {
         clippy::too_many_lines,
         reason = "coupled transient Picard loop integrates prompt expansion, XS eval, space-time solve, PCQM/BDF projection, decay heat, implicit TH, and Aitken relaxation"
     )]
-    fn solve_step_neutronics_and_th(
+    fn solve_step_neutronics_and_th<'b>(
         &self,
         models: &SolverModels<'_>,
         mesh: &mut dyn GeometryEngine,
         state: &TransientState,
         spec: StepSpec<'_>,
+        mut linear_backend: Option<&mut (dyn SpaceTimeLinearBackend + 'b)>,
     ) -> Result<Option<TrialOutcome>, NeutronicsError> {
         let StepSpec {
             dt_s,
@@ -685,14 +711,27 @@ impl FvmTransientSolver {
                 &op, state, &weights, bdf_coeffs, dt_s, q_ext_next,
             )?;
 
-            let (phi_lin, kit) = self.solve_space_time_linear(
-                &op,
-                state,
-                gamma_t,
-                &weights,
-                &rhs,
-                &flux_guess,
-            )?;
+            let (phi_lin, kit) = if let Some(be) = linear_backend.as_deref_mut() {
+                be.solve_space_time_linear(
+                    &op,
+                    state,
+                    gamma_t,
+                    &weights,
+                    &rhs,
+                    &flux_guess,
+                    &self.config,
+                    self.use_cmfd_precond,
+                )?
+            } else {
+                self.solve_space_time_linear(
+                    &op,
+                    state,
+                    gamma_t,
+                    &weights,
+                    &rhs,
+                    &flux_guess,
+                )?
+            };
             total_krylov = total_krylov.saturating_add(kit);
             flux_guess.clone_from(&phi_lin.0);
 
@@ -1004,6 +1043,32 @@ impl FvmTransientSolver {
         dt_shape: f64,
         q_ext_next: Option<&[f64]>,
     ) -> Result<StepStats, NeutronicsError> {
+        self.step_pcqm_with_backend(
+            neut, mesh, xs, th, bc, state, dt_shape, q_ext_next, None,
+        )
+    }
+
+    /// Runs [`Self::step_pcqm_with_source`] with an optional [`SpaceTimeLinearBackend`] (e.g.
+    /// CUDA `GpuSpaceTimeLinear`), preserving exact rollback safety on error.
+    ///
+    /// # Errors
+    /// Returns [`NeutronicsError`] on rejection past `dt_min_s` or solver failure (leaving `state` unmodified).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "supports optional external source and pluggable GPU space-time linear backend"
+    )]
+    pub fn step_pcqm_with_backend<'b>(
+        &self,
+        neut: &dyn NeutronicsOperator,
+        mesh: &mut dyn GeometryEngine,
+        xs: &dyn CrossSectionProvider,
+        th: &dyn ThermalHydraulicsModel,
+        bc: &CoreBoundaryInputs,
+        state: &mut TransientState,
+        dt_shape: f64,
+        q_ext_next: Option<&[f64]>,
+        mut linear_backend: Option<&mut (dyn SpaceTimeLinearBackend + 'b)>,
+    ) -> Result<StepStats, NeutronicsError> {
         if !dt_shape.is_finite()
             || dt_shape <= 0.0
             || !self.config.eta_tol.is_finite()
@@ -1035,6 +1100,7 @@ impl FvmTransientSolver {
                     q_ext_next,
                     use_pcqm: true,
                 },
+                linear_backend.as_deref_mut(),
             ) {
                 Ok(st) => st,
                 Err(e) => {
@@ -1157,6 +1223,7 @@ impl FvmTransientSolver {
                 q_ext_next,
                 use_pcqm: false,
             },
+            None,
         ) {
             Ok(out) => out,
             Err(e) => {

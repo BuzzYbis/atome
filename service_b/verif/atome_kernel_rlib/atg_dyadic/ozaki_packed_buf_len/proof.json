@@ -1,0 +1,17 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_branch_Option_usize": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_checked_mul": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_elim_Break": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_elim_Continue": { "prover": "alt-ergo", "time": 0.012 },
+      "vc_from_residual_Option_usize": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      },
+      "vc_ozaki_packed_buf_len": { "prover": "cvc5", "time": 0.088 },
+      "vc_ozaki_packed_k_words": { "prover": "alt-ergo", "time": 0.014 }
+    }
+  }
+}

@@ -16,6 +16,9 @@ mod pcg;
 #[cfg(feature = "cuda")]
 mod resident;
 mod scatter;
+mod shared_base;
+#[cfg(feature = "cuda")]
+mod spacetime;
 #[cfg(feature = "cuda")]
 mod wielandt;
 
@@ -52,6 +55,12 @@ pub use scatter::{
     DedupScatterTable, MAX_DEDUP_SCATTER_BYTES, deduplicate_flat_scatter,
     deduplicate_flat_scatter_serial, deduplicate_state_scatter,
 };
+pub use shared_base::{
+    SharedBaseOverlay, SharedBasePertMap, build_shared_base_pert_map,
+    extract_shared_base_overlay,
+};
+#[cfg(feature = "cuda")]
+pub use spacetime::GpuSpaceTimeLinear;
 #[cfg(feature = "cuda")]
 pub use wielandt::{GpuWielandt, GpuWielandtStats};
 
@@ -94,6 +103,17 @@ pub fn gpu_pcg_fused_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("ATOME_GPU_PCG_FUSED").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Whether batched resident CMFD shares lane 0's `CompactSp3` base matrices across lanes with
+/// a low-perturbation overlay (`ATOME_GPU_SHARED_BASE=0` disables it for A/B comparisons).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn gpu_shared_base_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ATOME_GPU_SHARED_BASE").map_or(true, |v| v.trim() != "0")
     })
 }
 

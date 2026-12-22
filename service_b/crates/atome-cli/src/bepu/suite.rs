@@ -236,6 +236,26 @@ impl PointProblem for SpxCoreProblem {
         let regs = self.regions_at(insertion)?;
         let tables = spx_perturbed_tables(&self.base, &self.params, mult);
         let xs = pack_ecco33_from_table(&regs, &tables, SPX33_DEFAULT_REGION);
+        #[cfg(feature = "cuda")]
+        let op = if atome_cuda::gpu_compact_sp3_enabled() {
+            MultiGroupOperator::assemble_steady_compact_with_pattern(
+                &self.mesh,
+                &xs,
+                PrecondKind::BlockJacobi,
+                &self.pattern,
+            )
+            .map_err(|e| format!("spx33 compact assemble: {e:?}"))?
+        } else {
+            MultiGroupOperator::assemble_with_pattern(
+                TransportMode::TransportSp3,
+                &self.mesh,
+                &xs,
+                PrecondKind::BlockJacobi,
+                &self.pattern,
+            )
+            .map_err(|e| format!("spx33 assemble: {e:?}"))?
+        };
+        #[cfg(not(feature = "cuda"))]
         let op = MultiGroupOperator::assemble_with_pattern(
             TransportMode::TransportSp3,
             &self.mesh,
@@ -266,10 +286,15 @@ impl PointProblem for SpxCoreProblem {
     }
 
     fn host_lane_bytes(&self) -> f64 {
-        // Packed cross sections (a `G x G` scattering block per cell dominates) and the
-        // assembled operator: about 3 GB per 220,560-cell 33G lane, taken with a margin.
+        // With `StateScatter` (per-region, not per-cell `G x G`) and `CompactSp3`
+        // (`28 MB/group` on 220,560 cells), one 33G lane holds ~1.0-1.4 GiB on the host.
         let g = usize_to_f64(SPX33_GROUPS);
-        usize_to_f64(self.n_cells()) * (12.0 * g * g + 200.0 * g)
+        let nc = usize_to_f64(self.n_cells());
+        #[cfg(feature = "cuda")]
+        if atome_cuda::gpu_compact_sp3_enabled() {
+            return nc * (128.0 * g + 256.0);
+        }
+        nc * (192.0 * g + 512.0)
     }
 
     #[cfg(feature = "cuda")]
@@ -403,7 +428,12 @@ fn solve_points_with_optional_warm_seed<S: PointBackend>(
         }
         return Ok(out);
     }
-    // Batched pass: solve the midpoint insertion first to halve the max continuation distance.
+    // When every job fits in one batched pass (e.g. the 21-point S-curve on G4 with shared-base
+    // overlay), launch them together immediately instead of paying a separate cold midpoint solve.
+    if !sequential && jobs.len() <= solver.max_batch() {
+        return solver.solve_many(problem, prec, jobs);
+    }
+    // Multi-batch pass: solve the midpoint insertion first to halve the max continuation distance.
     let mid = jobs.len() / 2;
     let seed = solver.solve_many(problem, prec, &jobs[mid..=mid])?;
     let p_mid = &seed[0];

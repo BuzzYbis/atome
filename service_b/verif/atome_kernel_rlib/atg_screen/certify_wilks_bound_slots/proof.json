@@ -1,0 +1,16 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_certify_wilks_bound_slots": { "prover": "alt-ergo", "time": 0.052 },
+      "vc_len_bool": { "prover": "alt-ergo", "time": 0.011 },
+      "vc_wilks_lower_index": { "prover": "alt-ergo", "time": 0.011 },
+      "vc_wilks_order_95_95": { "prover": "alt-ergo", "time": 0.011 },
+      "vc_wilks_two_sided_order_95_95": {
+        "prover": "alt-ergo",
+        "time": 0.011
+      },
+      "vc_wilks_upper_index": { "prover": "alt-ergo", "time": 0.011 }
+    }
+  }
+}

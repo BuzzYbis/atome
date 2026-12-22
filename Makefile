@@ -207,8 +207,8 @@ endef
 	all service-a-setup service-a service-a-cli build release release-portable release-cuda \
 	fmt fmt-check clippy lint \
 	test-a test-b test-cross test creusot creusot-prove kani kani-harness verify portable-check cuda-check check ci \
-	deplete-3d-bench transient-3d-bench spx-bench spx-ce-bench spx-ce-bench-gpu accuracy-pass oecd-sfr-bench phenix-crw-bench \
-	spx-scorecard nem-cmfd-bench subchannel-bench bepu-bench bepu-hero pin-cutout-bench uq-ensemble \
+	deplete-3d-bench deplete-3d-bench-gpu transient-3d-bench transient-3d-bench-gpu spx-bench spx-ce-bench spx-ce-bench-gpu accuracy-pass oecd-sfr-bench phenix-crw-bench \
+	spx-scorecard m10-scorecard nem-cmfd-bench subchannel-bench bepu-bench bepu-hero pin-cutout-bench uq-ensemble \
 	viz-demo eigen-demo deplete-demo th-demo transient-demo kgh-bench demos dump-oracle \
 	cuda-probe cuda-test-gpu cuda-verify-oracle gpu-kernels-bench bepu-bench-gpu bepu-hero-gpu pin-cutout-bench-gpu uq-ensemble-gpu \
 	report-assets-gpu prune-results pack-gpu-results pack-vps-openmc report-gpu bench-multi-gpu bootstrap bootstrap-dry-run \
@@ -402,6 +402,9 @@ kani-harness: ## Run one Kani harness (HARNESS=<name> [CRATE=atome-kernel])
 
 verify: creusot kani ## Run Creusot replay and Kani bounded model checking
 
+m10-scorecard: ## Run automated M10 Pinnacle SQA & benchmark gate scorecard
+	"$(ROOT_DIR)/scripts/check_m10_scorecard.sh"
+
 portable-check: ## Verify zero-macOS zero-CUDA portable CPU build & Clippy
 	cd "$(SERVICE_B_DIR)" && cargo check -p atome-cli --no-default-features --locked
 	cd "$(SERVICE_B_DIR)" && cargo clippy -p atome-cli --no-default-features --all-targets -- -D warnings
@@ -434,8 +437,33 @@ deplete-3d-bench: core-map ## 3D 33G coupled CE/LI CRAM-16 depletion on CPU (DEP
 		$(if $(filter precision basic,$(NEM_TOL)),--tol "$(NEM_TOL)",) \
 		$(FAST_FLAG)
 
+deplete-3d-bench-gpu: core-map ## 3D 33G coupled CE/LI CRAM-16 depletion on GPU (DEP_SOLVER=fvm|nem, SUBDIVISION=hex1|tri1, DEP_STEPS, DEP_EFPD, BUNDLE)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	$(CUDA_RUN_AWAKE) deplete-3d-bench "$(ABS_OUT_DIR)/deplete_3d_bench_gpu" --backend gpu \
+		--ptx-cache "$(ABS_PTX_CACHE_DIR)" \
+		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",) \
+		$(if $(SPX_PRESET),--preset "$(SPX_PRESET)",) \
+		$(if $(SUBDIVISION),--subdivision "$(SUBDIVISION)",) \
+		$(if $(NZ),--nz "$(NZ)",) \
+		$(if $(DEP_STEPS),--steps "$(DEP_STEPS)",) \
+		$(if $(DEP_EFPD),--efpd "$(DEP_EFPD)",) \
+		$(if $(DEP_NUCLIDES),--nuclides "$(DEP_NUCLIDES)",) \
+		$(if $(DEP_SOLVER),--solver "$(DEP_SOLVER)",) \
+		$(if $(filter precision basic,$(NEM_TOL)),--tol "$(NEM_TOL)",) \
+		$(FAST_FLAG)
+
 transient-3d-bench: core-map ## 3D 33G 100s coupled CRW/ULOF PCQM transient on CPU (TRANS_SCENARIO, TRANS_T_END, BUNDLE)
 	$(CLI_RUN_AWAKE) transient-3d-bench "$(ABS_OUT_DIR)/transient_3d_bench" \
+		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",) \
+		$(if $(SPX_PRESET),--preset "$(SPX_PRESET)",) \
+		$(if $(TRANS_SCENARIO),--scenario "$(TRANS_SCENARIO)",) \
+		$(if $(TRANS_T_END),--t-end "$(TRANS_T_END)",) \
+		$(FAST_FLAG)
+
+transient-3d-bench-gpu: core-map ## 3D 33G 100s coupled CRW/ULOF PCQM transient on GPU (TRANS_SCENARIO, TRANS_T_END, BUNDLE)
+	mkdir -p "$(ABS_PTX_CACHE_DIR)"
+	$(CUDA_RUN_AWAKE) transient-3d-bench "$(ABS_OUT_DIR)/transient_3d_bench_gpu" --backend gpu \
+		--ptx-cache "$(ABS_PTX_CACHE_DIR)" \
 		$(if $(EFFECTIVE_3D_BUNDLE),--bundle "$(EFFECTIVE_3D_BUNDLE)",) \
 		$(if $(SPX_PRESET),--preset "$(SPX_PRESET)",) \
 		$(if $(TRANS_SCENARIO),--scenario "$(TRANS_SCENARIO)",) \

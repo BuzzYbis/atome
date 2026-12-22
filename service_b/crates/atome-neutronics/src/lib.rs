@@ -63,8 +63,9 @@ pub use cmfd::{
 pub use eigen::{
     AssembleProfile, EigenConfig, EigenProfile, EigenSolution, EigenSolverKind,
     FlatScatterView, FvmNeutronicsSolver, KineticsParams, MultiGroupOperator,
-    NeutronicsOperator, StateScatterView, compute_kinetics_params,
-    exact_perturbation_rho, normalize_power,
+    NeutronicsOperator, SpaceTimeCmfd, SpaceTimeLinearCache, StateScatterView,
+    TimeShiftedMPrecond, compute_kinetics_params, exact_perturbation_rho,
+    normalize_power,
 };
 pub use envelope::BlockEnvelopeCholesky;
 pub use krylov::{
@@ -98,12 +99,12 @@ pub use sph::{
 };
 pub use transient::{
     CrossSectionProvider, ExpDiffWeights, FixedThModel, FvmTransientSolver,
-    IrradiationHistory, PrkParams, PrkState, TransientConfig, TransientExpansionConfig,
-    TransientSolver, TransientState, advance_decay_heat_precursors,
-    advance_delayed_precursors, compute_dynamic_prk_params,
-    decay_heat_power_from_precursors, exp_diff_weights, init_decay_heat_precursors,
-    init_delayed_precursors, integrate_prk_radau_iia, radau_iia_prk_step,
-    take_transient_phase_secs,
+    IrradiationHistory, PrkParams, PrkState, SpaceTimeLinearBackend, TransientConfig,
+    TransientExpansionConfig, TransientSolver, TransientState,
+    advance_decay_heat_precursors, advance_delayed_precursors,
+    compute_dynamic_prk_params, decay_heat_power_from_precursors, exp_diff_weights,
+    init_decay_heat_precursors, init_delayed_precursors, integrate_prk_radau_iia,
+    radau_iia_prk_step, take_transient_phase_secs,
 };
 pub use wielandt_iter::{
     HostWielandtLinAlg, WielandtLinAlg, WielandtSlot, WielandtStats, wielandt_solve,

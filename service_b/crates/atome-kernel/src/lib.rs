@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C41`).
+//! Formally verified discrete indexing, encoding, and algebraic invariant kernels (`C1`–`C47`).
 //!
 //! Serves as the single source of truth shared between Creusot deductive proofs
 //! (`#[cfg(creusot)]`) and checked `f64`/`usize`/`i32` runtime helpers across the solver
 //! stack: sparsity/mesh graphs (`csr`, `bsr`, `graph`, `hexgeom`, `hexsym`, `transpose`),
 //! physics closures & safety guards (`closures`, `channel`, `marshak`, `nodal`, `tdma`,
 //! `wielandt`), time/coupling controllers (`cram_ctrl`, `pcqm_ctrl`, `anderson`, `stall`),
-//! and `GPU`/BEPU layout math (`batch_layout`, `slab`, `subchannel`, `uq_sampler`, `wilks`).
+//! `GPU`/BEPU layout math (`batch_layout`, `slab`, `subchannel`, `uq_sampler`, `wilks`),
+//! and `ATG` tensor/codec/screening contracts (`atg_codec`, `atg_dyadic`, `atg_layout`,
+//! `atg_pav`, `atg_screen`).
 
 #![cfg_attr(
     creusot,
@@ -19,6 +21,11 @@
 
 pub mod aggregate;
 pub mod anderson;
+pub mod atg_codec;
+pub mod atg_dyadic;
+pub mod atg_layout;
+pub mod atg_pav;
+pub mod atg_screen;
 pub mod axial;
 pub mod batch_layout;
 pub mod bateman;

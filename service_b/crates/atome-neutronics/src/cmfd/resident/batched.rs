@@ -1405,41 +1405,36 @@ where
         }
     }
     let group_map = CoarseGroupMap::build(first.op.n_groups, cmfd_cfg.group_mode)?;
-    let mut topo: Option<CmfdMeshTopology> = None;
-    let mut caches = Vec::with_capacity(n_lanes);
-    for m in members {
-        let cache = if let Some(t) = topo.as_ref()
-            && t.matches_pattern(m.op.n_cells, m.op.cell_pattern())
-        {
-            CmfdMeshCache::from_topology(
-                mesh,
-                t,
-                m.xs,
-                m.op.mode,
-                &group_map,
-                Direction::Forward,
-            )?
-        } else {
-            let t = CmfdMeshTopology::build(mesh, m.op.cell_pattern(), false)?;
-            let c = CmfdMeshCache::from_topology(
-                mesh,
-                &t,
-                m.xs,
-                m.op.mode,
-                &group_map,
-                Direction::Forward,
-            )?;
-            if topo.is_none() {
-                topo = Some(t);
+    let topo = CmfdMeshTopology::build(mesh, first.op.cell_pattern(), false)?;
+    let caches: Vec<CmfdMeshCache> = members
+        .par_iter()
+        .map(|m| {
+            if topo.matches_pattern(m.op.n_cells, m.op.cell_pattern()) {
+                CmfdMeshCache::from_topology(
+                    mesh,
+                    &topo,
+                    m.xs,
+                    m.op.mode,
+                    &group_map,
+                    Direction::Forward,
+                )
+            } else {
+                let t = CmfdMeshTopology::build(mesh, m.op.cell_pattern(), false)?;
+                CmfdMeshCache::from_topology(
+                    mesh,
+                    &t,
+                    m.xs,
+                    m.op.mode,
+                    &group_map,
+                    Direction::Forward,
+                )
             }
-            c
-        };
-        caches.push(cache);
-    }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut lanes = build_lanes(mesh, members, &caches, &group_map, cmfd_cfg)?;
     let mut backend = {
         let tables = lanes
-            .iter()
+            .par_iter()
             .map(|lane| build_tables(&lane.p, &lane.agg, cmfd_cfg))
             .collect::<Result<Vec<_>, _>>()?;
         let ops: Vec<&'m MultiGroupOperator> = members.iter().map(|m| m.op).collect();

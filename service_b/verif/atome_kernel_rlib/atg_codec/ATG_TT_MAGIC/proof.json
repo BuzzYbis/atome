@@ -1,0 +1,8 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_const_ATG_TT_MAGIC_def": { "prover": "alt-ergo", "time": 0.015 }
+    }
+  }
+}
